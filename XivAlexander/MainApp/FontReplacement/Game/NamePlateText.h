@@ -68,6 +68,9 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	private:
 		[[nodiscard]] FontReplacementNamePlateMode GetEffectiveMode() const;
 
+		/// <returns>The NamePlate addon the last seen renderer is in, or 0 if it is gone.</returns>
+		[[nodiscard]] uintptr_t FindAddon() const;
+
 		// Rebakes requested while no renderer was reachable wait for this, as the plates are reachable only through one.
 		void SeeRenderer(uintptr_t renderer);
 

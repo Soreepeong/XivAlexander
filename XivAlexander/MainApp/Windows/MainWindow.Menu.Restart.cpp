@@ -158,31 +158,37 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::AskRestartGame(bool onlyOn
 		.Build()
 		.Show()
 		.Button;
-	if (choice == IdRestart || choice == IdNewInstance) {
-		Utils::Win32::RunProgramParams runParams{
-			.path = GameExecutablePath(),
-			.args = MakeLaunchArguments(),
-			.elevateMode = m_bUseElevation ? Utils::Win32::RunProgramParams::Force : Utils::Win32::RunProgramParams::NeverUnlessShellIsElevated,
-		};
+	if (choice == IdRestart || choice == IdNewInstance)
+		LaunchGame(choice == IdRestart);
+}
 
-		Dll::EnableInjectOnCreateProcess(0);
-		const auto revertInjectOnCreateProcess = xivres::util::on_dtor([] { Dll::EnableInjectOnCreateProcess(Dll::InjectOnCreateProcessAppFlags::Use | Dll::InjectOnCreateProcessAppFlags::InjectGameOnly); });
+void XivAlexander::Apps::MainApp::Window::MainWindow::LaunchGame(bool restart) {
+	if (!WarnIfLaunchParametersMissing())
+		return;
 
-		// This only mattered on initialization at AutoLoadAsDependencyModule, so it's safe to modify and not revert
-		if (m_bUseXivAlexander)
-			SetEnvironmentVariableW(L"XIVALEXANDER_DISABLE", nullptr);
-		else
-			SetEnvironmentVariableW(L"XIVALEXANDER_DISABLE", L"1");
+	Utils::Win32::RunProgramParams runParams{
+		.path = GameExecutablePath(),
+		.args = MakeLaunchArguments(),
+		.elevateMode = m_bUseElevation ? Utils::Win32::RunProgramParams::Force : Utils::Win32::RunProgramParams::NeverUnlessShellIsElevated,
+	};
 
-		if (m_bUseXivAlexander) {
-			runParams.args = std::format(L"-a launcher -l select {} {}", Utils::Win32::ReverseCommandLineToArgv(runParams.path), runParams.args);
-			runParams.path = Dll::Module().PathOf().parent_path() / Dll::XivAlexLoader64NameW;
-		}
+	Dll::EnableInjectOnCreateProcess(0);
+	const auto revertInjectOnCreateProcess = xivres::util::on_dtor([] { Dll::EnableInjectOnCreateProcess(Dll::InjectOnCreateProcessAppFlags::Use | Dll::InjectOnCreateProcessAppFlags::InjectGameOnly); });
 
-		if (Utils::Win32::RunProgram(std::move(runParams)) && choice == IdRestart) {
-			RemoveTrayIcon();
-			Utils::Win32::Process::Current().Terminate(0);
-		}
+	// This only mattered on initialization at AutoLoadAsDependencyModule, so it's safe to modify and not revert
+	if (m_bUseXivAlexander)
+		SetEnvironmentVariableW(L"XIVALEXANDER_DISABLE", nullptr);
+	else
+		SetEnvironmentVariableW(L"XIVALEXANDER_DISABLE", L"1");
+
+	if (m_bUseXivAlexander) {
+		runParams.args = std::format(L"-a launcher -l select {} {}", Utils::Win32::ReverseCommandLineToArgv(runParams.path), runParams.args);
+		runParams.path = Dll::Module().PathOf().parent_path() / Dll::XivAlexLoader64NameW;
+	}
+
+	if (Utils::Win32::RunProgram(std::move(runParams)) && restart) {
+		RemoveTrayIcon();
+		Utils::Win32::Process::Current().Terminate(0);
 	}
 }
 

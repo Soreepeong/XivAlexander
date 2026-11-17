@@ -102,6 +102,7 @@ XivAlexander::Apps::MainApp::Window::MainWindow::MainWindow(App& app, std::funct
 		SettingsView::RestartChoices{
 			.GetState = [this](UINT commandId) { return GetRestartChoiceState(commandId); },
 			.Choose = [this](UINT commandId) { ChooseForRestart(commandId); },
+			.Launch = [this](bool restart) { LaunchGame(restart); },
 		});
 	SetWindowPos(m_hWnd, nullptr, 0, 0, static_cast<int>(800 * GetZoom()), static_cast<int>(560 * GetZoom()), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 

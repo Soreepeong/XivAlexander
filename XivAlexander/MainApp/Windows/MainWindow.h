@@ -87,6 +87,7 @@ namespace XivAlexander::Apps::MainApp::Window {
 		void CopyLaunchCommandLine();
 		void ClearCopiedLaunchCommandLine();
 		void AskRestartGame(bool onlyOnModifier = false);
+		void LaunchGame(bool restart);
 		void OnCommand_Menu_Restart(int menuId);
 		bool ChooseForRestart(UINT commandId);
 		[[nodiscard]] std::pair<bool, bool> GetRestartChoiceState(UINT commandId) const;

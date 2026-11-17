@@ -13,6 +13,11 @@ namespace {
 	// OnRequestedUpdate (SetCommonNamePlate's body, inlined in 7.56h) never scales a plate below this factor.
 	constexpr float MinDistanceFactor = 0.05f;
 
+	// AtkUnitBase::Name.
+	constexpr size_t AddonNameOffset = 8;
+	constexpr size_t AddonNameCapacity = 32;
+	constexpr char AddonName[] = "NamePlate";
+
 	// Bake scales beyond these are not worth it (or are a measuring error).
 	constexpr float MinBakeScale = 0.5f;
 	constexpr float MaxBakeScale = 4.f;
@@ -83,9 +88,22 @@ XivAlexander::FontReplacementNamePlateMode FontReplacement::NamePlateText::GetEf
 	return m_mode == Mode::Live && !m_bakePlateDrawHook ? Mode::BakedAtFullSize : m_mode;
 }
 
-void FontReplacement::NamePlateText::Rebake() {
+uintptr_t FontReplacement::NamePlateText::FindAddon() const {
+	if (!m_lastRenderer)
+		return 0;
 	const auto addon = m_lastRenderer - m_addonBakePlate;
-	if (const auto units = m_lastRenderer ? GameUi::GetLoadedUnits() : std::vector<uintptr_t>(); std::ranges::find(units, addon) == units.end()) {
+	const auto units = GameUi::GetLoadedUnits();
+	if (std::ranges::find(units, addon) == units.end())
+		return 0;
+
+	// A destroyed addon's address may be reused by another one.
+	const auto name = reinterpret_cast<const char*>(addon + AddonNameOffset);
+	return strncmp(name, AddonName, AddonNameCapacity) == 0 ? addon : 0;
+}
+
+void FontReplacement::NamePlateText::Rebake() {
+	const auto addon = FindAddon();
+	if (!addon) {
 		m_rebakePending = true;
 		return;
 	}
@@ -99,8 +117,8 @@ void FontReplacement::NamePlateText::Rebake() {
 }
 
 bool FontReplacement::NamePlateText::IsPlateText(uintptr_t node) const {
-	const auto addon = m_lastRenderer - m_addonBakePlate;
-	if (const auto units = m_lastRenderer ? GameUi::GetLoadedUnits() : std::vector<uintptr_t>(); std::ranges::find(units, addon) == units.end())
+	const auto addon = FindAddon();
+	if (!addon)
 		return false;
 
 	const auto objects = At<uintptr_t>(addon + m_addonObjects);

@@ -9,8 +9,22 @@
 
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
+std::strong_ordering FontReplacement::RasterKey::operator<=>(const RasterKey& r) const noexcept {
+	if (const auto c = std::tie(Element, Source, RawAdvance, Alignment) <=> std::tie(r.Element, r.Source, r.RawAdvance, r.Alignment); c != 0)
+		return c;
+	if (const auto c = CompareFloat(Px, r.Px); c != 0)
+		return c;
+	if (const auto c = CompareFloat(EmSize, r.EmSize); c != 0)
+		return c;
+	if (const auto c = CompareFloat(Origin, r.Origin); c != 0)
+		return c;
+	if (const auto c = std::tie(Glyphs, Offsets) <=> std::tie(r.Glyphs, r.Offsets); c != 0)
+		return c;
+	return std::lexicographical_compare_three_way(Advances.begin(), Advances.end(), r.Advances.begin(), r.Advances.end(), CompareFloat);
+}
+
 FontReplacement::RasterKey FontReplacement::RasterKey::Of(const SizedFont& sized, const PlacedCluster& c) {
-	RasterKey key{
+	return {
 		.Px = sized.Px,
 		.Element = c.Pick ? c.Pick->Element : nullptr,
 		.Source = c.Source,
@@ -20,10 +34,8 @@ FontReplacement::RasterKey FontReplacement::RasterKey::Of(const SizedFont& sized
 		.Alignment = c.Pick ? c.Pick->Font->GetAlignment(sized.Px, c.Pick->Game) : FontAlignment{},
 		.Glyphs = c.GlyphIds,
 		.Advances = c.Advances,
+		.Offsets = c.Offsets,
 	};
-	for (const auto& o : c.Offsets)
-		key.Offsets.emplace_back(o.Advance, o.Ascender);
-	return key;
 }
 
 std::optional<FontReplacement::RasterGlyph> FontReplacement::PlacedCluster::Rasterize() const {

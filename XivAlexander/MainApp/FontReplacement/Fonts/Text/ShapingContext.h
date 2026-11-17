@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MainApp/FontReplacement/Fonts/Records/FontAlignment.h"
+#include "MainApp/FontReplacement/Fonts/Records/GlyphOffset.h"
 #include "MainApp/FontReplacement/Fonts/Records/RasterGlyph.h"
 #include "MainApp/FontReplacement/Fonts/Records/ShapedCluster.h"
 #include "MainApp/FontReplacement/Fonts/Records/TextRun.h"
@@ -26,9 +27,10 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 		std::vector<uint32_t> Glyphs;
 		std::vector<float> Advances;
-		std::vector<std::pair<float, float>> Offsets;
+		std::vector<GlyphOffset> Offsets;
 
-		auto operator<=>(const RasterKey&) const = default;
+		std::strong_ordering operator<=>(const RasterKey& r) const noexcept;
+		bool operator==(const RasterKey& r) const noexcept { return *this <=> r == 0; }
 
 		[[nodiscard]] static RasterKey Of(const SizedFont& sized, const PlacedCluster& c);
 	};

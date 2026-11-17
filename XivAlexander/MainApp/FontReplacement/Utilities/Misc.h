@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cmath>
+#include <compare>
 #include <d3d11.h>
 #include <dwrite_3.h>
 
@@ -33,6 +35,16 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	// Away from zero at halves, as C's round (the plugin's Misc.StdRound).
 	[[nodiscard]] inline float StdRound(float value) {
 		return std::round(value);
+	}
+
+	[[nodiscard]] inline std::strong_ordering CompareFloat(float a, float b) noexcept {
+		if (std::isnan(a) || std::isnan(b))
+			return std::isnan(a) <=> std::isnan(b);
+		if (a < b)
+			return std::strong_ordering::less;
+		if (a > b)
+			return std::strong_ordering::greater;
+		return std::strong_ordering::equal;
 	}
 
 	[[nodiscard]] constexpr bool IsSurrogate(wchar_t c) {

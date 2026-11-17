@@ -1876,27 +1876,40 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSessionRows() {
 					loginSessions->Select(index);
 			},
 			false, 1);
-		if (alias.empty()) {
-			m_rows.back()->ContextMenu = [this, &row = *m_rows.back()](POINT ptScreen) {
-				ShowPopupMenu(m_hWnd, ptScreen, {
-					{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_RENAME), [&] { BeginSessionRename(row, {}); }},
-				});
-			};
-			continue;
-		}
-
-		m_rows.back()->ContextMenu = [this, &row = *m_rows.back(), alias = xivres::util::unicode::convert<std::string>(alias), label](POINT ptScreen) {
-			ShowPopupMenu(m_hWnd, ptScreen, {
+		m_rows.back()->ContextMenu = [this, &row = *m_rows.back(), expired = sessions[k].Expired, alias = xivres::util::unicode::convert<std::string>(alias), label](POINT ptScreen) {
+			std::vector<PopupMenuItem> items{
+				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_RESTARTAS), [this, alias, label] { LaunchSession(alias, true, label); }, !expired},
+				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_LAUNCHAS), [this, alias, label] { LaunchSession(alias, false, label); }, !expired},
+				{},
 				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_RENAME), [&] { BeginSessionRename(row, alias); }},
-				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_FORGETONE), [&] {
+			};
+			// The launch arguments' session isn't stored.
+			if (!alias.empty()) {
+				items.push_back({m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_FORGETONE), [this, alias, label] {
 					if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_SESSIONS_FORGETONE_CONFIRM, label)) != IDYES)
 						return;
 					if (const auto loginSessions = m_app.GetLoginSessions())
 						loginSessions->ForgetStoredSession(alias);
-				}},
-			});
+				}});
+			}
+			ShowPopupMenu(m_hWnd, ptScreen, items);
 		};
 	}
+}
+
+void XivAlexander::Apps::MainApp::Window::SettingsView::LaunchSession(const std::string& alias, bool restart, const std::wstring& label) {
+	if (restart && Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_SESSIONS_RESTARTAS_CONFIRM, label)) != IDYES)
+		return;
+
+	const auto loginSessions = m_app.GetLoginSessions();
+	if (!loginSessions)
+		return;
+	const auto sessions = loginSessions->GetSessions();
+	const auto it = std::ranges::find(sessions, alias, &Features::LoginSessions::Session::Alias);
+	if (it == sessions.end() || it->Expired)
+		return;
+	loginSessions->Select(static_cast<size_t>(it - sessions.begin()));
+	m_restartChoices.Launch(restart);
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::BeginSessionRename(Row& row, const std::string& alias) {

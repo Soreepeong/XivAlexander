@@ -954,6 +954,9 @@ BEGIN
     IDS_SETTINGS_SESSIONS_RENAME_INVALID 
                             "セッション名は UTF-8 で 64 バイト以内で、制御文字を含めることはできません。"
     IDS_SETTINGS_SESSIONS_RENAME_EXISTS "ログインセッション「{}」はすでにあります。"
+    IDS_SETTINGS_SESSIONS_RESTARTAS "このセッションで再起動"
+    IDS_SETTINGS_SESSIONS_LAUNCHAS "このセッションで新しく起動"
+    IDS_SETTINGS_SESSIONS_RESTARTAS_CONFIRM "このゲームを終了して、「{}」でもう一度起動しますか？"
     IDS_SETTINGS_CROWDFIX_STATUS_ACTIVE "動作中"
     IDS_SETTINGS_CROWDFIX_STATUS_OFF "オフ"
     IDS_SETTINGS_CROWDFIX_STATUS_WAITING "ゲームの準備を待機中"
@@ -2405,6 +2408,9 @@ BEGIN
     IDS_SETTINGS_SESSIONS_RENAME_INVALID 
                             "세션 이름은 UTF-8로 64바이트 이하여야 하며, 제어 문자를 포함할 수 없습니다."
     IDS_SETTINGS_SESSIONS_RENAME_EXISTS "로그인 세션 ""{}""이(가) 이미 있습니다."
+    IDS_SETTINGS_SESSIONS_RESTARTAS "이 세션으로 재시작"
+    IDS_SETTINGS_SESSIONS_LAUNCHAS "이 세션으로 새로 실행"
+    IDS_SETTINGS_SESSIONS_RESTARTAS_CONFIRM "이 게임을 종료하고 ""{}"" 세션으로 다시 실행할까요?"
     IDS_SETTINGS_CROWDFIX_STATUS_ACTIVE "작동 중"
     IDS_SETTINGS_CROWDFIX_STATUS_OFF "꺼짐"
     IDS_SETTINGS_CROWDFIX_STATUS_WAITING "게임 준비를 기다리는 중"
@@ -3950,6 +3956,10 @@ BEGIN
                             "A session name must be at most 64 bytes in UTF-8, without control characters."
     IDS_SETTINGS_SESSIONS_RENAME_EXISTS
                             "A login session named ""{}"" already exists."
+    IDS_SETTINGS_SESSIONS_RESTARTAS "Restart as This Session"
+    IDS_SETTINGS_SESSIONS_LAUNCHAS "Launch Another as This Session"
+    IDS_SETTINGS_SESSIONS_RESTARTAS_CONFIRM
+                            "Close this game and start it again as ""{}""?"
     IDS_SETTINGS_CROWDFIX_STATUS_ACTIVE "Active"
     IDS_SETTINGS_CROWDFIX_STATUS_OFF "Turned off"
     IDS_SETTINGS_CROWDFIX_STATUS_WAITING "Waiting for the game"

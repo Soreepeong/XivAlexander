@@ -31,8 +31,9 @@ namespace XivAlexander::Apps::MainApp::Window {
 	public:
 		/// The next restart's choices, kept by the host, by their menu commands.
 		struct RestartChoices {
-			std::function<std::pair<bool, bool>(UINT commandId)> GetState;  // Whether it is chosen, and whether it can be changed.
+			std::function<std::pair<bool, bool>(UINT commandId)> GetState;
 			std::function<void(UINT commandId)> Choose;
+			std::function<void(bool restart)> Launch;
 		};
 
 	private:
@@ -233,6 +234,8 @@ namespace XivAlexander::Apps::MainApp::Window {
 		void AddRestartRows();
 		void AddSessionRows();
 		void BeginSessionRename(Row& row, const std::string& alias);
+
+		void LaunchSession(const std::string& alias, bool restart, const std::wstring& label);
 		void AddFramerateLockingRows();
 		void CreateValueRow(const std::wstring& label, std::function<std::wstring()> getText);
 		void CreateNumberRow(const std::wstring& label, std::function<std::wstring()> getText, std::function<void(const std::wstring&)> setText);

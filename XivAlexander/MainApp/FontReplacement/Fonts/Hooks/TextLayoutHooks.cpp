@@ -7,6 +7,7 @@
 #include "MainApp/FontReplacement/Fonts/Hooks/LayoutContext.h"
 #include "MainApp/FontReplacement/GameCode.h"
 #include "MainApp/FontReplacement/GameUi.h"
+#include "MainApp/FontReplacement/Utilities/GameUtf8.h"
 
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
@@ -137,11 +138,10 @@ FontReplacement::GameFont* FontReplacement::TextLayoutHooks::PickFontDetour(Game
 }
 
 uintptr_t FontReplacement::TextLayoutHooks::LayOutCharacterDetour(uintptr_t analyzer, const uint8_t** text, uintptr_t state) {
-	// For an invalid lead byte the game takes its substitutes straight from the glyph map, which in a copy would draw a game glyph from an
-	// atlas page, so U+3013 is laid out through GetGlyph instead, as a character looked up by itself.
+	// An invalid lead byte bypasses GetGlyph and a truncated sequence steps past the terminator, so U+3013 is laid out instead.
 	static constexpr uint8_t Geta[]{0xE3, 0x80, 0x93, 0};
 	const auto p = *text;
-	const auto invalid = m_state.IsOn() && ((*p >= 0x80 && *p < 0xC0) || *p >= 0xF8);
+	const auto invalid = m_state.IsOn() && *p >= 0x80 && (*p < 0xC0 || *p >= 0xF8 || GameUtf8::CharacterLength(p) == 0);
 
 	const auto vtbl = *reinterpret_cast<const uintptr_t*>(analyzer);
 	const auto outer = m_context.EnterCharacter(invalid ? nullptr : p, vtbl != m_rendererVtbl && vtbl != m_renderCountVtbl, state);
@@ -149,7 +149,12 @@ uintptr_t FontReplacement::TextLayoutHooks::LayOutCharacterDetour(uintptr_t anal
 	if (invalid) {
 		*text = Geta;
 		const auto res = m_layOutCharacterHook->Original(analyzer, text, state);
-		*text = p + 1;
+		auto next = p + 1;
+		if (*p >= 0xC0 && *p < 0xF8) {
+			while (*next)
+				++next;
+		}
+		*text = next;
 		return res;
 	}
 	return m_layOutCharacterHook->Original(analyzer, text, state);
