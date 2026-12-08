@@ -1,6 +1,8 @@
 ## Download [here](https://github.com/Soreepeong/XivAlexander/releases)
 * Use [**Releases**](https://github.com/Soreepeong/XivAlexander/releases) section on the sidebar. Don't download using the green Code button.
 
+NOTE: none of the hosts/domains that includes "xivalex(ander)" are mine. I only handle this GitHub repository.
+
 # XivAlexander
 Latency mitigation and a bunch of modding tools mixed into one giant mishmash of a program.
 
