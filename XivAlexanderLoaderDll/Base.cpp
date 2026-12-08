@@ -154,7 +154,7 @@ Loader::Str Loader::FormatArgs(const wchar_t* fmt, const wchar_t* const* args, s
 void Loader::DebugPrintText(const Str& s) {
 	auto line = Str(L"XivAlexanderLoader: ");
 	line.Append(s).Append(L'\n');
-	OutputDebugStringW(line.c_str());
+	OutputDebugStringW(line.CStr());
 }
 
 Loader::Str Loader::ErrorText(const wchar_t* context, DWORD code) {
@@ -192,15 +192,16 @@ const wchar_t* Loader::FileNameOf(const wchar_t* path) {
 Loader::Str Loader::DirectoryOf(const wchar_t* path) {
 	const auto name = FileNameOf(path);
 	auto len = static_cast<size_t>(name - path);
-	// Keeps "C:\" and "\\" whole, as std::filesystem::path::parent_path does.
-	if (len > 1 && !(len == 3 && path[1] == L':'))
+	const auto sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+	// Keep drive roots ("C:\") and UNC prefix ("\\") intact to match std::filesystem::path::parent_path.
+	if (len > 1 && !(len == 3 && path[1] == L':') && !(len == 2 && sep(path[0]) && sep(path[1])))
 		--len;
 	return {path, len};
 }
 
 Loader::Str Loader::Join(const Str& dir, const wchar_t* name) {
 	auto res = dir;
-	if (!res.empty() && res[res.size() - 1] != L'\\' && res[res.size() - 1] != L'/')
+	if (!res.Empty() && res[res.Size() - 1] != L'\\' && res[res.Size() - 1] != L'/')
 		res.Append(L'\\');
 	return res.Append(name);
 }
@@ -264,9 +265,9 @@ Loader::Str Loader::TranslatePath(const wchar_t* path, const wchar_t* relativeTo
 		}
 		size = len;
 	}
-	auto combined = IsAbsolutePath(expanded.c_str()) ? expanded : Join(relativeTo, expanded.c_str());
+	auto combined = IsAbsolutePath(expanded.CStr()) ? expanded : Join(relativeTo, expanded.CStr());
 	Str full;
-	return GetFullPath(combined.c_str(), full) ? full : combined;
+	return GetFullPath(combined.CStr(), full) ? full : combined;
 }
 
 Loader::Str Loader::FromUtf8(const char* s, size_t n) {
@@ -321,16 +322,23 @@ Loader::Str Loader::SystemDirectory() {
 Loader::Str Loader::KnownFolder(const GUID& id) {
 	using SHGetKnownFolderPathFn = HRESULT(WINAPI*)(const GUID&, DWORD, HANDLE, PWSTR*);
 	using CoTaskMemFreeFn = void(WINAPI*)(void*);
+	constexpr DWORD KfFlagCreate = 0x00008000;
+	constexpr DWORD KfFlagInit = 0x00000800;
+
 	Str res;
 	const auto hShell32 = LoadLibraryW(L"shell32.dll");
 	const auto hOle32 = LoadLibraryW(L"ole32.dll");
 	const auto pGet = hShell32 ? reinterpret_cast<SHGetKnownFolderPathFn>(GetProcAddress(hShell32, "SHGetKnownFolderPath")) : nullptr;
 	const auto pFree = hOle32 ? reinterpret_cast<CoTaskMemFreeFn>(GetProcAddress(hOle32, "CoTaskMemFree")) : nullptr;
 	PWSTR psz = nullptr;
-	if (pGet && pGet(id, 0x00008000 /* KF_FLAG_CREATE */ | 0x00000800 /* KF_FLAG_INIT */, nullptr, &psz) == S_OK && psz)
+	if (pGet && pGet(id, KfFlagCreate | KfFlagInit, nullptr, &psz) == S_OK && psz)
 		res = psz;
 	if (psz && pFree)
 		pFree(psz);
+	if (hOle32)
+		FreeLibrary(hOle32);
+	if (hShell32)
+		FreeLibrary(hShell32);
 	return res;
 }
 
@@ -414,10 +422,10 @@ bool Loader::IsXivAlexanderDll(const wchar_t* path) {
 			query.Append(L"\\FileDescription");
 			wchar_t* value = nullptr;
 			UINT cch = 0;
-			if (!VerQueryValueW(block, query.c_str(), reinterpret_cast<void**>(&value), &cch) || !value)
+			if (!VerQueryValueW(block, query.CStr(), reinterpret_cast<void**>(&value), &cch) || !value)
 				continue;
 			const auto text = Str(value, Length(value));
-			result = text.size() && (lstrcmpW(text.c_str(), L"XivAlexander Loader DLL") == 0 || lstrcmpW(text.c_str(), L"XivAlexander Main DLL") == 0);
+			result = text.Size() && (lstrcmpW(text.CStr(), L"XivAlexander Loader DLL") == 0 || lstrcmpW(text.CStr(), L"XivAlexander Main DLL") == 0);
 		}
 	}
 	Free(block);
@@ -442,7 +450,6 @@ HWND Loader::FindGameMainWindow() {
 
 const wchar_t* Loader::LoadStr(UINT id) {
 	const wchar_t* p = nullptr;
-	// Loader.rc is compiled with null-terminated strings.
 	if (LoadStringW(g_module, id, reinterpret_cast<LPWSTR>(&p), 0) > 0 && p)
 		return p;
 	return L"";
@@ -486,7 +493,7 @@ int Loader::ShowMessageBox(HWND hwnd, const wchar_t* text, UINT type) {
 	const auto hActCtx = CreateActCtxW(&actCtx);
 	ULONG_PTR cookie = 0;
 	const auto activated = hActCtx != INVALID_HANDLE_VALUE && ActivateActCtx(hActCtx, &cookie);
-	const auto result = MessageBoxW(hwnd, text, title.c_str(), type);
+	const auto result = MessageBoxW(hwnd, text, title.CStr(), type);
 	if (activated)
 		DeactivateActCtx(0, cookie);
 	if (hActCtx != INVALID_HANDLE_VALUE)
@@ -498,6 +505,10 @@ void Loader::OpenUrl(const wchar_t* url) {
 	using ShellExecuteWFn = HINSTANCE(WINAPI*)(HWND, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, INT);
 	const auto hShell32 = LoadLibraryW(L"shell32.dll");
 	const auto pfn = hShell32 ? reinterpret_cast<ShellExecuteWFn>(GetProcAddress(hShell32, "ShellExecuteW")) : nullptr;
-	if (!pfn || reinterpret_cast<INT_PTR>(pfn(nullptr, nullptr, url, nullptr, nullptr, SW_SHOW)) <= 32)
-		ShowMessageBox(nullptr, Format(LoadStr(IDS_ERROR_UNEXPECTED), LastErrorText(L"ShellExecuteW")).c_str(), MB_OK | MB_ICONERROR);
+	const auto ok = pfn && reinterpret_cast<INT_PTR>(pfn(nullptr, nullptr, url, nullptr, nullptr, SW_SHOW)) > 32;
+	const auto err = ok ? ERROR_SUCCESS : GetLastError();
+	if (hShell32)
+		FreeLibrary(hShell32);
+	if (!ok)
+		ShowMessageBox(nullptr, Format(LoadStr(IDS_ERROR_UNEXPECTED), ErrorText(L"ShellExecuteW", err)).CStr(), MB_OK | MB_ICONERROR);
 }

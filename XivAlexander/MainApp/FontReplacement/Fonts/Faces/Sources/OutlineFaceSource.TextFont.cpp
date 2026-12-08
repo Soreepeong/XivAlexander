@@ -11,18 +11,6 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 using namespace FontChanger::FixedSizeFont;
 
-namespace {
-	// Overlapping glyphs keep the larger coverage; (x, y) is where the coverage's top left goes.
-	void BlitInto(uint8_t* buffer, size_t stride, int destWidth, int destHeight, const FontReplacement::RasterGlyph& g, int x, int y) {
-		for (auto row = (std::max)(0, -y); row < g.Height && row + y < destHeight; row++) {
-			for (auto col = (std::max)(0, -x); col < g.Width && col + x < destWidth; col++) {
-				auto& d = buffer[(static_cast<size_t>(row + y) * destWidth + col + x) * stride];
-				d = (std::max)(d, g.Alpha[static_cast<size_t>(row) * g.Width + col]);
-			}
-		}
-	}
-}
-
 class FontReplacement::OutlineFaceSource::TextFont final : public default_abstract_fixed_size_font {
 	OutlineFaceSource& m_font;
 	float m_size;
@@ -99,7 +87,6 @@ public:
 							glyphs.back().Advance += spacing;
 					}
 
-					// Shaping stops at a glyph the font lacks.
 					if (start < run.End)
 						start += start + 1 < run.End && IS_SURROGATE_PAIR(wide[start], wide[start + 1]) ? 2 : 1;
 				}
@@ -129,7 +116,7 @@ public:
 		if (!IsGlyph(glyphIndex))
 			return false;
 		const auto index = static_cast<uint16_t>(glyphIndex);
-		const auto g = m_font.RasterizeRun(m_size, &index, &s_zero, nullptr, 1, originX, 0, m_transform, originY);
+		const auto g = m_font.RasterizeRun(m_size, &index, &Zero, nullptr, 1, originX, 0, m_transform, originY);
 		gm = {g.Left, g.Top, g.Left + g.Width, g.Top + g.Height, 0};
 		return true;
 	}
@@ -145,13 +132,13 @@ public:
 		if (!IsGlyph(glyphIndex))
 			return false;
 		const auto index = static_cast<uint16_t>(glyphIndex);
-		const auto g = m_font.RasterizeRun(m_size, &index, &s_zero, nullptr, 1, drawX, 0, m_transform, drawY);
-		BlitInto(pBuf, stride, destWidth, destHeight, g, g.Left, g.Top);
+		const auto g = m_font.RasterizeRun(m_size, &index, &Zero, nullptr, 1, drawX, 0, m_transform, drawY);
+		RasterGlyph::BlitMax(pBuf, stride, destWidth, destHeight, g, g.Left, g.Top);
 		return true;
 	}
 
 private:
-	static constexpr float s_zero = 0;
+	static constexpr float Zero = 0;
 
 	[[nodiscard]] bool IsGlyph(uint32_t glyphIndex) const { return glyphIndex && glyphIndex < m_font.m_font->GetFace(m_size)->GetGlyphCount(); }
 };

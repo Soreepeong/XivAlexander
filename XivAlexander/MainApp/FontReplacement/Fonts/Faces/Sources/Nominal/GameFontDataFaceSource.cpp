@@ -13,7 +13,7 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// AtkFontManager.BuildFont drops the first column of the IME indicators (U+E020-E027) and U+E0BB in fonts larger than 35 px.
+	// Fonts larger than 35 px drop the first column of IME indicators (U+E020..U+E027) and U+E0BB.
 	int GetDroppedColumns(const xivres::fontdata::glyph_entry* g, float fontSize) {
 		const auto c = g->codepoint();
 		return fontSize > 35 && (c >= 0xE020 && c <= 0xE027 || c == 0xE0BB) && *g->BoundingWidth > 0 ? 1 : 0;
@@ -28,6 +28,27 @@ struct FontReplacement::GameFontDataFaceSource::Shared {
 	explicit Shared(const std::filesystem::path& gamePath)
 		: Installation(gamePath) {}
 
+	std::pair<std::shared_ptr<xivres::unpacked_stream>, bool> GetFile(const std::string& path) const {
+		try {
+			return {Installation.get_file(path), false};
+		} catch (const std::exception&) {
+			constexpr std::string_view prefix = "common/font/";
+			if (!path.starts_with(prefix))
+				throw;
+			const auto rel = std::string_view(path).substr(prefix.size());
+			auto stream = Installation.get_file(std::format("common/bench/font/{}", rel));
+			if (stream->size() == 0 && rel.ends_with(".fdt")) {
+				try {
+					auto lobby = Installation.get_file(std::format("common/bench/font/{}_lobby.fdt", rel.substr(0, rel.size() - 4)));
+					if (lobby->size() > 0)
+						return {std::move(lobby), true};
+				} catch (const std::exception&) {
+				}
+			}
+			return {std::move(stream), false};
+		}
+	}
+
 	std::shared_ptr<xivres::texture::memory_mipmap_stream> GetTexture(const std::string& path) {
 		const auto lock = std::scoped_lock(Mutex);
 		if (const auto it = Textures.find(path); it != Textures.end())
@@ -35,7 +56,7 @@ struct FontReplacement::GameFontDataFaceSource::Shared {
 
 		std::shared_ptr<xivres::texture::memory_mipmap_stream> texture;
 		try {
-			texture = xivres::texture::memory_mipmap_stream::as_argb8888(*xivres::texture::stream(Installation.get_file(path)).mipmap_at(0, 0));
+			texture = xivres::texture::memory_mipmap_stream::as_argb8888(*xivres::texture::stream(GetFile(path).first).mipmap_at(0, 0));
 		} catch (const std::exception& e) {
 			Host::Warning("The game font texture {} can't be read: {}", path, e.what());
 		}
@@ -58,7 +79,7 @@ FontReplacement::GameFontDataFaceSource::GameFontDataFaceSource(std::shared_ptr<
 std::unique_ptr<FontReplacement::GameFontDataFaceSource> FontReplacement::GameFontDataFaceSource::Create(const FontChanger::Structs::FontElement& def, const std::string& fontName) {
 	using namespace FontChanger::FixedSizeFont;
 
-	// On a tie, the smaller: fonts are listed smallest first.
+	// Fonts are listed smallest first, so ties pick the smaller size.
 	const game_fontdata_definition* gameFont = nullptr;
 	for (const auto type : get_font_types()) {
 		for (const auto& d : get_fontdata_definition(type)) {
@@ -75,8 +96,9 @@ std::unique_ptr<FontReplacement::GameFontDataFaceSource> FontReplacement::GameFo
 
 	try {
 		auto shared = GetShared();
-		auto fdt = std::make_shared<xivres::fontdata::stream>(*shared->Installation.get_file(gameFont->Path));
-		const auto format = get_font_tex_filename_format(gameFont->FontType);
+		auto [file, usedLobby] = shared->GetFile(gameFont->Path);
+		auto fdt = std::make_shared<xivres::fontdata::stream>(*file);
+		const auto format = get_font_tex_filename_format(usedLobby ? xivres::font_type::font_lobby : gameFont->FontType);
 		if (!format)
 			throw std::runtime_error("The font type's textures are unknown.");
 		return std::unique_ptr<GameFontDataFaceSource>(new GameFontDataFaceSource(std::move(shared), std::move(fdt), format, def.Size));
@@ -96,7 +118,7 @@ std::shared_ptr<FontChanger::FixedSizeFont::fixed_size_font> FontReplacement::Ga
 	try {
 		const auto shared = GetShared();
 		return std::make_shared<fontdata_fixed_size_font>(
-			std::make_shared<xivres::fontdata::stream>(*shared->Installation.get_file(def->Path)),
+			std::make_shared<xivres::fontdata::stream>(*shared->GetFile(def->Path).first),
 			std::vector<std::shared_ptr<xivres::texture::memory_mipmap_stream>>{},
 			def->Family,
 			def->Subfamily);

@@ -2,7 +2,12 @@
 #include "Game/SignatureDefinitions.h"
 
 #include <algorithm>
+#include <bit>
+#include <iterator>
 #include <map>
+#include <ranges>
+#include <set>
+#include <tuple>
 #include <utility>
 
 #include <xivres/pe_image.h>
@@ -18,11 +23,10 @@ namespace XivAlexander::Game {
 	const Signatures::RegexSignature RipRelativeLea(R"([\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....))");
 	const Signatures::RegexSignature StringIndirectionResolver(R"(\x8b\x01\x25\xff\xff\xff\x00\x48\x03\xc1)");
 	const Signatures::RegexSignature CutSceneLanguageGetter(R"(\xE8(....)[\x48\x49]\x63[\x50-\x53\x55-\x57]\x1C)");
-	// cmp byte ptr [key], '_'; jnz; lea rdx, "_rsv_"
+	// Tests "_rsv_" prefix on incoming key.
 	const Signatures::RegexSignature RsvKeyPrefixTest(R"(\x80[\x38-\x3F\x78-\x7F].{0,2}\x5F(?:\x75.|\x0F\x85....)\x48\x8D\x15(....))");
-	// The column string's resolver: mov rdx, [resolver]; test rdx, rdx; jz; mov rcx, rax; jmp rdx
+	// Tail call through resolved column string pointer.
 	const Signatures::RegexSignature RsvResolverTailCall(R"(\x48\x8B\x15(....)\x48\x85\xD2\x74.\x48\x8B\xC8\x48?\xFF\xE2)");
-	// lea rax, function; (up to 8 bytes); mov [pointer], rax
 	const Signatures::RegexSignature FunctionPointerStore(R"(\x48\x8D\x05(....).{0,8}\x48\x89\x05(....))");
 
 	const Signatures::RegexSignature OodleInit(R"(\x75.\x48\x8d\x15....\x48\x8d\x0d....\xe8(....)\xc6\x05....\x01.{0,256}\x75.\xb9(....)\xe8(....)(?:\x45\x33\xc0\x33\xd2|\x33\xd2\x45\x33\xc0)\x48\x8b\xc8\xe8.....{0,6}\x41\xb9(....)\xba.....{0,6}\x48\x8b\xc8\xe8(....))");
@@ -40,17 +44,17 @@ namespace XivAlexander::Game {
 	const Signatures::RegexSignature AudioSamplingRateImmediate(R"(\xC7(?:\x45.|\x44\x24.|\x85....|\x84\x24....)(\x80\xBB\x00\x00)\xC7(?:\x45.|\x44\x24.|\x85....|\x84\x24....)\x0F\x00\x00\x00)");
 	const Signatures::RegexSignature AudioSamplingRateGetter(R"(\x8B\x05(....)\xC3)");
 
-	// The stream attribute query; attribute 0 is the channel count, read from the stream.
+	// Stream attribute query (attribute 0 reads channel count).
 	const Signatures::RegexSignature MssAsiAttribute(R"(\x85\xD2\x74.\x83\xFA\x01\x74\x03\x33\xC0\xC3\xB8\x10\x00\x00\x00\xC3\x8B\x41(.)\xC3)");
-	// The game opening a stream with its fetch callback.
 	const Signatures::RegexSignature MssAsiOpen(R"([\x44\x45]\x8B[\x40-\x43\x45-\x47]\x20\x48\x8D\x15(....)[\x48\x49]\x8B[\xC8-\xCF]\xE8(....))");
-	// The open allocating the stream.
 	const Signatures::RegexSignature MssAsiOpenAllocation(R"(\xB9(....)(?:\xFF\xD0|\xFF\x15....))");
-	// The process fetching what is pending, then adding to the fetched bytes.
+	// Fetches pending bytes in process and advances fetched count.
 	const Signatures::RegexSignature MssAsiProcessFetch(R"(\x44\x8B[\x48-\x4B\x4D-\x4F](.).{0,12}?[\x48\x49]\x8B[\x48-\x4B\x4D-\x4F](.).{0,12}?\x41?\xFF[\x50-\x53\x55-\x57](.)\x41?\x01[\x40-\x43\x45-\x47](.).{0,4}?\x41?\xC7[\x40-\x43\x45-\x47]\1\xFF\xFF\xFF\xFF)");
-	// The decoder set-up storing the source buffer, then fetching its first bytes into it: callback(user, source, bytes, 0).
+	const Signatures::RegexSignature MssAsiProcessFetchHoisted(R"([\x48\x49\x4C\x4D]\x8B[\x40-\x7F](.).{0,12}?\x44\x8B[\x48-\x4B\x4D-\x4F](.).{0,12}?[\x48\x49]\x8B[\x48-\x4B\x4D-\x4F](.).{0,12}?\x41?\xFF[\xD0-\xD7]\x41?\x01[\x40-\x43\x45-\x47](.).{0,4}?\x41?\xC7[\x40-\x43\x45-\x47]\2\xFF\xFF\xFF\xFF)");
+	// Stores source buffer and fetches initial peek bytes in decoder setup.
 	const Signatures::RegexSignature MssAsiSetUpFetch(R"([\x48\x49]\x89[\x40-\x43\x45-\x47](.)[\x48\x4D]\x85\xC0(?:\x75.|\x0F\x85....).{0,96}?[\x48\x49]\x8B[\x48-\x4B\x4D-\x4F](.)\x45\x33\xC9\x41\xB8(....).{0,8}?[\x48\x49]\x8B[\xD0-\xD7]\x41?\xFF[\x50-\x53\x55-\x57](.))");
-	// The game's fetch callback testing its flags: end of stream, then marking the stream for reinitialisation.
+	const Signatures::RegexSignature MssAsiSetUpFetchHoisted(R"([\x48\x49]\x89[\x40-\x43\x45-\x47](.).{0,6}?[\x48\x4D]\x85\xC0(?:\x75.|\x0F\x85....).{0,96}?[\x48\x49\x4C\x4D]\x8B[\x40-\x7F](.).{0,8}?\x45\x33\xC9.{0,8}?[\x48\x49]\x8B[\x48-\x4B\x4D-\x4F](.).{0,8}?\x41\xB8(....).{0,12}?\x41?\xFF[\xD0-\xD7])");
+	// Tests and updates stream flags in the game's ASI fetch callback.
 	const Signatures::RegexSignature FfxivAsiFetchFlags(R"(\x0F\xB6\x41(.)\xA8(.)(?:\x0F\x85....|\x75.)\xA8.\x74.\x0C(.)\x88\x41\1)");
 	const Signatures::RegexSignature MssAsiSetUpDecoder(R"([\x48-\x4F]\x8B[\x00-\x3F][\x40-\x4F]?\x89[\x40-\x7F]\x38[\x48-\x4F]\x8B[\x00-\x3F][\x40-\x4F]?\x89[\x40-\x7F]\x34[\x48-\x4F]\x8B[\x00-\x3F]\xC7[\x40-\x47]\x30\x00\x00\x01\x00)");
 	const Signatures::RegexSignature MssAsiProcess(R"(\xFF\x41\x3C[\x40-\x4F]?\x8B[\xC0-\xFF]\x83\x79\x3C\x01)");
@@ -59,7 +63,7 @@ namespace XivAlexander::Game {
 	const Signatures::RegexSignature SoundVoiceInit(R"([\x48-\x4F]\x8B[\xC0-\xFF]\x41\x83\xF8(.)(?:\x0F\x8F....|\x7F.|\x7E.\x83\xC8\xFF\xC3|\x7E.\xB8\xFF\xFF\xFF\xFF\xC3)\x45\x85\xC9(?:\x0F\x84....|\x74.)[\x48\x4C]\x8B[\x44\x4C\x54\x5C\x64\x6C\x74\x7C]\x24\x28[\x48-\x4F]\x89[\x80-\xBF])");
 	const Signatures::RegexSignature SoundVoiceVtable(R"([\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)[\x48-\x4F]\x8B[\xC0-\xFF][\x48-\x4F]\x89[\x00-\x3F](?:[\x48\x49]\x8D[\x50-\x57]\x30|[\x48\x49]\x83[\xC0-\xC7]\x30\xFF\x15))");
 	const Signatures::RegexSignature SoundVoiceRender(R"([\x40-\x4F]?\x83[\xB8-\xBB\xBD-\xBF](....)\x03.{0,8}?(?:\x0F\x85....|\x75.)[\x40-\x4F]?\x83[\xB8-\xBB\xBD-\xBF](....)\x00(?:\x0F\x8E....|\x7E.)\xE8(....))");
-	// The submit's state test, then the test of the queued buffers against the most it queues.
+	// Checks voice state and queued buffer limit in submit.
 	const Signatures::RegexSignature SoundVoiceSubmit(R"(\xF7[\x80-\x83\x85-\x87](....)(....).{0,24}?[\x40-\x4F]?\x8B[\x80-\xBF](....)[\x40-\x4F]?\x83[\xF8-\xFF](.)(?:\x0F\x8D....|\x7D.))");
 	const Signatures::RegexSignature SoundVoiceSetMarker(R"(\xF7[\x80-\x83\x85-\x87](....)(....)\x74.\x89[\x90-\x93\x95-\x97](....)\x33\xC0\xC3)");
 	const Signatures::RegexSignature SoundVoiceStoreImmediate(R"(\xC7[\x80-\x83\x85-\x87](....)(....))");
@@ -68,88 +72,77 @@ namespace XivAlexander::Game {
 
 	const Signatures::RegexSignature MessageLoop(R"(\xE8(....)\x84\xc0\x75\xf7)");
 
-	// Callers of the login, which check lobby state 4 or 0x3B first; the login's own code changes too often to match.
+	// Lobby login callers testing lobby state 4 or 0x3B.
 	const Signatures::RegexSignature LobbyLoginCaller(R"(\x8B[\x80-\xBF]....\x83\xF8\x04(?:\x74.|\x0F\x84....)\x83\xF8\x3B.{0,80}?\xE8(....))");
-	// Near its start, the login tests its last argument to choose between two ways of logging in.
 	const Signatures::RegexSignature LobbyLoginLastArgumentTest(R"(\x80\xBC\x24....\x00)");
 
-	// AgentLobby's OK handler of a lobby error dialog, which reads the error code from the dialog result right away.
+	// AgentLobby OK handler for a lobby error dialog.
 	const Signatures::RegexSignature LobbyErrorDialog(R"(\x40\x53\x48\x83\xEC\x30\x48\x8B\xD9\x49\x8B\xC8\xE8(....)\x8B\xD0)");
-	// What it reads the code with: zero unless the AtkValue has a type, else the u32 value.
+	// Reads uint32 value from AtkValue when typed.
 	const Signatures::RegexSignature AtkValueUIntGetter(R"(\xF6\x01(.)\x75.\x33\xC0\xC3\x8B\x41(.)\xC3)");
-	// The Utf8String copy constructor reading the source's size, length and empty flag.
+	// Utf8String copy constructor reading size, length, and empty flag.
 	const Signatures::RegexSignature Utf8StringCopy(R"([\x48\x49]\x8B[\x50-\x57](.)\xE8....[\x4C\x4D]\x8B[\x40-\x47](.)[\x48\x49]\x8B[\x10-\x17][\x48\x49]\x8B[\x08-\x0F]\xE8....[\x48\x49]\x8B[\x40-\x47](.)[\x48\x49]\x89[\x40-\x47]\3[\x40-\x4F]?\x0F\xB6[\x40-\x47](.))");
 
-	// The IME mode getter's ImmGetOpenStatus, then ImmGetConversionStatus, on a global HIMC, with either form of its early return.
+	// IME mode getter querying ImmGetOpenStatus and ImmGetConversionStatus.
 	const Signatures::RegexSignature ImeStatusQueries(R"(\x48\x8B\x0D(....)(?:\xE8|\xFF\x15)(....)\x85\xC0(?:\x74.|\x0F\x84....|\x75.{1,16}?)\x48\x8B\x0D(....)(?:\x4C\x8D\x44\x24.\x48\x8D\x54\x24.|\x48\x8D\x54\x24.\x4C\x8D\x44\x24.)(?:\xE8|\xFF\x15)(....))");
-	// bt eax, 8: tests IME_CMODE_NOCONVERSION, which only the IME mode getter does after those queries.
+	// Tests IME_CMODE_NOCONVERSION in the IME mode getter.
 	const Signatures::RegexSignature ImeNoConversionTest(R"(\x0F\xBA\xE0\x08)");
 
-	// The call of Kernel::SwapChain::Present in DeviceDX11::PostTick's render thread path, which then jumps over the other path's call.
+	// Kernel::SwapChain::Present call on DeviceDX11::PostTick's render thread path.
 	const Signatures::RegexSignature SwapChainPresentCall(R"([\x48\x49]\x8B[\x48-\x4B\x4D-\x4F]\x70\xE8(....)\x41?\xC6[\x40-\x47]\x79\x00\xEB)");
-	// AtkServer::SetDrawState staging the blend state (masked to its 27 bits) and clearing a flag after it, then the texture's width over the divisor.
+	// AtkServer::SetDrawState staging blend state and reading texture width.
 	const Signatures::RegexSignature AtkServerSetDrawStateBody(R"(\x25\xFF\xFF\xFF\x07\x89[\x80-\xBF]....\xC6[\x80-\xBF]....\x00.{0,400}?\x48\x85\xC0(?:\x74.|\x0F\x84....)\x8B[\x40-\x7F](.)\x33\xD2\xF7[\xF0-\xF7])");
-	// AtkServer::SetRenderTexture's begin: the command's flags, then the AtkServer flag it sets while drawing into the texture.
+	// AtkServer::SetRenderTexture setting render-to-texture flag.
 	const Signatures::RegexSignature AtkServerBeginRenderTexture(R"(\x81[\xE0-\xE7]\x01\x00\x00\xFF.{0,16}?\x83[\xC8-\xCF]\x01\x89[\x40-\x7F]\x08.{0,8}?\xC6[\x80-\xBF](....)\x01)");
 
-	// The pre-present notifier walk before that call: the game's, or SkipIdleNotifiers' rewrite of it.
+	// Pre-present notifier walk (stock or SkipIdleNotifiers rewrite).
 	const Signatures::RegexSignature PrePresentNotifierWalk(R"(\x48\x8D\x0D....\xFF\x15....(?:\x48\x8B\x1D....\x48\x85\xDB\x74.\x48\x8B\x03\x48\x8B\xCB\xFF\x50\x10|\x48\xB9.{8}\x48\xB8.{8}\xFF\xD0\xEB))");
 
-	// ExcelModuleInterface::GetLanguage's end: the module's language minus one into a static, and its address returned.
+	// ExcelModuleInterface::GetLanguage caching 0-based language static.
 	const Signatures::RegexSignature ExcelLanguageGetterBody(R"(\xE8....\xFF\xC8\x89\x05(....)\x48\x8D\x05(....))");
-	// Localize::ProcessNoun loading the Attributive sheet once: the interface, the name, then where it keeps the sheet.
+	// Localize::ProcessNoun loading the Attributive sheet.
 	const Signatures::RegexSignature LocalizeAttributiveLoad(R"([\x48\x49]\x8B[\x48-\x4F](.)\x48\x8D\x15(....)\x48\x8B\x49\x08\xE8....[\x48\x49]\x89[\x40-\x47](.)\x48\x85\xC0)");
-	// Then the language it picks the handler by: the interface, the call, and the switch over eight languages.
+	// Localize::ProcessNoun language switch.
 	const Signatures::RegexSignature LocalizeLanguageSwitch(R"([\x48\x49]\x8B[\x48-\x4F](.).{0,24}?\xE8(....).{0,4}?[\x48\x4C]\x63[\x00-\x3F]\x83[\xF8-\xFF]\x07\x0F\x87)");
-	// Its map lookup at the start: the head from the map, then the map itself.
+	// Localize::ProcessNoun loading head node from noun handler map.
 	const Signatures::RegexSignature LocalizeMapLoad(R"([\x48\x4C]\x8B[\x41\x49\x51\x59\x61\x69\x71\x79](.)[\x48\x4C]\x8D[\x41\x49\x51\x59\x61\x69\x71\x79]\1)");
 	const Signatures::RegexSignature MapNodeIsNilTest(R"(\x80[\x78-\x7F](.)\x00)");
-	// A found node's handler formatting the noun: its vtable slot 1.
 	const Signatures::RegexSignature LocalizeNodeHandlerCall(R"(\x48\x8B[\x88-\x8F](....)(?:[\x48\x49\x4C\x4D]\x8B[\xC0-\xFF]){0,3}\x48\x8B\x01\xFF\x50\x08)");
-	// A new node: allocated, then its colour and nil flag cleared together.
 	const Signatures::RegexSignature LocalizeNodeAllocation(R"(\xB9(....)\x41\xB8....\xE8)");
 	const Signatures::RegexSignature LocalizeNodeColourClear(R"(\x66\x41?\xC7[\x40-\x47](.)\x00\x00)");
-	// The noun macro handler comparing the macro's language with the sheets'.
+	// Noun macro handler comparing macro language with loaded sheet language.
 	const Signatures::RegexSignature NounMacroLanguageTest(R"([\x48\x49]\x8B(?:[\x48-\x4B\x4D-\x4F](.)|\x4C\x24(.))\xE8(....)\x8B([\x85\x8D\x95\x9D\xA5\xAD\xB5\xBD])(....)\x39([\x00-\x3F])\x74(.))");
-	// The wrapper setting its CJK flag from the language (chs and later).
+	// Text wrapper CJK flag initialization.
 	const Signatures::RegexSignature TextWrapCjkFlag(R"([\x48\x49]\x8B[\x48-\x4F](.).{0,24}?\xE8(....).{0,16}?\x83\x38\x04\x0F\x9D\xC0\x88[\x80-\x83\x85-\x87](....))");
-	// Its test of what the set-up stores, first thing.
 	const Signatures::RegexSignature TextWrapFontsTest(R"(\x48\x83\x79(.)\x00)");
-	// The wrapper set-up setting the Korean flag (ko only), and storing its argument first.
+	// Text wrapper setup initializing Korean break flag.
 	const Signatures::RegexSignature TextWrapKoreanFlag(R"([\x48\x49]\x8B[\x48-\x4F](.)\xE8(....).{0,8}?\x83\x38\x06\x0F\x94\xC0\x88[\x80-\x83\x85-\x87](....))");
 	const Signatures::RegexSignature TextWrapSetupStore(R"(\x48\x89\x51(.))");
-	// AtkModule::Initialize calling the set-up for its wrapper with what it stores, both inside AtkModule.
+	// AtkModule::Initialize calling wrapper setup.
 	const Signatures::RegexSignature TextWrapSetupCall(R"(\x48\x8D([\x88-\x8F])(....).{0,16}?\x48\x8D([\x90-\x97])(....)\xE8(....))");
-	// AddonTalk::OnRefresh: 3 into a register, then the language from the number array tested for en, de and fr.
+	// AddonTalk::OnRefresh language test for en/de/fr.
 	const Signatures::RegexSignature TalkLanguageBranch(R"(\x41([\xB8-\xBF])\x03\x00\x00\x00.{0,12}?\x8B([\x40-\x7F])\x0C(\x8B[\xC8-\xCF])\x83\xE9\x01\x74(.)\x83\xE9\x01\x74(.)\x83\xF9\x01\x74(.))");
-	// Their side: 4 lines into the line count, font size 14, line spacing 20.
 	const Signatures::RegexSignature TalkFourLines(R"([\x48\x49]\x8B[\x88-\x8F]....\xB8\x04\x00\x00\x00(?:\x45\x33\xC0)?\x66\x89[\x80-\x87](....)\xB2\x0E\xE8(....)\xB2\x14)");
-	// The other side: the register's 3 into the line count, then the ULD's font size.
 	const Signatures::RegexSignature TalkThreeLines(R"(\x66\x44\x89([\x80-\xBF])(....)\xE8(....))");
-	// AddonTalkSubtitle: scale 1, then for ja, chs, cht and tc the other scale.
+	// AddonTalkSubtitle language scale branch.
 	const Signatures::RegexSignature SubtitleLanguageScale(R"(\xF3\x0F\x10([\x05\x0D\x15\x1D\x25\x2D\x35\x3D])(....).{0,24}?\x8B[\x40-\x7F]\x0C(\x85[\xC0-\xFF])\x74(.)(?:\x2B[\xC0-\xFF]|\x83[\xE8-\xEF]\x04)\x74(.)\x83[\xE8-\xEF]\x01\x74(.)\x83[\xF8-\xFF]\x02\x75(.)(\xF3\x0F\x10\1(....))\xF3\x0F\x11)");
 
-	// PronounModule::ProcessShellCommandMessage's byte limit for the text checker.
+	// PronounModule::ProcessShellCommandMessage max text length check.
 	const Signatures::RegexSignature ShellCommandMessageLimit(R"(\xC7\x44\x24.\xFF\x03\x00\x00\x48\x8D[\x81\x89\x91\x99\xA1\xA9\xB1\xB9](....)\x4C\x89\x44\x24.)");
 
-	// The signatures below are from CrowdFix (SheepGoMeh).
-
-	// The call of TaskManager::ExecuteAllTasks in Framework::Tick.
+	// CrowdFix signatures.
 	const Signatures::RegexSignature TaskManagerExecuteAllTasksCall(R"(\xE8(....)\x48\x8B\x8B....\x48\x85\xC9\x74.\xF3\x0F\x10\x8B)");
-	// A call to the culling manager getter, which starts with mov rax, [g_CullingManager].
+	const Signatures::RegexSignature TaskManagerExecuteAllTasksBody(R"(\x48\x89\x51.\x48\x8B[\xC0-\xFF]\x48\x8B[\xC0-\xFF]\x39[\x40-\x7F](.)\x76..{0,16}?\x48\x6B[\xC0-\xFF]\x78\x48\x03[\x40-\x7F].\x48\x8B\x01\xFF\x50\x08\xFF[\xC0-\xC7]\x3B[\x40-\x7F]\1\x72.)");
 	const Signatures::RegexSignature CullingManagerGetterCall(R"(\xE8(....)\x48\x8B\x05....\x83\x60..\xE8)");
 	const Signatures::RegexSignature CullingManagerGetter(R"(\x48\x8B\x05(....))");
 
-	// The start of the Kernel::Notifier list walk: the lock, then the head.
+	// Kernel::Notifier list walk and PostTick loops.
 	const Signatures::RegexSignature NotifierListWalk(R"(\x48\x8D\x0D(....)\xFF\x15....\x48\x8B\x1D(....)\x48\x85\xDB\x74.\x48\x8B\x03\x48\x8B\xCB\xFF\x50\x10)");
-	// The two PostTick loops over the notifiers, each calling its vtable slot and following the next notifier.
 	const Signatures::RegexSignature NotifierPrePresentLoop(R"(\x48\x8B\x1D(....)\x48\x85\xDB\x74\x12\x48\x8B\x03\x48\x8B\xCB\xFF\x50(.)\x48\x8B\x5B(.)\x48\x85\xDB\x75\xEE)");
 	const Signatures::RegexSignature NotifierPostKickLoop(R"(\x48\x8B\x1D(....)\x48\x85\xDB\x74\x14\x66\x90\x48\x8B\x03\x48\x8B\xCB\xFF\x50(.)\x48\x8B\x5B(.)\x48\x85\xDB\x75\xEE)");
-	// Link and Unlink, which take the notifier lock; then Link reads the head, Unlink [rbx+8].
 	const Signatures::RegexSignature NotifierLinkBody(R"(\x48\x8B\xD9\x48\x8D\x0D(....)\xFF\x15....\x48\x8B\x05(....)\x33\xC9)");
 	const Signatures::RegexSignature NotifierUnlinkBody(R"(\x48\x8B\xD9\x48\x8D\x0D(....)\xFF\x15....\x48\x8B\x4B\x08)");
-	// Notifier callbacks (buffer, vertex/index buffer, texture, constant buffer) up to their flag test.
-	// The texture pre-present one also does work for another flag, which it tests at the jne target.
+	// Kernel::Notifier flag checks for buffer, index buffer, texture, and constant buffer callbacks.
 	const Signatures::RegexSignature BufferNotifierPostKick(R"(\x40\x53\x48\x83\xEC\x40\x8B\x05....\x48\x8B\xD9\x48\x8B\x54\xC1\x20\x48\x85\xD2\x74.\x8B\x49(.)\xF6\xC1(.)\x74)");
 	const Signatures::RegexSignature BufferNotifierPrePresent(R"(\x40\x53\x48\x83\xEC\x20\x8B\x05....\x48\x8B\xD9\x48\x8B\x54\xC1\x20\x48\x85\xD2\x74.\xF6\x41(.)(.)\x74)");
 	const Signatures::RegexSignature IndexBufferNotifierPostKick(R"(\x40\x53\x48\x83\xEC\x40\x8B\x05....\x48\x8B\xD9\x4C\x8B\x54\xC1\x28\x4D\x85\xD2\x74.\x8B\x51(.)\xF6\xC2(.)\x74.\xF6\xC2(.)\x75)");
@@ -159,139 +152,84 @@ namespace XivAlexander::Game {
 	const Signatures::RegexSignature TextureNotifierUploadTest(R"(\x0F\xBA[\xE0-\xE7](.))");
 	const Signatures::RegexSignature ConstantBufferNotifierPrePresent(R"(\x48\x89\x5C\x24\x10\x57\x48\x83\xEC\x40\x8B\x05....\x48\x8B\xD9\x48\x8B\x7C\xC1\x18\x48\x85\xFF\x74.\x48\x83\x79\x30\x00\x74.\xF7\x41(.)(....)\x74)");
 
-	// The increments of the 128-entry job ring's write index by the enqueues, and of its read index by the fewer dequeues.
 	const Signatures::RegexSignature JobRingIndexIncrement(R"(\x8B\x05(....)\xFF\xC0\x83\xE0\x7F\x89\x05(....))");
-	// The call of JobPool::WakeAll in the kick.
 	const Signatures::RegexSignature JobPoolWakeAllCall(R"(\x48\x8D[\x48-\x4B\x4D-\x4F](.)\xE8(....)\x48\x8B\x4C\x24.\xBA....\xFF\x15)");
-	// The wake-all's loop: the pool's thread count and threads, then each thread's skip flag, wake count, wake limit and event.
 	const Signatures::RegexSignature JobPoolWakeAllBody(R"(\x39[\x40-\x7F](.)\x76.(?:\x0F\x1F[\x00-\x84].{0,6}?|\x66?\x90)*\x48\x8B[\x40-\x7F](.)\x48\x8B\x0C[\xC0-\xFF]\x0F\xB6\x41(.)\x84\xC0\x75.\x33\xC0\xF0\x0F\xC1\x41(.)\x83\xF8(.)\x73.\xB8\x01\x00\x00\x00\xF0\x0F\xC1\x41\4\x85\xC0\x75.\x48\x8B\x49(.)\xFF\x15(....))");
 
 	const Signatures::RegexSignature SkeletonPoseSyncWalkCall(R"(\xE8(....)\xE8....\xE8....\x41\x8B\xFF)");
-	// The partial skeleton count, array, pose and stride, in that order in the pose sync walk.
 	const Signatures::RegexSignature PoseSyncPartialCount(R"(\x0F\xB7[\x40-\x7F](.))");
 	const Signatures::RegexSignature PoseSyncPartialArray(R"(\x48\x8B[\x40-\x7F](.)[\x48\x49]\x03[\xC0-\xFF])");
 	const Signatures::RegexSignature PoseSyncPartialPose(R"(\x48\x8B[\x80-\xBF](....)[\x48\x4C]\x85[\xC0-\xFF]\x74.\xE8)");
 	const Signatures::RegexSignature PoseSyncPartialStride(R"([\x48\x49]\x81[\xC0-\xC7](....)[\x48\x49]\x83[\xE8-\xEF]\x01)");
 
-	// The count of the loop that clears the visibility table, one 16 byte store per object slot.
 	const Signatures::RegexSignature CullingVisibilityClearCount(R"(\xB9(....)(?:[\x48\x4C]\x8B[\x84-\xBC]\x24....|\x0F\x28[\x84-\xBC]\x24....|\x90|\x0F\x1F[\x00-\x84].{0,6}?){0,10}\xF3\x0F\x7F\x00\x48\x8D\x40\x10\x48\x83\xE9\x01\x75\xF2)");
-	// The visibility table load right before that count.
 	const Signatures::RegexSignature CullingVisibilityTableLoad(R"([\x48\x49]\x8B[\x40-\x47](.)\x0F\x57\xC0.{0,12}?\xB9....)");
-	// The culling manager's object slot allocator: the mask, the words it scans, the entry shift and the objects.
 	const Signatures::RegexSignature CullingSlotAlloc(R"([\x48\x4C]\x8B[\x41\x49\x51\x59\x61\x69\x71\x79](.).{0,16}?\x8B[\x00-\x3F]\x83\xF8\xFF\x74..{0,40}?\x81[\xF8-\xFF](....)\x72..{0,24}?\x0B[\xC0-\xFF][\x40-\x4F]?\x89[\x04-\x3C][\x80-\xBF][\x41]?\xC1[\xE0-\xE7]\x05.{0,8}?[\x48\x49]\xC1[\xE0-\xE7](.)[\x48\x49\x4C\x4D]\x03[\x40-\x7F](.))");
-	// The object slot release: the objects, the mask and the entry shift.
 	const Signatures::RegexSignature CullingSlotRelease(R"([\x48\x49\x4C\x4D]\x2B[\x40-\x7F](.)[\x48\x49\x4C\x4D]\x8B[\x40-\x7F](.)[\x48\x49]\xC1[\xF8-\xFF](.).{0,24}?\xF7[\xD0-\xD7][\x40-\x4F]?\x21)");
-	// A call with g_CullingManager as this.
 	const Signatures::RegexSignature CullingManagerCall(R"(\x48\x8B\x0D(....)\xE8(....))");
 
 	const Signatures::RegexSignature GraphicsAllocatorFreeStart(R"(\x48\x85\xD2\x0F\x84....\x48\x89\x74\x24.\x57\x48\x83\xEC.\x48\x8B\xF1\x48\x89\x5C\x24.\x48\x81\xC1)");
-	// Free's slab check: the lock, the page mask and index, then the chunk count, table, base and span.
 	const Signatures::RegexSignature GraphicsAllocatorFreeLayout(R"(\x48\x81\xC1(....)[\x48\x4C]\x8B[\xC0-\xFF]\xFF\x15(....)[\x48\x4C]\x8B[\xC0-\xFF][\x48\x49]\x81[\xE0-\xE7](....)[\x40-\x4F]?\x8B[\x40-\x7F](.)\x39[\x80-\xBF](....)\x0F\x86....([\x48\x4C]\x8D[\x00-\x3F][\x40-\x7F])[\x48\x4C]\x8B[\x80-\xBF](....)([\x48\x4C]\x03[\xC0-\xFF])[\x48\x4C]\x8B[\x40-\x7F]([\xC0-\xFF])(.)[\x48\x4C]\x85[\xC0-\xFF]\x0F\x84....[\x48\x4C]\x8B[\xC0-\xFF][\x48\x4C]\x2B[\xC0-\xFF](?:\x48\x3D|\x48\x81[\xF8-\xFF])(....))");
-	// The frees through the backing allocator, and the vtable slot they call.
 	const Signatures::RegexSignature GraphicsAllocatorBackingFree(R"(\x48\x8B[\x88-\x8F](....)(?:[\x48\x49]\x8B[\xD0-\xD7])?\x48\x8B\x01\xFF\x50(.))");
-	// The unlock at the end of Free.
 	const Signatures::RegexSignature GraphicsAllocatorUnlock(R"(\x48\x8D[\x88-\x8F](....)\xFF\x15(....))");
-	// The allocator manager load in the buffer write lock, the allocator in it and the slot called on it.
 	const Signatures::RegexSignature GraphicsAllocatorManagerLoad(R"(\x48\x8B\x05(....)\x41\xB8....\x8B\xD7\x48\x8B\x48(.)\x48\x8B\x01\xFF\x50(.)\x48\x89\x83)");
-	// The graphics allocator constructor or destructor storing both vtables, and where the inner one goes.
 	const Signatures::RegexSignature GraphicsAllocatorVtables(R"(\x48\x8D\x05(....)(?:[\x48\x4C]\x8B[\xC0-\xFF])?\x48\x89\x01(?:\x8B[\xC0-\xFF])?\x48\x8D\x05(....)\x48\x89\x81(....))");
-	// Its alloc counts, then forwards to the inner allocator (most others only forward).
 	const Signatures::RegexSignature GraphicsAllocatorCountingWrapper(R"(\xB8\x01\x00\x00\x00\xF0\x0F\xC1\x81(....)\x48\x81\xC1(....)\x48\x8B\x01\x48\xFF\x60(.))");
 	const Signatures::RegexSignature GraphicsAllocatorForwardingWrapper(R"(\x48\x81\xC1(....)\x48\x8B\x01\x48\xFF\x60(.))");
-	// The terminate releases the inner allocator, then calls the base's.
 	const Signatures::RegexSignature GraphicsAllocatorTerminateWrapper(R"(\x40\x53\x48\x83\xEC.\x48\x8B\xD9\x48\x81\xC1(....)\x48\x8B\x01\xFF\x50(.)\x48\x8B\x43(.)\x48\x8D\x4B(.))");
-	// The inner allocator's size query: the page mask, the page index and the chunk count.
 	const Signatures::RegexSignature SmallObjectAllocatorSize(R"([\x48\x4C]\x8B[\xC8-\xCF][\x48\x49]\x81[\xE0-\xE7](....)[\x40-\x4F]?\x8B[\x40-\x7F](.)\x39[\x80-\xBF](....))");
 
-	// The tail jump to the follow AI at the end of Companion::Update.
 	const Signatures::RegexSignature CompanionFollowJump(R"(\xE9(....)\x48\x8B\xCF\xE8....\xF3\x0F\x58\x87....\x0F\x2F\x05)");
-	// Elsewhere in Companion::Update: the render flags test right after the draw-ready check.
 	const Signatures::RegexSignature CompanionRenderFlagsTest(R"(\xFF\x90\x08\x01\x00\x00(?:\x3C\x01\x0F\x85....|\x84\xC0\x0F\x84....|\x3C\x01\x75.|\x84\xC0\x74.)\x48\x83[\xB8-\xBF](....)\x00)");
 
-	// JobList::Prepare, up to its second WaitForSingleObject call, after waiting for the previous run and resetting counters.
 	const Signatures::RegexSignature JobListArrayPrepare(R"(\x40\x53\x48\x83\xEC\x20\x48\x8B\x01\x48\x8B\xD9\xFF\x50\x18\x33\xD2\x8B\xC2\x87\x43\x7C\x87\x93\xA0\x00\x00\x00\x48\x8B\x4B\x10\xBA\xFF\xFF\xFF\xFF(\xFF\x15)(....))");
 	const Signatures::RegexSignature JobListSingleItemPrepare(R"(\x40\x53\x48\x83\xEC\x20\x48\x8B\x01\x48\x8B\xD9\xFF\x50\x18\x33\xC0\xBA\xFF\xFF\xFF\xFF\x87\x43\x74\x48\x8B\x4B\x10(\xFF\x15)(....))");
 
-	// Callers of the job list kick, with g_TaskManager as this.
 	const Signatures::RegexSignature JobListKickCaller(R"(\x48\x8B[\x50-\x57]\x18\x48\x8B\x0D(....)\xE8(....))");
 	const Signatures::RegexSignature RenderManagerLoad(R"(\x48\x8B\x0D(....)\xE8....\x84\xC0\x74.\x48\x8B\x0D....\xE8....\x33\xC9)");
-	// Manager::RenderView kicking its prep list on Framework's TaskManager.
 	const Signatures::RegexSignature BgInstancingPrepKickCall(R"(\x48\x8D\x93(....)\x48\x81\xC1(....)\xE8(....))");
-	// The kick's calls on the job list: item count, prepare, describe, item count.
 	const Signatures::RegexSignature JobListKickCalls(R"(\xFF\x50(.)\x85\xC0(?:\x0F\x84....|\x74.)[\x48\x49]\x8B[\x00-\x3F][\x48\x49]\x8B[\xC8-\xCF]\xFF\x50(.)[\x48\x49]\x8B[\x00-\x3F](?:\x48\x8D\x54\x24.|[\x48\x49]\x8B[\xC8-\xCF]){2}\xFF\x50(.)[\x48\x49]\x8B[\x00-\x3F][\x48\x49]\x8B[\xC8-\xCF]\xFF\x50(.))");
-	// InnerThread::Run running a claimed task: the pool, its context, and the task slots called with and without an argument.
 	const Signatures::RegexSignature JobRunTask(R"(\x48\x8B[\x50-\x57](.)[\x48\x49]\x8B[\xC8-\xCF][\x4C\x48]\x8B[\x44\x4C]\x24.[\x48\x49]\x83\xC2(.)[\x48\x49]\x8B[\x00-\x07][\x4D\x48]\x85[\xC0-\xFF]\x75.\xFF\x50(.)\xE9....[\x4D\x49]\x8B[\x00-\x3F]\xFF\x50(.))");
-	// And claiming it first, from the queue entry: the claim function, the state and the owner, in either order.
 	const Signatures::RegexSignature JobRunClaim(R"((?:\x48\x8B[\x40-\x47](.)\x48\x8D[\x50-\x57](.)\x48\x8B[\x48-\x4F](.)\x4C\x8D\x4C\x24.\x4C\x8D\x44\x24..{0,8}?\xFF\xD0|\x48\x8B[\x48-\x4F](.)\x48\x8D[\x50-\x57](.)\x4C\x8D\x4C\x24..{0,8}?\x4C\x8D\x44\x24.\xFF[\x50-\x57](.)))");
 
-	// A hotbar slot's prepare: the temporary's constructor, then Prepare; then the slot index increment and slot id step.
 	const Signatures::RegexSignature HotbarPrepare(R"((\x48\x8D\x4C\x24(.)\xE8(....)[\x48\x49]\x8B[\x88-\x8F]....\x4C\x8D\x44\x24\2[\x48\x49]\x8B[\xD0-\xD7]\xE8(....))\xFF[\xC0-\xC7]\x83[\xC0-\xC7]\x11)");
 
 	const Signatures::RegexSignature AnimationUpdateCall(R"(\xE8(....)\x48\x8B\x0D....\x48\x8B\x6C\x24\x58)");
 	const Signatures::RegexSignature AnimationTailStart(R"(\x48\x89\x5C\x24\x18\x55\x48\x83\xEC\x30\x48\x8B\xE9)");
-	// The animation update storing the tail entry count, then the entries.
 	const Signatures::RegexSignature AnimationTailEntries(R"(\x89[\x05\x0D\x15\x1D\x2D\x35\x3D](....)\x48\x8D[\x05\x0D\x15\x1D\x2D\x35\x3D](....)\x83[\xF8-\xFF]\x01)");
 	const Signatures::RegexSignature AnimationSubmit(R"(\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57\x48\x83\xEC\x20\x48\x8B\x05(....)\x48\x8B\xD9\xF3\x0F\x11\x88\xF0\x00\x00\x00)");
-	// The animation submit, in this order. Its group: the submit base, the writer count and the group.
 	const Signatures::RegexSignature AnimationSubmitGroup(R"([\x48\x4C]\x8B[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)(?:[\x40-\x4F]?\x33[\xC0-\xFF])?[\x40-\x4F]?\x8B[\x40-\x7F](.)[\x48\x49\x4C\x4D]\x8D[\x40-\x7F](.))");
-	// Publishing every writer's item count to its block: the writers, the block and item count in a writer, and the writer size.
 	const Signatures::RegexSignature ParallelForWriterFlush(R"([\x48\x49]\x8B[\x40-\x7F](.)[\x48\x4C]\x8B[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].(.)[\x48\x4D]\x85[\xC0-\xFF]\x74.\x8B[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].(.)[\x40-\x4F]?\x89[\x00-\x3F][\x48\x49]\x83[\xC0-\xC7](.)[\x48\x49]\x83[\xE8-\xEF]\x01\x75.)");
-	// Arming: the job, the context, the two claim counters and the blocks claimed counter, then the test for nothing appended.
 	const Signatures::RegexSignature ParallelForArm(R"(\x48\x8D\x05(....)[\x48\x4C]\x89[\x40-\x7F](.)\x48\x89[\x40-\x7F](.)\x8B[\xC0-\xFF]\x87[\x80-\xBF](....)\x8B[\xC0-\xFF]\x87[\x80-\xBF](....)\x8B[\xC0-\xFF]\xF0\x0F\xC1[\x80-\xBF](....)\x85\xC0\x74.)");
-	// The kick of the group's job list, the per-item or block help, then the wait on the job list.
 	const Signatures::RegexSignature AnimationSubmitKick(R"(\x48\x8B[\x50-\x57](.)\x48\x8B\x0D(....)\xE8(....)[\x48\x49]\x8B[\xC8-\xCF][\x40-\x47]?\x38[\x80-\xBF](....)\x74\x07\xE8(....)\xEB\x05\xE8(....)[\x48\x49]\x8B[\x48-\x4F](.)\x48\x8B\x01\xFF\x50(.))");
-	// Disarming, then emptying every writer: the writers, writer size, items per block and block.
 	const Signatures::RegexSignature ParallelForDisarm(R"([\x48\x4C]\x89[\x40-\x7F](.)[\x48\x4C]\x89[\x40-\x7F](.).{0,40}?[\x48\x49]\x8B[\x40-\x7F](.)[\x48\x49]\x8D[\x40-\x7F](.)\xC7\x44[\x00-\x3F](.)(....)[\x48\x4C]\x89[\x44\x4C\x54\x5C\x64\x6C\x74\x7C][\x00-\x3F](.))");
-	// Emptying the chunks, from the submit base: the chunks, the chunk count, then the blocks claimed counter.
 	const Signatures::RegexSignature ParallelForChunkReset(R"([\x48\x49]\x8D[\x40-\x47](.)\xBA(....)[\x48\x49]\x8B[\x00-\x3F][\x48\x49]\x85[\xC0-\xFF]\x74\x02\x89[\x00-\x3F][\x48\x49]\x83[\xC0-\xC7]\x08[\x48\x49]\x83[\xE8-\xEF]\x01\x75..{0,8}?[\x40-\x4F]?\x89[\x80-\xBF](....))");
-	// The append's prologue, up to the TLS slot of the thread's parallel-for writer.
 	const Signatures::RegexSignature AnimationTailAppend(R"(\x40\x53\x55\x41\x54\x48\x83\xEC\x20\x8B\x0D....\x4C\x8B\xE2\x65\x48\x8B\x04\x25\x58\x00\x00\x00\xBD(....))");
-	// Then claiming a block when the writer's is full; past the last chunk, the append stores the item through null.
 	const Signatures::RegexSignature ParallelForBlockClaim(R"(\x8B[\x40-\x7F](.)\x83[\xF8-\xFF](.)(?:\x0F\x86....|\x76.)[\x48\x4C]\x8B[\x40-\x7F](.)[\x48\x4D]\x85[\xC0-\xFF]\x74\x02\x89[\x00-\x3F][\x48\x4C]\x8B[\x40-\x7F](.).{0,8}?\xF0[\x40-\x4F]?\x0F\xC1[\x80-\xBF](....).{0,8}?[\x41]?\xC1[\xE8-\xEF](.)[\x41]?\x83[\xF8-\xFF](.)\x72..{0,64}?\xF0[\x48\x49\x4C\x4D]\x0F\xC1[\x40-\x7F](.))");
-	// The tail's ground ray: the skeleton's ground state, then the call of the test whether it is active.
 	const Signatures::RegexSignature AnimationTailGround(R"([\x48\x49]\x8B[\x88-\x8F](....)[\x48\x4D]\x85\xC9\x74.\xE8(....)\x84\xC0\x74.)");
-	// That test, which only reads the ground state.
 	const Signatures::RegexSignature GroundRayActiveBody(R"(\xF6\x41.\x01\x74.\x48\x83\x79.\x00\x74.\x48\x83\x79.\x00\x74.\xB0\x01\xC3)");
-	// Then the update of every partial skeleton with a pose.
 	const Signatures::RegexSignature AnimationTailPartialUpdate(R"([\x48\x49]\x83[\xB8-\xBF](....)\x00\x74.(?:\x0F\x28[\xC8-\xCF]|[\x48\x49]\x8B[\xC8-\xCF]){1,3}\xE8(....))");
-	// The partial skeleton update ends by applying pending animation control removals: the list, then its count.
 	const Signatures::RegexSignature PartialPendingRemovals(R"([\x48\x49\x4C\x4D]\x8D[\x88-\x8F](....)\xE8....[\x48\x49]\x83[\xB8-\xBF](....)\x00\x75.)");
 
-	// A parallel-for group being armed: the context, then the job.
-	const Signatures::RegexSignature ParallelForJobStore(R"(\x48\x8D\x05(....)[\x4C\x48]\x89[\x40-\x7F]\x20\x48\x89[\x40-\x7F]\x28)");
-	// What the camera culling job reads of its item first.
+	const Signatures::RegexSignature ParallelForJobStore(R"(\x48\x8D\x05(....)(?:[\x4C\x48]\x89[\x40-\x7F]\x20)?\x48\x89[\x40-\x7F]\x28)");
 	const Signatures::RegexSignature CameraCullItemType(R"([\x40-\x4F]?\x0F\xB6[\x02\x0A\x12\x1A\x32\x3A])");
 	const Signatures::RegexSignature CameraCullItemField(R"(([\x40\x44]?)\x8B([\x42\x4A\x52\x5A\x62\x6A\x72\x7A])(.))");
-	// Then the end of its range, and the start compared with it.
 	const Signatures::RegexSignature CameraCullRangeEnd(R"(([\x40-\x4F]?)\x8D([\x04\x0C\x14\x1C\x24\x2C\x34\x3C])([\x00-\x3F]))");
 	const Signatures::RegexSignature CameraCullRangeCompare(R"(([\x40-\x4F]?)([\x39\x3B])([\xC0-\xFF]))");
-	// Where the culling builds its items: the object type tests that sort visible objects into lists,
-	// then every list but the BG objects' becoming one item with its type byte.
 	const Signatures::RegexSignature CameraCullObjectTypeTest(R"(\x41\x80[\xF8-\xFF](.)\x75)");
 	const Signatures::RegexSignature CameraCullSingleItem(R"(\xE8(....).{0,32}?\x48\x89[\x40-\x7F]\x08\xC6[\x00-\x03\x06\x07](.))");
-	// The item allocator returns the item at the writer's cursor: the block header, the cursor and the item shift.
 	const Signatures::RegexSignature CameraCullItemAddress(R"([\x48\x49]\x8D[\x40-\x47](.)[\x48\x4C]\x89[\x40-\x7F](.).{0,24}?[\x48\x49]\xC1[\xE0-\xE7](.)[\x48\x49]\x03[\x40-\x7F](.))");
 
-	// The cell group's parallel-for call (instructions in any order, then register restores).
 	const Signatures::RegexSignature CullingCellParallelFor(R"([\x48\x49](?:\x81[\xC0-\xC7]|\x8D[\x80-\xBF])(....)(?:\x45\x0F\xB6[\xC8-\xCF]|\x4C\x8D\x05....|[\x48\x49]\x8B[\xD0-\xD7]){3}(?:[\x48\x4C]\x8B[\x40-\x7F]\x24.|\x48\x83\xC4.|\x41?[\x58-\x5F])*[\xE8\xE9](....))");
-	// The setup group's parallel-for call.
 	const Signatures::RegexSignature CullingSetupParallelFor(R"([\x48\x49]\x8D[\x80-\xBF](....)\x41\xB1\x01\x4C\x8D\x05....[\x48\x49]\x8B[\xD0-\xD7]\xE8(....))");
-	// The choice between the per-item help (the group's +0xBC flag set) and the block help.
 	const Signatures::RegexSignature ParallelForHelpChoice(R"(\x40\x38[\x80-\xBF]\xBC\x00\x00\x00\x74\x07\xE8(....)\xEB\x05\xE8(....))");
 
-	// The gather is compiled without optimizations, which keeps it stable.
 	const Signatures::RegexSignature CommandListGatherDriver(R"(\x4C\x89\x4C\x24\x20\x4C\x89\x44\x24\x18\x89\x54\x24\x10\x48\x89\x4C\x24\x08\x48\x83\xEC\x48\x48\x8B\x44\x24\x50)");
-	// The context count, read in the gather.
 	const Signatures::RegexSignature CommandListContextCount(R"(\x8B\x40(.)\x89\x44\x24.)");
-	// The context size and the contexts, in the device.
 	const Signatures::RegexSignature CommandListContextArray(R"([\x48\x4C]\x69[\xC0-\xFF](....)[\x48\x4C]\x8B[\x44\x4C\x54\x5C]\x24.[\x48\x4C]\x03[\x40-\x7F](.))");
-	// The start of the gather of one context's blocks.
 	const Signatures::RegexSignature CommandListBlocks(R"(\x48\xFF\xC0.{0,12}?\x48\x8D\x04([\x40\x80\xC0]).{0,8}?\x4C\x8D([\x04\x0C\x14\x1C\x24\x2C\x34\x3C])([\x01\x41\x81\xC1])\x8B\x44(.)(.)\x8B[\xE8-\xEF]\xC1[\xE0-\xE7](.))");
-	// Then, before copying, it loads the first block from that list, through whichever register holds it.
 	const Signatures::RegexSignature CommandListFirstBlock(R"([\x48-\x4F]\x8B)");
-	// Its copy of every full block: the next block link and the block size.
 	const Signatures::RegexSignature CommandListBlockCopy(R"(\xE8....[\x48\x4C]\x8B[\x80-\xBF](....)[\x48\x49]\x81[\xC0-\xC7](....)[\x48\x49]\x83[\xE8-\xEF]\x01\x75.)");
-	// Then the entry count: the entry shift and the free slots.
 	const Signatures::RegexSignature CommandListEntryCount(R"(\xC1[\xE8-\xEF](.)[\x40-\x4F]?\x2B(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C]\x24|[\x40-\x7F])(.))");
 }
 
@@ -330,7 +268,7 @@ namespace XivAlexander::Game::Resolved {
 		}
 
 		std::optional<uint16_t> FindActionRequest(std::span<const uint8_t> text) {
-			for (const auto& m : OpcodeActionRequest.Lookup(text, RegexSignature::FromNextByte)) {
+			for (const auto& m : OpcodeActionRequest.Lookup(text, RegexSignature::LookupFrom::FromNextByte)) {
 				if (const auto opcode = static_cast<uint16_t>(m.Get<uint32_t>(2)); InOpcodeRange(opcode))
 					return opcode;
 			}
@@ -338,7 +276,7 @@ namespace XivAlexander::Game::Resolved {
 		}
 
 		std::optional<uint16_t> FindActionRequestGroundTargeted(const ResolveContext& ctx, std::span<const uint8_t> text) {
-			for (const auto& call : OpcodeCaller.Lookup(text, RegexSignature::FromNextByte)) {
+			for (const auto& call : OpcodeCaller.Lookup(text, RegexSignature::LookupFrom::FromNextByte)) {
 				const auto body = ctx.Module().FunctionAt(call.ResolveAddress<const uint8_t*>(1));
 				if (body.empty())
 					continue;
@@ -358,18 +296,18 @@ namespace XivAlexander::Game::Resolved {
 			};
 
 			std::vector<OpcodeGuesserCandidates::PayloadWriter> result;
-			for (const auto& m : OpcodeSizeFirst.Lookup(text, RegexSignature::FromNextByte)) {
+			for (const auto& m : OpcodeSizeFirst.Lookup(text, RegexSignature::LookupFrom::FromNextByte)) {
 				if (const auto opcode = static_cast<uint16_t>(m.Get<uint32_t>(2)); InOpcodeRange(opcode))
 					result.push_back({offsetOf(m), m.Get<uint32_t>(1), opcode});
 			}
 
-			for (const auto& m : OpcodeSizeFromRegister.Lookup(text, RegexSignature::FromNextByte)) {
+			for (const auto& m : OpcodeSizeFromRegister.Lookup(text, RegexSignature::LookupFrom::FromNextByte)) {
 				const auto value = m.Get<uint32_t>(1);
 				if (const auto opcode = static_cast<uint16_t>(value); InOpcodeRange(opcode))
 					result.push_back({offsetOf(m), value, opcode});
 			}
 
-			for (const auto& m : OpcodeConditional.Lookup(text, RegexSignature::FromNextByte)) {
+			for (const auto& m : OpcodeConditional.Lookup(text, RegexSignature::LookupFrom::FromNextByte)) {
 				if (const auto opcode = static_cast<uint16_t>(m.Get<uint32_t>(1)); InOpcodeRange(opcode))
 					result.push_back({offsetOf(m), m.Get<uint32_t>(3), opcode});
 			}
@@ -384,7 +322,7 @@ namespace XivAlexander::Game::Resolved {
 			return slot;
 		}
 
-		// The import slot a call reads its target from: call [rip+slot], or call to a jmp [rip+slot] thunk.
+		// Extracts the import slot targeted either directly or through a jmp [rip+slot] thunk.
 		const void* ImportSlotCalledAt(const ResolveContext& ctx, const ScanResult& m, size_t group) {
 			const auto target = m.ResolveAddress<const uint8_t*>(group);
 			if (static_cast<const uint8_t*>(m.begin(group))[-1] != 0xE8)
@@ -407,11 +345,27 @@ namespace XivAlexander::Game::Resolved {
 		}
 
 		bool Calls(std::span<const uint8_t> fn, const void* target) {
-			for (const auto& m : RelativeCall.Lookup(fn, RegexSignature::FromNextByte)) {
+			for (const auto& m : RelativeCall.Lookup(fn, RegexSignature::LookupFrom::FromNextByte)) {
 				if (m.ResolveAddress<const void*>(1) == target)
 					return true;
 			}
 			return false;
+		}
+
+		template<typename TFn>
+		void ForEachDirectCall(std::span<const uint8_t> text, const void* target, TFn&& onCall) {
+			for (size_t i = 0; i + 5 <= text.size(); i++) {
+				if (text[i] == 0xE8 && text.data() + i + 5 + *reinterpret_cast<const int32_t*>(text.data() + i + 1) == target)
+					onCall(i);
+			}
+		}
+
+		bool RdataEquals(const ResolveContext& ctx, const char* ptr, std::string_view expected) {
+			const auto rdata = ctx.Section(".rdata");
+			const auto begin = reinterpret_cast<const char*>(rdata.data());
+			const auto end = begin + rdata.size();
+			return ptr >= begin && ptr <= end && static_cast<size_t>(end - ptr) >= expected.size()
+				&& std::string_view(ptr, expected.size()) == expected;
 		}
 
 		std::span<const uint8_t> CodeFrom(const ResolveContext& ctx, const void* p, size_t length) {
@@ -428,7 +382,7 @@ namespace XivAlexander::Game::Resolved {
 			return m.Get<uint8_t>(group);
 		}
 
-		// Parts within 16 KB of primary whose unwind info chains back to it; the compiler moves a function's rarely run code into such parts.
+		// Collects split unwind parts chaining back to primary within 16 KB.
 		std::vector<std::span<const uint8_t>> FunctionParts(const ResolveContext& ctx, const void* primary) {
 			const auto base = reinterpret_cast<const uint8_t*>(*ctx.Module());
 			const auto image = xivres::pe_image::from_loaded(base);
@@ -446,6 +400,103 @@ namespace XivAlexander::Game::Resolved {
 				parts.push_back(leaf);
 			ctx.Require(!parts.empty(), ResolveError::NotFound, "no function starts at {}", Signatures::Describe(primary));
 			return parts;
+		}
+
+		std::vector<std::span<const uint8_t>> FunctionRuns(const ResolveContext& ctx, const void* function, std::string_view what) {
+			auto parts = FunctionParts(ctx, ctx.FunctionStartingAt(function, what).data());
+			std::ranges::sort(parts, {}, [](const auto& part) { return part.data(); });
+
+			std::vector<std::span<const uint8_t>> runs;
+			for (const auto part : parts) {
+				if (!runs.empty() && runs.back().data() + runs.back().size() == part.data())
+					runs.back() = {runs.back().data(), runs.back().size() + part.size()};
+				else
+					runs.push_back(part);
+			}
+			return runs;
+		}
+
+		const void* PrimaryFunctionStart(const ResolveContext& ctx, const void* p, std::string_view what) {
+			const auto base = reinterpret_cast<const uint8_t*>(*ctx.Module());
+			const auto image = xivres::pe_image::from_loaded(base);
+			const auto rva = static_cast<uint32_t>(static_cast<const uint8_t*>(p) - base);
+			const auto table = image.function_table();
+			const auto it = std::ranges::upper_bound(table, rva, {}, &xivres::pe_image::runtime_function::BeginAddress);
+			if (it != table.begin() && rva < (it - 1)->EndAddress)
+				return base + image.primary_of(*(it - 1)).BeginAddress;
+			return ctx.FunctionContaining(p, what).data();
+		}
+
+		std::vector<std::span<const uint8_t>> FunctionRunsContaining(const ResolveContext& ctx, const void* p, std::string_view what) {
+			return FunctionRuns(ctx, PrimaryFunctionStart(ctx, p, what), what);
+		}
+
+		std::vector<const void*> FunctionsAdjacent(const ResolveContext& ctx, const void* function, size_t count, bool forward) {
+			const auto base = reinterpret_cast<const uint8_t*>(*ctx.Module());
+			const auto image = xivres::pe_image::from_loaded(base);
+			const auto table = image.function_table();
+			const auto rva = static_cast<uint32_t>(static_cast<const uint8_t*>(function) - base);
+
+			std::vector<const void*> functions;
+			if (forward) {
+				for (auto it = std::ranges::upper_bound(table, rva, {}, &xivres::pe_image::runtime_function::BeginAddress);
+					it != table.end() && functions.size() < count; ++it) {
+					if (image.primary_of(*it).BeginAddress == it->BeginAddress)
+						functions.push_back(base + it->BeginAddress);
+				}
+			} else {
+				for (auto it = std::ranges::lower_bound(table, rva, {}, &xivres::pe_image::runtime_function::BeginAddress);
+					it != table.begin() && functions.size() < count;) {
+					--it;
+					if (image.primary_of(*it).BeginAddress == it->BeginAddress)
+						functions.push_back(base + it->BeginAddress);
+				}
+			}
+			return functions;
+		}
+
+		std::optional<ScanResult> TryUnique(const ResolveContext& ctx, const RegexSignature& signature) {
+			auto [result, count] = signature.LookupUnique(ctx.Text());
+			if (count != Signatures::MatchCount::One)
+				return std::nullopt;
+			return std::move(result);
+		}
+
+		std::optional<ScanResult> TryUniqueIn(const ResolveContext& ctx, const RegexSignature& signature, const void* function) {
+			if (ctx.FunctionStartingAt(function).empty())
+				return std::nullopt;
+			std::optional<ScanResult> found;
+			for (const auto run : FunctionRuns(ctx, function, "function")) {
+				auto [result, count] = signature.LookupUnique(run);
+				if (count == Signatures::MatchCount::Many || (count == Signatures::MatchCount::One && found))
+					return std::nullopt;
+				if (count == Signatures::MatchCount::One)
+					found = std::move(result);
+			}
+			return found;
+		}
+
+		std::vector<ScanResult> AllIn(const ResolveContext& ctx, const RegexSignature& signature, const void* function, std::string_view what) {
+			std::vector<ScanResult> all;
+			for (const auto run : FunctionRuns(ctx, function, what)) {
+				for (auto& m : ctx.All(signature, run))
+					all.push_back(std::move(m));
+			}
+			return all;
+		}
+
+		std::optional<ScanResult> FindInRuns(const ResolveContext& ctx, const RegexSignature& signature, const std::vector<std::span<const uint8_t>>& runs) {
+			for (const auto run : runs) {
+				if (auto m = ctx.Find(signature, run))
+					return m;
+			}
+			return std::nullopt;
+		}
+
+		ScanResult FirstInRuns(const ResolveContext& ctx, const RegexSignature& signature, const std::vector<std::span<const uint8_t>>& runs, std::string_view what) {
+			auto m = FindInRuns(ctx, signature, runs);
+			ctx.Require(m.has_value(), ResolveError::NotFound, "{} not found", what);
+			return std::move(*m);
 		}
 
 		uint32_t* FindMixRateSetup(const ResolveContext& ctx) {
@@ -468,7 +519,6 @@ namespace XivAlexander::Game::Resolved {
 			const auto text = ctx.Text();
 			const auto init = ctx.Unique(SoundVoiceInit, text, "initialiser");
 			r.Init = Address(init.begin(0));
-			// The init hook leaves voices with more channels than this to the game, which refuses them.
 			ctx.Require(init.Get<uint8_t>(1) == VoiceMaxChannels, ResolveError::Mismatch,
 				"the initialiser takes up to {} channels instead of {}", init.Get<uint8_t>(1), VoiceMaxChannels);
 
@@ -476,7 +526,7 @@ namespace XivAlexander::Game::Resolved {
 			const auto slots = ctx.Vtable(vt.ResolveAddress<const void* const*>(1), SoundVoice::MaxVtblSlots, "vtable");
 			const auto destructorBody = ctx.FunctionContaining(vt.begin(0), "destructor").data();
 
-			// every slot is told apart by what it does, so that a reordered vtable is still understood
+			// Identify each slot by behavior so vtable reordering remains safe.
 			struct SubmitTests {
 				SoundVoice::Layout Layout;
 				uint32_t StateMask{};
@@ -496,7 +546,7 @@ namespace XivAlexander::Game::Resolved {
 				};
 			});
 			r.Layout = submit.second.Layout;
-			r.Layout.SubmitSlot = submit.first;
+			const auto submitSlot = submit.first;
 
 			const auto setMarker = ctx.UniqueSlot(slots, "set marker", [&ctx](size_t, std::span<const uint8_t> fn) -> std::optional<std::pair<size_t, uint32_t>> {
 				const auto m = ctx.TryMatchAt(SoundVoiceSetMarker, fn);
@@ -506,9 +556,8 @@ namespace XivAlexander::Game::Resolved {
 			});
 			ctx.Require(setMarker.second.first == r.Layout.State, ResolveError::Mismatch,
 				"submit state +0x{:X} != set marker state +0x{:X}", r.Layout.State, setMarker.second.first);
-			r.Layout.SetMarkerSlot = setMarker.first;
+			const auto setMarkerSlot = setMarker.first;
 
-			// The submit hook repeats the game's checks: a voice takes buffers in any state but these, and up to this many at once.
 			const auto submittable = ~static_cast<uint32_t>(SoundVoiceState::Flushed);
 			ctx.Require(submit.second.StateMask == submittable && setMarker.second.second == submittable, ResolveError::Mismatch,
 				"submit and set marker test the state with 0x{:X} and 0x{:X} instead of 0x{:X}", submit.second.StateMask, setMarker.second.second, submittable);
@@ -519,18 +568,16 @@ namespace XivAlexander::Game::Resolved {
 				"submit state +0x{:X} and queued buffers +0x{:X} != render state +0x{:X} and queued buffers +0x{:X}",
 				r.Layout.State, r.Layout.QueuedBuffers, render.State, render.QueuedBuffers);
 
-			// the deleting destructor calls the destructor proper within its first few instructions
-			r.Layout.DestructorSlot = ctx.UniqueSlotIndex(slots, "destructor", [destructorBody](size_t, std::span<const uint8_t> fn) {
-				for (const auto& m : RelativeCall.Lookup(fn.first((std::min)(fn.size(), static_cast<size_t>(48))), RegexSignature::FromNextByte)) {
+			const auto destructorSlot = ctx.UniqueSlotIndex(slots, "destructor", [destructorBody](size_t, std::span<const uint8_t> fn) {
+				for (const auto& m : RelativeCall.Lookup(fn.first((std::min)(fn.size(), static_cast<size_t>(48))), RegexSignature::LookupFrom::FromNextByte)) {
 					if (m.ResolveAddress<const uint8_t*>(1) == destructorBody)
 						return true;
 				}
 				return false;
 			});
 
-			// the flush is what puts the voice in the flushed state
 			const auto state = r.Layout.State;
-			r.Layout.FlushSlot = ctx.UniqueSlotIndex(slots, "flush", [state](size_t, std::span<const uint8_t> fn) {
+			const auto flushSlot = ctx.UniqueSlotIndex(slots, "flush", [state](size_t, std::span<const uint8_t> fn) {
 				for (const auto& m : SoundVoiceStoreImmediate.Lookup(fn)) {
 					if (std::cmp_equal(m.Get<int32_t>(1), state) && m.Get<int32_t>(2) == static_cast<int32_t>(SoundVoiceState::Flushed))
 						return true;
@@ -538,10 +585,10 @@ namespace XivAlexander::Game::Resolved {
 				return false;
 			});
 
-			r.Submit = Address(slots[r.Layout.SubmitSlot]);
-			r.SetMarker = Address(slots[r.Layout.SetMarkerSlot]);
-			r.Destructor = Address(slots[r.Layout.DestructorSlot]);
-			r.Flush = Address(slots[r.Layout.FlushSlot]);
+			r.Submit = Address(slots[submitSlot]);
+			r.SetMarker = Address(slots[setMarkerSlot]);
+			r.Destructor = Address(slots[destructorSlot]);
+			r.Flush = Address(slots[flushSlot]);
 			return r;
 		}
 
@@ -564,7 +611,6 @@ namespace XivAlexander::Game::Resolved {
 			ctx.Require(target != nullptr, ResolveError::NotFound, "lobby login caller not found");
 			const auto fn = ctx.FunctionStartingAt(target, "lobby login");
 
-			// The hook relies on 8 arguments, the last picking one of two branches that each copy the three Utf8String arguments with the same function.
 			ctx.Require(ctx.Find(LobbyLoginLastArgumentTest, fn.first((std::min)(fn.size(), static_cast<size_t>(0x60)))).has_value(), ResolveError::Mismatch,
 				"lobby login {} does not test its last argument", Signatures::Describe(target));
 			std::map<const void*, size_t> callees;
@@ -573,7 +619,7 @@ namespace XivAlexander::Game::Resolved {
 			ctx.Require(std::ranges::any_of(callees, [](const auto& callee) { return callee.second == 6; }), ResolveError::Mismatch,
 				"lobby login {} does not copy three strings on both branches", Signatures::Describe(target));
 
-			// The hook passes its own Utf8String, which the login only copies: the copy must read the fields where the hook fills them.
+			// Verify Utf8StringCopy layout matches our static Utf8String struct.
 			std::optional<ScanResult> copy;
 			for (const auto& [callee, count] : callees) {
 				if (count != 6 || !ctx.InSection(callee, ".text"))
@@ -597,7 +643,6 @@ namespace XivAlexander::Game::Resolved {
 		LobbyErrorDialogFn FindLobbyErrorDialog(const ResolveContext& ctx) {
 			const auto match = ctx.Unique(LobbyErrorDialog, ctx.Text(), "lobby error dialog");
 
-			// The hook reads and rewrites the code as the u32 of an AtkValue, as the getter the handler calls reads it.
 			const auto getter = ctx.RequireInSection(match.ResolveAddress<const void*>(1), ".text", "AtkValue u32 getter");
 			const auto read = ctx.TryMatchAt(AtkValueUIntGetter, CodeFrom(ctx, getter, 0x10));
 			ctx.Require(read.has_value(), ResolveError::Mismatch, "the lobby error dialog reads its code with {}, which is not the AtkValue u32 getter", Signatures::Describe(getter));
@@ -609,7 +654,6 @@ namespace XivAlexander::Game::Resolved {
 		ExcelLanguageGetterFn FindExcelLanguageGetter(const ResolveContext& ctx) {
 			const void* found = nullptr;
 			for (const auto& m : ctx.All(ExcelLanguageGetterBody, ctx.Text())) {
-				// It returns where it stored the language.
 				if (m.ResolveAddress<const void*>(1) != m.ResolveAddress<const void*>(2) || !ctx.InSection(m.ResolveAddress<const void*>(1), ".data"))
 					continue;
 				const auto fn = ctx.FunctionContaining(m.begin(0), "language getter").data();
@@ -633,7 +677,6 @@ namespace XivAlexander::Game::Resolved {
 			return static_cast<uint8_t*>(m.begin(group));
 		}
 
-		// Where a jcc rel8 whose displacement is the group goes.
 		const uint8_t* ShortJumpTarget(const ScanResult& m, size_t group) {
 			return MatchStart(m, group) + 1 + m.Get<int8_t>(group);
 		}
@@ -652,11 +695,11 @@ namespace XivAlexander::Game::Resolved {
 			return std::nullopt;
 		}
 
-		// The stack argument number index (from 0 for rcx) as [rbp+displacement] in a function that pushes registers and then sets rbp with lea rbp, [rsp+disp].
+		// Resolves stack argument index (0 = rcx) relative to rbp in frame-pointer functions.
 		std::optional<int32_t> FramePointerArgumentDisplacement(std::span<const uint8_t> fn, size_t index) {
 			size_t i = 0, pushes = 0;
 			while (i + 5 <= fn.size() && fn[i] == 0x48 && fn[i + 1] == 0x89 && (fn[i + 2] & 0xC7) == 0x44 && fn[i + 3] == 0x24)
-				i += 5;  // saves into the home space
+				i += 5;
 			for (;; ++pushes) {
 				if (i < fn.size() && 0x50 <= fn[i] && fn[i] <= 0x57)
 					i += 1;
@@ -681,7 +724,7 @@ namespace XivAlexander::Game::Resolved {
 			std::optional<ScanResult> load;
 			for (const auto& m : ctx.All(LocalizeAttributiveLoad, ctx.Text())) {
 				const auto name = m.ResolveAddress<const char*>(2);
-				if (!ctx.InSection(name, ".rdata") || std::string_view(name, 12) != std::string_view("Attributive", 12))
+				if (!RdataEquals(ctx, name, std::string_view("Attributive", 12)))
 					continue;
 				RequireNoEarlier(ctx, load, m, "Attributive is loaded");
 				load = m;
@@ -689,7 +732,6 @@ namespace XivAlexander::Game::Resolved {
 			ctx.Require(load.has_value(), ResolveError::NotFound, "Localize::ProcessNoun not found");
 			r.Interface = ByteAt(*load, 1);
 
-			// The handler is picked by the language right after.
 			const auto language = ctx.Find(LocalizeLanguageSwitch, CodeFrom(ctx, load->end(0), 0x40));
 			ctx.Require(language.has_value(), ResolveError::NotFound, "Localize::ProcessNoun does not switch over the language after loading Attributive");
 			ctx.Require(ByteAt(*language, 1) == r.Interface && CallTarget(*language, 2) == reinterpret_cast<const uint8_t*>(getter), ResolveError::Mismatch,
@@ -701,7 +743,6 @@ namespace XivAlexander::Game::Resolved {
 			r.ProcessNoun = Address(fn.data());
 			const auto parts = FunctionParts(ctx, fn.data());
 
-			// The shadow handler maps imitate the game's: a std::map node with its colour before the nil flag, the key, then the handler as its last member.
 			const auto map = ctx.Find(LocalizeMapLoad, fn.first((std::min)(fn.size(), static_cast<size_t>(0x40))));
 			ctx.Require(map.has_value(), ResolveError::NotFound, "Localize::ProcessNoun does not start by loading its map");
 			r.Map = ByteAt(*map, 1);
@@ -711,19 +752,19 @@ namespace XivAlexander::Game::Resolved {
 			r.NodeIsNil = ByteAt(*isNil, 1);
 			const auto handler = FindInParts(ctx, LocalizeNodeHandlerCall, parts);
 			ctx.Require(handler.has_value(), ResolveError::NotFound, "Localize::ProcessNoun does not call a found node's handler");
-			r.NodeValue = FieldOffset(ctx, *handler, 1, "node handler offset");
+			const auto nodeValue = FieldOffset(ctx, *handler, 1, "node handler offset");
 			for (const auto& part : parts) {
 				for (const auto& m : ctx.All(LocalizeNodeAllocation, part)) {
-					if (std::cmp_equal(m.Get<int32_t>(1), r.NodeValue + sizeof(void*)))
-						r.NodeSize = r.NodeValue + sizeof(void*);
+					if (std::cmp_equal(m.Get<int32_t>(1), nodeValue + sizeof(void*)))
+						r.NodeSize = nodeValue + sizeof(void*);
 				}
 			}
-			ctx.Require(r.NodeSize != 0, ResolveError::Mismatch, "Localize::ProcessNoun allocates no 0x{:X} byte node ending with the handler", r.NodeValue + sizeof(void*));
+			ctx.Require(r.NodeSize != 0, ResolveError::Mismatch, "Localize::ProcessNoun allocates no 0x{:X} byte node ending with the handler", nodeValue + sizeof(void*));
 			const auto colour = FindInParts(ctx, LocalizeNodeColourClear, parts);
-			ctx.Require(colour.has_value() && ByteAt(*colour, 1) + 1 == r.NodeIsNil && r.NodeIsNil < r.NodeValue, ResolveError::Mismatch,
+			ctx.Require(colour.has_value() && ByteAt(*colour, 1) + 1 == r.NodeIsNil && r.NodeIsNil < nodeValue, ResolveError::Mismatch,
 				"Localize::ProcessNoun's new nodes do not clear the colour right before the nil flag at +0x{:X}", r.NodeIsNil);
 
-			// The macro handlers that take Localize for their own language; their language argument is the sixth.
+			// Noun macro handlers whose 6th argument is the language passed to Localize::ProcessNoun.
 			for (const auto& m : ctx.All(NounMacroLanguageTest, ctx.Text())) {
 				if (CallTarget(m, 3) != reinterpret_cast<const uint8_t*>(getter))
 					continue;
@@ -732,7 +773,7 @@ namespace XivAlexander::Game::Resolved {
 				if ((compared & 0xC7) != 0 || (compared >> 3 & 7) != (loaded >> 3 & 7))
 					continue;
 				uint8_t* localizeCall = nullptr;
-				for (const auto& call : RelativeCall.Lookup(CodeFrom(ctx, ShortJumpTarget(m, 7), 0x40), RegexSignature::FromNextByte)) {
+				for (const auto& call : RelativeCall.Lookup(CodeFrom(ctx, ShortJumpTarget(m, 7), 0x40), RegexSignature::LookupFrom::FromNextByte)) {
 					if (CallTarget(call, 1) == fn.data()) {
 						localizeCall = MatchStart(call, 1) - 1;
 						break;
@@ -768,7 +809,7 @@ namespace XivAlexander::Game::Resolved {
 			ctx.Require(cjk.has_value(), ResolveError::NotFound, "the wrapper's CJK flag not found");
 			r.Interface = ByteAt(*cjk, 1);
 			r.LanguageCall = MatchStart(*cjk, 2) - 1;
-			r.CjkFlag = FieldOffset(ctx, *cjk, 3, "CJK flag offset");
+			const auto cjkFlag = FieldOffset(ctx, *cjk, 3, "CJK flag offset");
 			const auto wrap = ctx.FunctionContaining(cjk->begin(0), "wrapper");
 			r.Wrap = Address(wrap.data());
 			const auto fonts = ctx.Find(TextWrapFontsTest, wrap.first((std::min)(wrap.size(), static_cast<size_t>(0x20))));
@@ -784,13 +825,12 @@ namespace XivAlexander::Game::Resolved {
 			}
 			ctx.Require(korean.has_value(), ResolveError::NotFound, "the wrapper's Korean flag not found");
 			r.KoreanFlag = FieldOffset(ctx, *korean, 3, "Korean flag offset");
-			ctx.Require(r.KoreanFlag == r.CjkFlag + 1, ResolveError::Mismatch, "the Korean flag +0x{:X} does not follow the CJK flag +0x{:X}", r.KoreanFlag, r.CjkFlag);
+			ctx.Require(r.KoreanFlag == cjkFlag + 1, ResolveError::Mismatch, "the Korean flag +0x{:X} does not follow the CJK flag +0x{:X}", r.KoreanFlag, cjkFlag);
 			const auto setup = ctx.FunctionContaining(korean->begin(0), "wrapper set-up");
 			const auto store = ctx.Find(TextWrapSetupStore, setup.first((std::min)(setup.size(), static_cast<size_t>(0x10))));
 			ctx.Require(store.has_value() && ByteAt(*store, 1) == r.WrapperFonts, ResolveError::Mismatch,
 				"the wrapper set-up {} does not store its argument at +0x{:X} first", Signatures::Describe(setup.data()), r.WrapperFonts);
 
-			// Only AtkModule's wrapper is set up, which tells it apart from the others.
 			std::optional<ScanResult> call;
 			for (const auto& m : ctx.All(TextWrapSetupCall, ctx.Text())) {
 				if (CallTarget(m, 5) != setup.data() || (m.Get<uint8_t>(1) & 7) != (m.Get<uint8_t>(3) & 7))
@@ -841,7 +881,11 @@ namespace XivAlexander::Game::Resolved {
 			ctx.Require(ShortJumpTarget(m, 7) == normal, ResolveError::Mismatch, "the TalkSubtitle language test does not skip the other scale");
 
 			const auto scale = [&ctx, &m](size_t group) {
-				return *static_cast<const float*>(ctx.RequireInSection(m.ResolveAddress<const float*>(group), ".rdata", "scale"));
+				const auto ptr = m.ResolveAddress<const float*>(group);
+				const auto rdata = ctx.Section(".rdata");
+				const auto base = reinterpret_cast<const uint8_t*>(ptr);
+				ctx.Require(base >= rdata.data() && base + sizeof(float) <= rdata.data() + rdata.size(), ResolveError::Invalid, "scale outside .rdata");
+				return *ptr;
 			};
 			ctx.Require(scale(2) == 1.f && scale(9) == 1.5f, ResolveError::Mismatch, "the TalkSubtitle scales are {} and {} instead of 1 and 1.5", scale(2), scale(9));
 
@@ -859,16 +903,14 @@ namespace XivAlexander::Game::Resolved {
 			const auto fn = ctx.FunctionContaining(m.begin(0), "ProcessShellCommandMessage");
 			ctx.Require(fn.size() <= 0x100, ResolveError::Mismatch, "ProcessShellCommandMessage {} is 0x{:X} bytes long", Signatures::Describe(fn.data()), fn.size());
 
-			// The hook hands callers a string of its own, which works only while every caller copies the result right away.
+			// Every caller must immediately copy the returned Utf8String because the hook reuses one buffer.
 			const auto text = ctx.Text();
 			size_t calls = 0;
-			for (size_t i = 0; i + 8 <= text.size(); i++) {
-				if (text[i] != 0xE8 || text.data() + i + 5 + *reinterpret_cast<const int32_t*>(&text[i + 1]) != fn.data())
-					continue;
-				ctx.Require(text[i + 5] == 0x48 && text[i + 6] == 0x8B && text[i + 7] == 0xD0, ResolveError::Mismatch,
-					"the caller at {} does not pass the result on right away", Signatures::Describe(&text[i]));
+			ForEachDirectCall(text, fn.data(), [&](size_t i) {
+				ctx.Require(i + 8 <= text.size() && text[i + 5] == 0x48 && text[i + 6] == 0x8B && text[i + 7] == 0xD0, ResolveError::Mismatch,
+					"the caller at {} does not pass the result on right away", Signatures::Describe(text.data() + i));
 				calls++;
-			}
+			});
 			ctx.Require(calls >= 12, ResolveError::Mismatch, "ProcessShellCommandMessage has {} callers instead of every chat channel's", calls);
 			return Address(fn.data());
 		}
@@ -964,15 +1006,15 @@ namespace XivAlexander::Game::Resolved {
 	}
 
 	std::string to_string(const DisplayLanguageNouns& value) {
-		return std::format("getter {}, ProcessNoun {}, language call {}, interface +0x{:X}, map +0x{:X}, node nil +0x{:X}, value +0x{:X}, size 0x{:X}, macro handlers {}",
+		return std::format("getter {}, ProcessNoun {}, language call {}, interface +0x{:X}, map +0x{:X}, node nil +0x{:X}, size 0x{:X}, macro handlers {}",
 			Signatures::Describe(value.GetLanguage), Signatures::Describe(value.ProcessNoun), Signatures::Describe(value.LanguageCall),
-			value.Interface, value.Map, value.NodeIsNil, value.NodeValue, value.NodeSize, Signatures::Describe(value.MacroHandlers));
+			value.Interface, value.Map, value.NodeIsNil, value.NodeSize, Signatures::Describe(value.MacroHandlers));
 	}
 
 	std::string to_string(const DisplayLanguageWrap& value) {
-		return std::format("getter {}, wrap {}, language call {}, interface +0x{:X}, CJK flag +0x{:X}, Korean flag +0x{:X}, module wrapper +0x{:X}, module fonts +0x{:X}, wrapper fonts +0x{:X}",
+		return std::format("getter {}, wrap {}, language call {}, interface +0x{:X}, Korean flag +0x{:X}, module wrapper +0x{:X}, module fonts +0x{:X}, wrapper fonts +0x{:X}",
 			Signatures::Describe(value.GetLanguage), Signatures::Describe(value.Wrap), Signatures::Describe(value.LanguageCall),
-			value.Interface, value.CjkFlag, value.KoreanFlag, value.ModuleWrapper, value.ModuleFonts, value.WrapperFonts);
+			value.Interface, value.KoreanFlag, value.ModuleWrapper, value.ModuleFonts, value.WrapperFonts);
 	}
 
 	std::string to_string(const LanguageBranchPatch& value) {
@@ -998,12 +1040,10 @@ namespace XivAlexander::Game::Resolved {
 	});
 
 	const Signatures::ComplexSignature<SqpackLookupHooksFunctions> SqpackLookupHooks("SqpackLookupHooks", [](ResolveContext& ctx) {
-		// Each SqPackManager keeps its index kind's lookup in a member; LoadSqPack sets it to either function, then compares it against one of them.
 		const auto count = ctx.Unique(SqPackIndexEntryCount, ctx.Text(), "index entry count");
 		const auto member = FieldOffset(ctx, count, 1, "lookup member");
 		const auto loadSqPack = ctx.FunctionContaining(count.begin(0), "LoadSqPack");
 
-		// The lookup function stored into a member.
 		std::vector<SqPackIndexLookupFn> result;
 		for (const auto& lea : ctx.All(RipRelativeLea, loadSqPack)) {
 			const auto leaBytes = static_cast<const uint8_t*>(lea.begin(0));
@@ -1042,7 +1082,7 @@ namespace XivAlexander::Game::Resolved {
 				const void* found = nullptr;
 				for (const auto& m : ctx.All(RsvKeyPrefixTest, ctx.Text())) {
 					const auto prefix = m.ResolveAddress<const char*>(1);
-					if (!ctx.InSection(prefix, ".rdata") || std::string_view(prefix, 6) != std::string_view("_rsv_", 6))
+					if (!RdataEquals(ctx, prefix, std::string_view("_rsv_", 6)))
 						continue;
 					const auto fn = ctx.FunctionContaining(m.begin(0), "AddRsvString").data();
 					ctx.Require(!found || found == fn, ResolveError::Ambiguous, "AddRsvString at {} and {}", Signatures::Describe(found), Signatures::Describe(fn));
@@ -1099,7 +1139,6 @@ namespace XivAlexander::Game::Resolved {
 		r.C2S_ActionRequest = FindActionRequest(text);
 		r.C2S_ActionRequestGroundTargeted = FindActionRequestGroundTargeted(ctx, text);
 
-		// In order: (ActionEffect01,) 08, 16, 24, 32 with sizes growing by one step, then ActorCast, ActorControl, ActorControlTarget, ActorControlSelf.
 		r.PayloadWriters = FindDutyRecorderPayloadWriters(ctx, text);
 		const auto& writers = r.PayloadWriters;
 		const auto opcodeAt = [&writers](size_t i) -> std::optional<uint16_t> {
@@ -1123,7 +1162,6 @@ namespace XivAlexander::Game::Resolved {
 				r.S2C_ActionEffects[4] = opcodeAt(i + 0);
 				r.S2C_ActorCast = opcodeAt(i + 1);
 				r.S2C_ActorControl = opcodeAt(i + 2);
-				// r.S2C_ActorControlTarget = opcodeAt(i + 3);
 				r.S2C_ActorControlSelf = opcodeAt(i + 4);
 				break;
 			}
@@ -1132,7 +1170,6 @@ namespace XivAlexander::Game::Resolved {
 	});
 
 	const Signatures::ComplexSignature<AudioResamplerFunctions> AudioResampler("AudioResampler", [](ResolveContext& ctx) {
-		// The voices are resampled to the mix rate, so nothing works without it.
 		AudioResamplerFunctions r{
 			.MixRateSetup = FindMixRateSetup(ctx),
 			.Render = FindVoiceRender(ctx),
@@ -1150,7 +1187,7 @@ namespace XivAlexander::Game::Resolved {
 		const Address attribute = attributeMatch.begin(0);
 		r.Attribute = attribute;
 
-		for (const auto& m : MssAsiResetPair.Lookup(text, RegexSignature::FromNextByte)) {
+		for (const auto& m : MssAsiResetPair.Lookup(text, RegexSignature::LookupFrom::FromNextByte)) {
 			if (m.ResolveAddress<const void*>(2) == attribute.Get()) {
 				r.Reset = Address(m.ResolveAddress<const void*>(1));
 				break;
@@ -1165,36 +1202,58 @@ namespace XivAlexander::Game::Resolved {
 		r.SetUpDecoder = Address(setUp.data());
 		r.Process = Address(process.data());
 
-		// The decoders use AsiStream and AsiStreamUserFfxiv as they are declared; refuse unless the stream code reads them there (past shrink-wrapped prologues).
+		// Verify struct offsets match AsiStream and AsiStreamUserFfxiv past any shrink-wrapped prologue.
 		const auto allocation = ctx.First(MssAsiOpenAllocation, CodeFrom(ctx, reinterpret_cast<const void*>(r.Open), 0x40), "stream allocation");
 		ctx.Require(std::cmp_equal(allocation.Get<int32_t>(1), sizeof(AsiStream)), ResolveError::Mismatch,
 			"the open allocates 0x{:X} bytes for a stream instead of 0x{:X}", allocation.Get<int32_t>(1), sizeof(AsiStream));
 		ctx.Require(ByteAt(attributeMatch, 1) == offsetof(AsiStream, Channels), ResolveError::Mismatch,
 			"the attribute query reads the channels at +0x{:X} instead of +0x{:X}", ByteAt(attributeMatch, 1), offsetof(AsiStream, Channels));
 
-		std::optional<ScanResult> fetchFound = ctx.Find(MssAsiProcessFetch, CodeFrom(ctx, process.data(), 0x200));
-		for (const auto& call : RelativeCall.Lookup(CodeFrom(ctx, process.data(), 0x200), RegexSignature::FromNextByte)) {
-			if (const auto callee = call.ResolveAddress<const void*>(1); !fetchFound && ctx.InSection(callee, ".text") && !ctx.FunctionStartingAt(callee).empty())
-				fetchFound = ctx.Find(MssAsiProcessFetch, CodeFrom(ctx, callee, 0x200));
+		auto findFetch = [&](const void* fn) -> std::optional<std::tuple<size_t, size_t, size_t, size_t>> {
+			const auto code = CodeFrom(ctx, fn, 0x200);
+			if (const auto m = ctx.Find(MssAsiProcessFetch, code))
+				return std::tuple{ByteAt(*m, 1), ByteAt(*m, 2), ByteAt(*m, 3), ByteAt(*m, 4)};
+			if (const auto m = ctx.Find(MssAsiProcessFetchHoisted, code))
+				return std::tuple{ByteAt(*m, 2), ByteAt(*m, 3), ByteAt(*m, 1), ByteAt(*m, 4)};
+			return std::nullopt;
+		};
+		auto fetchFound = findFetch(process.data());
+		if (!fetchFound) {
+			for (const auto& call : RelativeCall.Lookup(CodeFrom(ctx, process.data(), 0x200), RegexSignature::LookupFrom::FromNextByte)) {
+				if (const auto callee = call.ResolveAddress<const void*>(1); ctx.InSection(callee, ".text") && !ctx.FunctionStartingAt(callee).empty()) {
+					fetchFound = findFetch(callee);
+					if (fetchFound)
+						break;
+				}
+			}
 		}
 		ctx.Require(fetchFound.has_value(), ResolveError::NotFound, "process fetch not found");
-		const auto& fetch = *fetchFound;
-		const auto pending = ByteAt(fetch, 1);
-		const auto user = ByteAt(fetch, 2);
-		const auto callback = ByteAt(fetch, 3);
-		const auto fetched = ByteAt(fetch, 4);
+		const auto [pending, user, callback, fetched] = *fetchFound;
 		ctx.Require(pending == offsetof(AsiStream, PendingFetchOffset) && user == offsetof(AsiStream, User)
 			&& callback == offsetof(AsiStream, FetchCallback) && fetched == offsetof(AsiStream, FetchedBytes), ResolveError::Mismatch,
 			"the process fetches with pending offset +0x{:X}, user +0x{:X}, callback +0x{:X} and fetched bytes +0x{:X}, not as AsiStream has them", pending, user, callback, fetched);
 
-		const auto peek = ctx.First(MssAsiSetUpFetch, CodeFrom(ctx, setUp.data(), 0x200), "decoder set-up fetch");
-		ctx.Require(ByteAt(peek, 1) == offsetof(AsiStream, SourcePtr), ResolveError::Mismatch,
-			"the decoder set-up stores the source at +0x{:X} instead of +0x{:X}", ByteAt(peek, 1), offsetof(AsiStream, SourcePtr));
-		ctx.Require(ByteAt(peek, 2) == user && ByteAt(peek, 4) == callback, ResolveError::Mismatch,
-			"the decoder set-up fetches with user +0x{:X} and callback +0x{:X}, the process with +0x{:X} and +0x{:X}", ByteAt(peek, 2), ByteAt(peek, 4), user, callback);
-		r.PeekBytes = ctx.InRange<uint32_t>(peek.Get<uint32_t>(3), 4, 0x10001, "decoder set-up fetch size");
+		const auto setUpCode = CodeFrom(ctx, setUp.data(), 0x200);
+		size_t peekSource{}, peekUser{}, peekCallback{};
+		uint32_t peekSize{};
+		if (const auto peek = ctx.Find(MssAsiSetUpFetch, setUpCode)) {
+			peekSource = ByteAt(*peek, 1);
+			peekUser = ByteAt(*peek, 2);
+			peekSize = peek->Get<uint32_t>(3);
+			peekCallback = ByteAt(*peek, 4);
+		} else {
+			const auto peekHoisted = ctx.First(MssAsiSetUpFetchHoisted, setUpCode, "decoder set-up fetch");
+			peekSource = ByteAt(peekHoisted, 1);
+			peekCallback = ByteAt(peekHoisted, 2);
+			peekUser = ByteAt(peekHoisted, 3);
+			peekSize = peekHoisted.Get<uint32_t>(4);
+		}
+		ctx.Require(peekSource == offsetof(AsiStream, SourcePtr), ResolveError::Mismatch,
+			"the decoder set-up stores the source at +0x{:X} instead of +0x{:X}", peekSource, offsetof(AsiStream, SourcePtr));
+		ctx.Require(peekUser == user && peekCallback == callback, ResolveError::Mismatch,
+			"the decoder set-up fetches with user +0x{:X} and callback +0x{:X}, the process with +0x{:X} and +0x{:X}", peekUser, peekCallback, user, callback);
+		r.PeekBytes = ctx.InRange<uint32_t>(peekSize, 4, 0x10001, "decoder set-up fetch size");
 
-		// The game's fetch callback, which keeps the stream flags the take-over changes.
 		const auto fetchCallback = ctx.RequireInSection(open.ResolveAddress<const void*>(1), ".text", "fetch callback");
 		ctx.Require(!ctx.FunctionStartingAt(fetchCallback).empty(), ResolveError::Mismatch, "the fetch callback {} is not where a function starts", Signatures::Describe(fetchCallback));
 		const auto fetchCallbackFn = CodeFrom(ctx, fetchCallback, 0x100);
@@ -1202,7 +1261,7 @@ namespace XivAlexander::Game::Resolved {
 		ctx.Require(flags.has_value(), ResolveError::NotFound, "the fetch callback {} does not test its flags", Signatures::Describe(fetchCallback));
 		const auto flagsOffset = flags->Get<uint8_t>(1);
 		const auto endOfStream = flags->Get<uint8_t>(2);
-		const uint8_t setsEndOfStream[]{0x80, 0x49, flagsOffset, endOfStream};  // or byte ptr [rcx+flags], end of stream
+		const uint8_t setsEndOfStream[]{0x80, 0x49, flagsOffset, endOfStream};
 		ctx.Require(!std::ranges::search(fetchCallbackFn, setsEndOfStream).empty(), ResolveError::Mismatch, "the fetch callback does not set the end of stream flag it tests");
 		ctx.Require(flagsOffset == offsetof(AsiStreamUserFfxiv, Flags) && endOfStream == static_cast<uint8_t>(AsiStreamFlag::EndOfStream)
 			&& flags->Get<uint8_t>(3) == static_cast<uint8_t>(AsiStreamFlag::NeedsReinit), ResolveError::Mismatch,
@@ -1235,13 +1294,13 @@ namespace XivAlexander::Game::Resolved {
 				|| ImportSlotCalledAt(ctx, m, 4) != conversionStatus)
 				continue;
 
-			// the queries are the first thing it does, right after reserving its stack
 			const auto fn = ctx.FunctionContaining(m.begin(0), "IME mode getter");
 			if (static_cast<const uint8_t*>(m.begin(0)) - fn.data() > 0x10 || !ctx.Find(ImeNoConversionTest, fn))
 				continue;
 
-			ctx.Require(!found, ResolveError::Ambiguous, "IME mode getters at {} and {}",
-				Signatures::Describe(found ? found->GetImeMode : nullptr), Signatures::Describe(fn.data()));
+			if (found)
+				ctx.Fail(ResolveError::Ambiguous, std::format("IME mode getters at {} and {}",
+					Signatures::Describe(found->GetImeMode), Signatures::Describe(fn.data())));
 			found = ImeModeIndicatorFunctions{
 				.GetImeMode = Address(fn.data()),
 				.InputContext = static_cast<void* const*>(ctx.RequireInSection(inputContext, ".data", "input context")),
@@ -1256,7 +1315,6 @@ namespace XivAlexander::Game::Resolved {
 		const auto call = ctx.Unique(SwapChainPresentCall, text, "Present call");
 		const auto callInstruction = static_cast<const uint8_t*>(call.begin(1)) - 1;
 
-		// Only PostTick walks the notifiers right before calling Present.
 		const auto before = (std::min)(static_cast<size_t>(0x100), static_cast<size_t>(callInstruction - text.data()));
 		ctx.Require(ctx.Find(PrePresentNotifierWalk, std::span(callInstruction - before, before)).has_value(), ResolveError::Mismatch,
 			"the Present call at {} does not follow the pre-present notifier walk", Signatures::Describe(callInstruction));
@@ -1283,7 +1341,7 @@ namespace XivAlexander::Game::Resolved {
 
 namespace XivAlexander::Game::Resolved::CrowdFix {
 	namespace {
-		// Per-item claims when the group's +0xBC flag is set, blocks of items otherwise.
+		// Chooses per-item or block help routine from group flags.
 		std::pair<ParallelForHelpFn, ParallelForHelpFn> ParallelForHelps(const ResolveContext& ctx, const void* forkJoin, std::string_view what) {
 			const auto m = ctx.Unique(ParallelForHelpChoice, ctx.FunctionStartingAt(forkJoin, what), what);
 			return {
@@ -1377,24 +1435,9 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			return m.Get<int8_t>(group);
 		}
 
-		// First part's start to last part's end: shrink-wrapped register saves and cold code get parts of their own, which patterns may span.
-		std::span<const uint8_t> WholeFunctionContaining(const ResolveContext& ctx, const void* p, std::string_view what) {
-			const auto base = reinterpret_cast<const uint8_t*>(*ctx.Module());
-			const auto image = xivres::pe_image::from_loaded(base);
-			const auto rva = static_cast<uint32_t>(static_cast<const uint8_t*>(p) - base);
-			const auto table = image.function_table();
-			auto it = std::ranges::upper_bound(table, rva, {}, &xivres::pe_image::runtime_function::BeginAddress);
-			ctx.Require(it != table.begin() && rva < (it - 1)->EndAddress, ResolveError::NotFound, "{}: no function contains {}", what, Signatures::Describe(p));
-
-			const auto parts = FunctionParts(ctx, base + image.primary_of(*(it - 1)).BeginAddress);
-			const auto begin = std::ranges::min(parts, {}, [](const auto& part) { return part.data(); }).data();
-			const auto& last = std::ranges::max(parts, {}, [](const auto& part) { return part.data(); });
-			return {begin, last.data() + last.size()};
-		}
-
-		// The camera culling job's item range fields: the two it adds for the end, and which of them it compares with that end.
+		// Finds the culling job's item range start and count fields.
 		std::optional<std::pair<size_t, size_t>> FindCullItemRange(const ResolveContext& ctx, const void* job) {
-			std::map<uint8_t, size_t> fields;  // register -> field it was loaded from
+			std::map<uint8_t, size_t> fields;
 			for (const auto& m : ctx.All(CameraCullItemField, CodeFrom(ctx, job, 0x60))) {
 				const auto reg = static_cast<uint8_t>(((m.Get<uint8_t>(2) >> 3) & 7) | (m.Match()[1].matched && (m.Get<uint8_t>(1) & 4) ? 8 : 0));
 				fields.try_emplace(reg, m.Get<uint8_t>(3));
@@ -1425,7 +1468,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			return std::nullopt;
 		}
 
-		// The base register and displacement of mov r64, [base+disp] (no index, not rip relative) at the start of code.
+		// Parses mov r64, [base+disp] at code start.
 		std::optional<std::pair<uint8_t, int32_t>> LoadFrom(std::span<const uint8_t> code) {
 			if (code.size() < 3 || (code[0] & 0xF8) != 0x48 || (code[0] & 0x02) || code[1] != 0x8B)
 				return std::nullopt;
@@ -1436,7 +1479,6 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			if (mod == 3)
 				return std::nullopt;
 			if (rm == 4) {
-				// SIB without an index
 				if (code.size() < 4 || ((code[3] >> 3) & 7) != 4)
 					return std::nullopt;
 				rm = code[3] & 7;
@@ -1450,7 +1492,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 				return std::make_pair(baseRegister, 0);
 			if (mod == 1)
 				return code.size() > next ? std::optional(std::make_pair(baseRegister, static_cast<int32_t>(static_cast<int8_t>(code[next])))) : std::nullopt;
-			return code.size() >= next + 4 ? std::optional(std::make_pair(baseRegister, *reinterpret_cast<const int32_t*>(&code[next]))) : std::nullopt;
+			return code.size() >= next + 4 ? std::optional(std::make_pair(baseRegister, *reinterpret_cast<const int32_t*>(code.data() + next))) : std::nullopt;
 		}
 	}
 
@@ -1526,10 +1568,9 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	}
 
 	std::string to_string(const TrimCullingClearFunctions& value) {
-		return std::format("clear count {} (0x{:X}), table +{}, object mask +{} ({} words), culling manager {}",
+		return std::format("clear count {} (0x{:X}), object mask +{} ({} words), culling manager {}",
 			Signatures::Describe(value.ClearCount),
 			value.FullCount,
-			Signatures::Describe(value.TableOffset),
 			Signatures::Describe(value.ObjectMask),
 			Signatures::Describe(value.ObjectMaskWords),
 			Signatures::Describe(value.CullingManager));
@@ -1576,11 +1617,10 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	}
 
 	std::string to_string(const InlineBgPrepFunctions& value) {
-		return std::format("kick {}, render manager {}, prep list +{}, framework task manager +{}, list slots: count {}, prepare {}, describe {}, job pool +{} (threads +{}, count +{}), thread pool +{}, pool context +{}, task slots {} and {}",
+		return std::format("kick {}, render manager {}, prep list +{}, list slots: count {}, prepare {}, describe {}, job pool +{} (threads +{}, count +{}), thread pool +{}, pool context +{}, task slots {} and {}",
 			Signatures::Describe(value.Kick),
 			Signatures::Describe(value.RenderManager),
 			Signatures::Describe(value.PrepListOffset),
-			Signatures::Describe(value.FrameworkTaskManagerOffset),
 			Signatures::Describe(value.ListCountSlot),
 			Signatures::Describe(value.ListPrepareSlot),
 			Signatures::Describe(value.ListDescribeSlot),
@@ -1601,7 +1641,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	}
 
 	std::string to_string(const ParallelAnimTailFunctions& value) {
-		return std::format("update {}, tail {}, entry count {}, entries {}, submit base {} (group +{}: {}), task manager {}, kick {}, help per item {}, help blocks {}, append {} (TLS +{}), partial skeletons: {} (pending removals +{}), ground +{} (active {})",
+		return std::format("update {}, tail {}, entry count {}, entries {}, submit base {} (group +{}: {}), task manager {}, kick {}, help per item {}, help blocks {}, append {}, partial skeletons: {} (pending removals +{}), ground +{} (active {})",
 			Signatures::Describe(value.Update),
 			Signatures::Describe(value.Tail),
 			Signatures::Describe(value.EntryCount),
@@ -1614,7 +1654,6 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			Signatures::Describe(value.HelpPerItem),
 			Signatures::Describe(value.HelpBlocks),
 			Signatures::Describe(value.Append),
-			Signatures::Describe(value.AppendTlsSlot),
 			to_string(value.Partials),
 			Signatures::Describe(value.PartialPendingRemovals),
 			Signatures::Describe(value.SkeletonGround),
@@ -1660,8 +1699,13 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	}
 
 	const Signatures::ComplexSignature<FixDriverFunctions> FixDriver("CrowdFix::FixDriver", [](ResolveContext& ctx) {
+		const void* target{};
+		if (const auto call = TryUnique(ctx, TaskManagerExecuteAllTasksCall))
+			target = ctx.RequireInSection(call->ResolveAddress<const void*>(1), ".text", "ExecuteAllTasks call");
+		else
+			target = ctx.FunctionContaining(ctx.Unique(TaskManagerExecuteAllTasksBody, ctx.Text(), "ExecuteAllTasks").begin(0), "ExecuteAllTasks").data();
 		return FixDriverFunctions{
-			.ExecuteAllTasks = Address(UniqueCallTarget(ctx, TaskManagerExecuteAllTasksCall, "ExecuteAllTasks call")),
+			.ExecuteAllTasks = Address(target),
 		};
 	});
 
@@ -1706,7 +1750,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		r.Link = Address(lockUser(NotifierLinkBody, true, "notifier link"));
 		r.Unlink = Address(lockUser(NotifierUnlinkBody, false, "notifier unlink"));
 
-		// Callbacks are shared across base/derived vtables; one without a test is assumed to always do work, so a missed test only keeps more notifiers.
+		// Shared callbacks without a flag test conservatively assume work.
 		const std::pair<const RegexSignature*, NotifierWorkTest> tests[]{
 			{&BufferNotifierPostKick, NotifierWorkTest::BufferFlags},
 			{&BufferNotifierPrePresent, NotifierWorkTest::BufferFlags},
@@ -1716,15 +1760,15 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			{&TextureNotifierPrePresent, NotifierWorkTest::TextureMappedOrUploadFlags},
 			{&ConstantBufferNotifierPrePresent, NotifierWorkTest::ConstantBufferFlags},
 		};
-		// Every callback of the same kind of notifier must test the same flags: a wrong test would skip a notifier that has work.
-		std::map<int, std::pair<ptrdiff_t, uint32_t>> kinds;
+		// Same-kind callbacks must test identical flags so work is not skipped.
+		std::map<NotifierWorkTest, std::pair<ptrdiff_t, uint32_t>> kinds;
 		for (const auto& [signature, test] : tests) {
 			for (const auto& m : ctx.All(*signature, text)) {
 				if (ctx.FunctionStartingAt(m.begin(0)).empty())
 					continue;
 
 				NotifierCallbackTest t{.Function = m.begin(0), .Test = test, .FlagsOffset = m.Get<int8_t>(1)};
-				int kind = static_cast<int>(test);
+				auto kind = test;
 				switch (test) {
 					case NotifierWorkTest::BufferFlags:
 					case NotifierWorkTest::IndexBufferFlags:
@@ -1739,8 +1783,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 
 					case NotifierWorkTest::TextureMappedOrUploadFlags: {
 						t.Mask = m.Get<uint32_t>(2);
-						kind = static_cast<int>(NotifierWorkTest::TextureMappedFlags);
-						// where the jne goes: jne rel32 or jne rel8
+						kind = NotifierWorkTest::TextureMappedFlags;
 						const auto target = m.Match()[3].matched
 							? m.ResolveAddress<const uint8_t*>(3)
 							: m.begin<uint8_t>(4) + 1 + m.Get<int8_t>(4);
@@ -1769,7 +1812,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	const Signatures::ComplexSignature<ChainWorkerWakeupsFunctions> ChainWorkerWakeups("CrowdFix::ChainWorkerWakeups", [](ResolveContext& ctx) {
 		const auto text = ctx.Text();
 
-		// The write index is the global the enqueues increment; the read index follows it.
+		// Write index precedes read index and receives more increments.
 		std::map<const uint32_t*, size_t> increments;
 		for (const auto& m : ctx.All(JobRingIndexIncrement, text)) {
 			if (const auto index = m.ResolveAddress<const uint32_t*>(1); index == m.ResolveAddress<const uint32_t*>(2))
@@ -1800,13 +1843,13 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		const auto site = loop.begin<const uint8_t>(0);
 		ctx.Require(site - text.data() >= 0x30, ResolveError::Invalid, "visibility clear loop at the start of .text");
 
-		// the table pointer is loaded into rax, which the loop stores through, right before the count
+		// Expect the visibility table load immediately before the clear count.
 		const auto load = ctx.Find(CullingVisibilityTableLoad, std::span(site - 0x30, 0x35));
 		ctx.Require(load && load->end(0) == site + 5, ResolveError::NotFound, "visibility table load not found");
+		const auto tableOffset = ByteAt(*load, 1);
 		TrimCullingClearFunctions r{
 			.ClearCount = loop.begin<uint32_t>(1),
 			.FullCount = loop.Get<uint32_t>(1),
-			.TableOffset = ByteAt(*load, 1),
 			.CullingManager = FindCullingManager(ctx),
 		};
 
@@ -1817,7 +1860,6 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 				callees.insert(m.ResolveAddress<const void*>(2));
 		}
 
-		// mask, objects, entry shift; and the words the allocator scans
 		std::optional<std::tuple<size_t, size_t, size_t>> allocator, release;
 		uint32_t words = 0;
 		for (const auto callee : callees) {
@@ -1840,13 +1882,14 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		ctx.Require(allocator.has_value(), ResolveError::NotFound, "culling slot allocator not found");
 		ctx.Require(release.has_value(), ResolveError::NotFound, "culling slot release not found");
 
-		const auto [mask, objects, shift] = *allocator;
+		size_t mask, objects;
+		std::tie(mask, objects, std::ignore) = *allocator;
 		ctx.Require(*release == *allocator, ResolveError::Mismatch,
 			"the culling slot allocator (mask +0x{:X}, objects +0x{:X}) and release (mask +0x{:X}, objects +0x{:X}) disagree",
 			mask, objects, std::get<0>(*release), std::get<1>(*release));
 		ctx.Require(std::cmp_equal(static_cast<uint64_t>(words) * 32, r.FullCount), ResolveError::Mismatch,
 			"the culling slot allocator scans {} mask words for 0x{:X} visibility slots", words, r.FullCount);
-		ctx.Require(mask != r.TableOffset && mask != objects, ResolveError::Invalid, "the object mask +0x{:X} overlaps the visibility table or the objects", mask);
+		ctx.Require(mask != tableOffset && mask != objects, ResolveError::Invalid, "the object mask +0x{:X} overlaps the visibility table or the objects", mask);
 		r.ObjectMask = mask;
 		r.ObjectMaskWords = words;
 		return r;
@@ -1870,7 +1913,6 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		ctx.Require(std::has_single_bit(r.PageMask + 1) && r.PageMask >= 0xFF && r.PageMask < 0x100000, ResolveError::Invalid,
 			"page mask 0x{:X} is not a power of two minus one", r.PageMask);
 
-		// The chunk entry address computation.
 		const auto lea = m->begin<const uint8_t>(6);
 		const auto add = m->begin<const uint8_t>(8);
 		const auto sib = m->Get<uint8_t>(9);
@@ -1879,7 +1921,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		ctx.Require(leaTriples && addDoubles, ResolveError::Mismatch, "chunk entry address is not computed as expected");
 		r.ChunkStride = size_t{6} << (sib >> 6);
 
-		// It frees blocks of other sizes through the backing allocator, and unlocks the same lock it took.
+		// Verify backing allocator free and matching lock release.
 		const auto rest = After(code, *m);
 		std::optional<std::pair<size_t, size_t>> backing;
 		for (const auto& f : ctx.All(GraphicsAllocatorBackingFree, rest)) {
@@ -1910,12 +1952,6 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			.AllocatorOffset = ByteAt(load, 2),
 		};
 
-		const auto slotsOf = [&ctx](const void* const* vtable) {
-			std::vector<const void*> slots;
-			for (size_t i = 0; i < 32 && ctx.InSection(vtable[i], ".text"); i++)
-				slots.push_back(vtable[i]);
-			return slots;
-		};
 		const auto matchingSlots = [&ctx](const std::vector<const void*>& slots, const RegexSignature& signature, auto&& predicate) {
 			std::vector<std::pair<size_t, ScanResult>> found;
 			for (size_t i = 0; i < slots.size(); i++) {
@@ -1925,8 +1961,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			return found;
 		};
 
-		// The class whose counting alloc forwards to the small-object allocator beside it; other slots are told apart by the inner slot they forward to.
-		// A wrong guess corrupts the heap: pooled blocks need the real size query for their size class, and the real free once the pool is off.
+		// Pooled blocks need the real size and free slots from the inner small-object allocator.
 		std::optional<std::tuple<const void* const*, const void* const*, int32_t>> classes;
 		for (const auto& m : ctx.All(GraphicsAllocatorVtables, text)) {
 			const auto vtable = m.ResolveAddress<const void* const*>(1);
@@ -1934,24 +1969,24 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			const auto innerOffset = m.Get<int32_t>(3);
 			if (!ctx.InSection(vtable, ".rdata") || !ctx.InSection(inner, ".rdata") || (classes && std::get<0>(*classes) == vtable))
 				continue;
-			if (matchingSlots(slotsOf(vtable), GraphicsAllocatorCountingWrapper, [innerOffset](const ScanResult& w) { return w.Get<int32_t>(2) == innerOffset; }).empty())
+			if (matchingSlots(ctx.TryVtable(vtable, 32), GraphicsAllocatorCountingWrapper, [innerOffset](const ScanResult& w) { return w.Get<int32_t>(2) == innerOffset; }).empty())
 				continue;
 
 			if (classes)
-				ctx.Require(false, ResolveError::Ambiguous, "graphics allocator vtables at {} and {}", Signatures::Describe(std::get<0>(*classes)), Signatures::Describe(vtable));
+				ctx.Fail(ResolveError::Ambiguous, std::format("graphics allocator vtables at {} and {}", Signatures::Describe(std::get<0>(*classes)), Signatures::Describe(vtable)));
 			classes.emplace(vtable, inner, innerOffset);
 		}
 		ctx.Require(classes.has_value(), ResolveError::NotFound, "graphics allocator vtable not found");
 		const auto [vtable, innerVtable, innerOffset] = *classes;
-		const auto slots = slotsOf(vtable);
-		const auto innerSlots = slotsOf(innerVtable);
+		const auto slots = ctx.Vtable(vtable, 32, "graphics allocator vtable");
+		const auto innerSlots = ctx.Vtable(innerVtable, 32, "inner graphics allocator vtable");
 
 		const auto unique = [&ctx](const auto& found, std::string_view what) {
 			ctx.Require(found.size() == 1, ResolveError::Mismatch, "{} graphics allocator {} slots instead of 1", found.size(), what);
 			return found.front();
 		};
-		const auto [innerFree, innerFreeMatch] = unique(matchingSlots(innerSlots, GraphicsAllocatorFreeStart, [](const ScanResult&) { return true; }), "inner free");
-		const auto [innerSize, innerSizeMatch] = unique(matchingSlots(innerSlots, SmallObjectAllocatorSize, [](const ScanResult&) { return true; }), "inner size");
+		const auto innerFree = unique(matchingSlots(innerSlots, GraphicsAllocatorFreeStart, [](const ScanResult&) { return true; }), "inner free").first;
+		const auto innerSize = unique(matchingSlots(innerSlots, SmallObjectAllocatorSize, [](const ScanResult&) { return true; }), "inner size").first;
 		const auto forwardingTo = [&](size_t innerSlot) {
 			return [innerOffset, innerSlot](const ScanResult& w) {
 				return w.Get<int32_t>(1) == innerOffset && w.Get<uint8_t>(2) == innerSlot * 8;
@@ -1968,7 +2003,6 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		}), "terminate").first;
 		r.AllocCounter = FieldOffset(ctx, alloc, 1, "alloc counter");
 
-		// what the game itself calls to allocate through the manager
 		ctx.Require(ByteAt(load, 3) == r.AllocSlot * 8, ResolveError::Mismatch,
 			"the game allocates through slot +0x{:X}, but the counting alloc is slot {}", ByteAt(load, 3), r.AllocSlot);
 		return r;
@@ -1977,12 +2011,13 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	const Signatures::ComplexSignature<FreezeHiddenMinionsFunctions> FreezeHiddenMinions("CrowdFix::FreezeHiddenMinions", [](ResolveContext& ctx) {
 		const auto jump = ctx.Unique(CompanionFollowJump, ctx.Text(), "companion follow jump");
 
-		// Companion::Update tests the render flags itself after the draw-ready check; the tests and the jump may be in any of its parts.
+		// Companion::Update tests render flags after its draw-ready check across split parts.
 		std::optional<size_t> renderFlags;
 		for (const auto part : FunctionParts(ctx, ctx.FunctionContaining(jump.begin(0), "Companion::Update").data())) {
 			for (const auto& m : ctx.All(CompanionRenderFlagsTest, part)) {
 				const auto offset = FieldOffset(ctx, m, 1, "render flags");
-				ctx.Require(!renderFlags || *renderFlags == offset, ResolveError::Mismatch, "render flag tests disagree: +0x{:X} and +0x{:X}", renderFlags.value_or(0), offset);
+				if (renderFlags && *renderFlags != offset)
+					ctx.Fail(ResolveError::Mismatch, std::format("render flag tests disagree: +0x{:X} and +0x{:X}", *renderFlags, offset));
 				renderFlags = offset;
 			}
 		}
@@ -2022,15 +2057,15 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		}
 		ctx.Require(offsets.has_value(), ResolveError::NotFound, "BG instancing prep kick not found");
 
+		ctx.InRange<int32_t>(offsets->second, 1, 0x100000, "framework task manager offset");
 		const auto load = ctx.Unique(RenderManagerLoad, text, "render manager load");
 		InlineBgPrepFunctions r{
 			.Kick = Address(kick),
 			.RenderManager = static_cast<void* const*>(ctx.RequireInSection(load.ResolveAddress<const void*>(1), ".data", "render manager")),
 			.PrepListOffset = static_cast<size_t>(ctx.InRange<int32_t>(offsets->first, 1, 0x100000, "prep list offset")),
-			.FrameworkTaskManagerOffset = static_cast<size_t>(ctx.InRange<int32_t>(offsets->second, 1, 0x100000, "framework task manager offset")),
 		};
 
-		// The inline run does what the kick and a worker would: the kick's job list calls, then the worker's claim and task calls with its context.
+		// Match job list calls, worker claim, and task calls against inline expectations.
 		const auto calls = ctx.Find(JobListKickCalls, CodeFrom(ctx, kick, 0x80));
 		ctx.Require(calls.has_value(), ResolveError::Mismatch, "job list kick {} does not call the job list as expected", Signatures::Describe(kick));
 		ctx.Require(ByteAt(*calls, 1) == ByteAt(*calls, 4), ResolveError::Mismatch, "the job list kick counts the items with two different slots");
@@ -2041,9 +2076,8 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		r.ListDescribeSlot = ByteAt(*calls, 3) / 8;
 
 		const auto task = ctx.Unique(JobRunTask, text, "job run task call");
-		const auto claim = ctx.Find(JobRunClaim, WholeFunctionContaining(ctx, task.begin(0), "job run"));
+		const auto claim = FindInRuns(ctx, JobRunClaim, FunctionRunsContaining(ctx, task.begin(0), "job run"));
 		ctx.Require(claim.has_value(), ResolveError::NotFound, "job run claim call not found");
-		// The descriptor the describe fills is copied as it is into the queue entry, which the worker reads as these.
 		const auto throughRax = claim->Match()[1].matched;
 		const auto claimFunction = ByteAt(*claim, throughRax ? 1 : 6);
 		const auto claimState = ByteAt(*claim, throughRax ? 2 : 5);
@@ -2062,7 +2096,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	});
 
 	const Signatures::ComplexSignature<SkipHiddenHotbarsFunctions> SkipHiddenHotbars("CrowdFix::SkipHiddenHotbars", [](ResolveContext& ctx) {
-		// The bar and the cross bar site: the same constructor and Prepare, the same temporary, the same length.
+		// Both hotbar sites must share prepare targets, temporary, and length.
 		const auto sites = ctx.All(HotbarPrepare, ctx.Text());
 		ctx.Require(sites.size() == 2, ResolveError::Mismatch, "{} hidden hotbar prepare sites instead of 2", sites.size());
 		const auto length = [](const ScanResult& m) {
@@ -2087,7 +2121,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		const auto update = UniqueCallTarget(ctx, AnimationUpdateCall, "animation update call");
 		const auto updateFn = ctx.FunctionStartingAt(update, "animation update");
 
-		// The tail's prologue is not unique in every build; the tail is the one of them the update calls.
+		// Tail prologue is shared by multiple functions, so match the one called by update.
 		const void* tail = nullptr;
 		for (const auto& m : ctx.All(AnimationTailStart, text)) {
 			if (ctx.FunctionStartingAt(m.begin(0)).empty() || !Calls(updateFn, m.begin(0)))
@@ -2105,7 +2139,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		ctx.Require(kick.ResolveAddress<const void*>(3) == jobListKick.Kick, ResolveError::Mismatch, "the animation submit kicks with another function");
 		ctx.Require(kick.ResolveAddress<void* const*>(2) == jobListKick.TaskManager, ResolveError::Mismatch, "the animation submit kicks on another task manager");
 
-		// The append is the function with this prologue that the submit calls; its TLS slot moves from build to build.
+		// Append prologue is matched to submit's call site, and its TLS slot varies.
 		const ScanResult* append = nullptr;
 		const auto appends = ctx.All(AnimationTailAppend, text);
 		for (const auto& m : appends) {
@@ -2115,6 +2149,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			append = &m;
 		}
 		ctx.Require(append != nullptr && !ctx.FunctionStartingAt(append->begin(0)).empty(), ResolveError::NotFound, "animation append not found");
+		ctx.InRange<int32_t>(append->Get<int32_t>(1), 1, 0x10000, "append TLS slot");
 
 		ParallelAnimTailFunctions r{
 			.Update = Address(update),
@@ -2127,7 +2162,6 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			.HelpPerItem = Address(ctx.RequireInSection(kick.ResolveAddress<const void*>(5), ".text", "per-item help")),
 			.HelpBlocks = Address(ctx.RequireInSection(kick.ResolveAddress<const void*>(6), ".text", "block help")),
 			.Append = Address(append->begin(0)),
-			.AppendTlsSlot = static_cast<size_t>(ctx.InRange<int32_t>(append->Get<int32_t>(1), 1, 0x10000, "append TLS slot")),
 			.Partials = FindPartialSkeletonLayout(ctx),
 		};
 		ctx.RequireInSection(r.EntryCount, ".data", "tail entry count");
@@ -2135,8 +2169,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		ctx.RequireInSection(r.SubmitBase, ".data", "submit base");
 		ctx.RequireInSection(r.TaskManager, ".data", "task manager");
 
-		// The fix repeats the submit's arm/kick/help/wait/reset on the same group, so every field the submit touches more than once must agree;
-		// writer and block fields must also agree with the append, which crashes once the claimed blocks pass the last chunk.
+		// Verify submit and append fields agree so the fix matches game layout.
 		const auto group = ctx.First(AnimationSubmitGroup, submitFn, "animation submit group");
 		ctx.Require(group.ResolveAddress<void* const*>(1) == r.SubmitBase, ResolveError::Mismatch, "the animation submit group is not in the submit base");
 		const auto flush = ctx.First(ParallelForWriterFlush, After(submitFn, group), "parallel-for writer flush");
@@ -2144,7 +2177,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		ctx.Require(static_cast<const uint8_t*>(arm.end(0)) <= kick.begin<const uint8_t>(0), ResolveError::Mismatch, "the animation submit arms its group after kicking it");
 		const auto disarm = ctx.First(ParallelForDisarm, After(submitFn, kick), "parallel-for disarming");
 		const auto chunkReset = ctx.First(ParallelForChunkReset, After(submitFn, disarm), "parallel-for chunk reset");
-		const auto claim = ctx.First(ParallelForBlockClaim, WholeFunctionContaining(ctx, append->begin(0), "animation append"), "parallel-for block claim");
+		const auto claim = FirstInRuns(ctx, ParallelForBlockClaim, FunctionRunsContaining(ctx, append->begin(0), "animation append"), "parallel-for block claim");
 
 		r.GroupOffset = ByteAt(group, 3);
 		auto& g = r.Group;
@@ -2184,28 +2217,38 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			"the animation append claims blocks differently from the submit");
 		ctx.Require(g.WriterItems + 4 <= g.WriterSize && g.WriterBlock + 8 <= g.WriterSize, ResolveError::Invalid, "writer fields outside a writer of {} bytes", g.WriterSize);
 
-		// The tail only casts a ground ray for a skeleton whose ground state passes this test.
-		const auto tailFn = WholeFunctionContaining(ctx, tail, "animation tail");
-		const auto ground = ctx.First(AnimationTailGround, tailFn, "animation tail ground ray");
-		const auto groundRayActive = ctx.RequireInSection(ground.ResolveAddress<const void*>(2), ".text", "ground ray test");
+		// Tail casts ground ray only when ground state passes this test.
+		const auto tailRuns = FunctionRunsContaining(ctx, tail, "animation tail");
+		std::optional<ScanResult> ground;
+		size_t groundRunIndex = 0;
+		for (size_t i = 0; i < tailRuns.size(); ++i) {
+			if (ground = ctx.Find(AnimationTailGround, tailRuns[i]); ground) {
+				groundRunIndex = i;
+				break;
+			}
+		}
+		ctx.Require(ground.has_value(), ResolveError::NotFound, "animation tail ground ray not found");
+		const auto groundRayActive = ctx.RequireInSection(ground->ResolveAddress<const void*>(2), ".text", "ground ray test");
 		ctx.Require(ctx.TryMatchAt(GroundRayActiveBody, CodeFrom(ctx, groundRayActive, 0x20)).has_value(), ResolveError::Mismatch,
 			"the ground ray test {} does more than read the ground state", Signatures::Describe(groundRayActive));
-		r.SkeletonGround = FieldOffset(ctx, ground, 1, "skeleton ground");
+		r.SkeletonGround = FieldOffset(ctx, *ground, 1, "skeleton ground");
 		r.GroundRayActive = Address(groundRayActive);
 
-		// Then it updates every partial skeleton with a pose, which ends by applying its pending animation control removals.
-		const auto partialUpdate = ctx.First(AnimationTailPartialUpdate, After(tailFn, ground), "animation tail partial skeleton update");
-		ctx.Require(FieldOffset(ctx, partialUpdate, 1, "partial skeleton pose") == r.Partials.Pose, ResolveError::Mismatch,
-			"the animation tail tests the pose at +0x{:X}, the pose sync walk at +0x{:X}", FieldOffset(ctx, partialUpdate, 1, "partial skeleton pose"), r.Partials.Pose);
+		std::optional<ScanResult> partialUpdate = ctx.Find(AnimationTailPartialUpdate, After(tailRuns[groundRunIndex], *ground));
+		for (size_t i = groundRunIndex + 1; !partialUpdate && i < tailRuns.size(); ++i)
+			partialUpdate = ctx.Find(AnimationTailPartialUpdate, tailRuns[i]);
+		ctx.Require(partialUpdate.has_value(), ResolveError::NotFound, "animation tail partial skeleton update not found");
+		ctx.Require(FieldOffset(ctx, *partialUpdate, 1, "partial skeleton pose") == r.Partials.Pose, ResolveError::Mismatch,
+			"the animation tail tests the pose at +0x{:X}, the pose sync walk at +0x{:X}", FieldOffset(ctx, *partialUpdate, 1, "partial skeleton pose"), r.Partials.Pose);
 		std::optional<size_t> removals;
-		const auto partialUpdateFn = WholeFunctionContaining(ctx, ctx.RequireInSection(partialUpdate.ResolveAddress<const void*>(2), ".text", "partial skeleton update"), "partial skeleton update");
-		for (const auto& m : ctx.All(PartialPendingRemovals, partialUpdateFn)) {
-			// a list: its head, then its count
-			const auto count = FieldOffset(ctx, m, 2, "pending removals");
-			if (count != FieldOffset(ctx, m, 1, "pending removals list") + 8)
-				continue;
-			ctx.Require(!removals || *removals == count, ResolveError::Ambiguous, "pending removals at +0x{:X} and +0x{:X}", removals.value_or(0), count);
-			removals = count;
+		for (const auto run : FunctionRunsContaining(ctx, ctx.RequireInSection(partialUpdate->ResolveAddress<const void*>(2), ".text", "partial skeleton update"), "partial skeleton update")) {
+			for (const auto& m : ctx.All(PartialPendingRemovals, run)) {
+				const auto count = FieldOffset(ctx, m, 2, "pending removals");
+				if (count != FieldOffset(ctx, m, 1, "pending removals list") + 8)
+					continue;
+				ctx.Require(!removals || *removals == count, ResolveError::Ambiguous, "pending removals at +0x{:X} and +0x{:X}", removals.value_or(0), count);
+				removals = count;
+			}
 		}
 		ctx.Require(removals.has_value(), ResolveError::NotFound, "pending animation control removals not found");
 		ctx.Require(*removals + 8 <= r.Partials.Stride, ResolveError::Invalid, "pending removals +0x{:X} outside a partial skeleton of 0x{:X} bytes", *removals, r.Partials.Stride);
@@ -2214,7 +2257,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	});
 
 	const Signatures::ComplexSignature<SplitCharacterCullingFunctions> SplitCharacterCulling("CrowdFix::SplitCharacterCulling", [](ResolveContext& ctx) {
-		// Of the jobs stored into parallel-for groups, the camera culling job is the one that starts by reading its item's type, start and count.
+		// Camera culling job starts by reading its item type, start, and count.
 		const void* found = nullptr;
 		std::pair<size_t, size_t> range;
 		std::set<const void*> builders;
@@ -2234,31 +2277,34 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 				found = job;
 				range = *jobRange;
 			}
-			builders.insert(WholeFunctionContaining(ctx, m.begin(0), "camera culling").data());
+			builders.insert(PrimaryFunctionStart(ctx, m.begin(0), "camera culling"));
 		}
 		ctx.Require(found != nullptr, ResolveError::NotFound, "camera cull job not found");
 		ctx.Require(builders.size() == 1, ResolveError::Mismatch, "{} functions arm the camera cull job instead of 1", builders.size());
-		const auto builder = WholeFunctionContaining(ctx, *builders.begin(), "camera culling");
+		const auto builderRuns = FunctionRuns(ctx, *builders.begin(), "camera culling");
 
-		// The arming function builds the items: visible objects sorted by type, every list but the BG objects' put into a single item of that type.
-		// Characters must get one of those single items; the item size is the item allocator's stride.
+		// Characters receive single-item cull entries of allocator stride size.
 		std::set<uint8_t> objectTypes;
-		for (const auto& m : ctx.All(CameraCullObjectTypeTest, builder))
-			objectTypes.insert(m.Get<uint8_t>(1));
+		for (const auto run : builderRuns) {
+			for (const auto& m : ctx.All(CameraCullObjectTypeTest, run))
+				objectTypes.insert(m.Get<uint8_t>(1));
+		}
 		std::set<uint8_t> singleItemTypes;
 		const void* allocator = nullptr;
-		for (const auto& m : ctx.All(CameraCullSingleItem, builder)) {
-			const auto target = m.ResolveAddress<const void*>(1);
-			ctx.Require(!allocator || allocator == target, ResolveError::Mismatch, "the camera culling allocates its items with {} and {}", Signatures::Describe(allocator), Signatures::Describe(target));
-			allocator = target;
-			singleItemTypes.insert(m.Get<uint8_t>(2));
+		for (const auto run : builderRuns) {
+			for (const auto& m : ctx.All(CameraCullSingleItem, run)) {
+				const auto target = m.ResolveAddress<const void*>(1);
+				ctx.Require(!allocator || allocator == target, ResolveError::Mismatch, "the camera culling allocates its items with {} and {}", Signatures::Describe(allocator), Signatures::Describe(target));
+				allocator = target;
+				singleItemTypes.insert(m.Get<uint8_t>(2));
+			}
 		}
 		ctx.Require(allocator != nullptr, ResolveError::NotFound, "camera culling item allocation not found");
-		constexpr uint8_t characterType = 2;  // The object type of characters; no single instruction names it. As of 7.56h.
+		constexpr uint8_t characterType = 2;  // Character object type identifier.
 		ctx.Require(objectTypes.contains(characterType) && singleItemTypes.contains(characterType), ResolveError::Mismatch,
 			"the camera culling does not put objects of type {} into a single item of their own", characterType);
 
-		const auto address = ctx.First(CameraCullItemAddress, WholeFunctionContaining(ctx, ctx.RequireInSection(allocator, ".text", "camera culling item allocator"), "camera culling item allocator"), "camera culling item address");
+		const auto address = FirstInRuns(ctx, CameraCullItemAddress, FunctionRunsContaining(ctx, ctx.RequireInSection(allocator, ".text", "camera culling item allocator"), "camera culling item allocator"), "camera culling item address");
 		ctx.Require(ByteAt(address, 2) == ByteAt(address, 4), ResolveError::Mismatch, "the camera culling item allocator returns items from another cursor");
 		const auto itemSize = size_t{1} << ctx.InRange<uint8_t>(address.Get<uint8_t>(3), 6, 8, "camera culling item shift");
 		const auto [start, count] = range;
@@ -2284,7 +2330,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 			setups.insert(offsetAndTarget(m));
 		ctx.Require(setups.size() == 1, ResolveError::Mismatch, "{} culling setup parallel-fors instead of 1", setups.size());
 
-		// The cell group is the other group handed to a parallel-for this way.
+		// Cell group is the non-setup parallel-for group with a small struct offset.
 		std::set<std::pair<int32_t, const void*>> cells;
 		for (const auto& m : ctx.All(CullingCellParallelFor, text)) {
 			if (const auto site = offsetAndTarget(m); 0 < site.first && site.first < 0x10000 && !setups.contains(site))
@@ -2311,7 +2357,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		const auto gather = UniqueFunctionStart(ctx, CommandListGatherDriver, "command list gather");
 		const auto gatherFn = ctx.FunctionStartingAt(gather, "command list gather");
 
-		// The gather of one context's blocks is the only function the gather calls.
+		// Gather calls only the per-context block gather helper.
 		std::set<const void*> callees;
 		for (const auto& m : RelativeCall.Lookup(gatherFn)) {
 			if (const auto target = m.ResolveAddress<const void*>(1); ctx.InSection(target, ".text") && !ctx.FunctionStartingAt(target).empty())
@@ -2321,7 +2367,7 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		const auto blocks = *callees.begin();
 		const auto blocksFn = ctx.FunctionStartingAt(blocks, "command list gather of blocks");
 
-		// It inlines the top level of a merge sort, calling the sort for both halves; the sort calls itself for its halves.
+		// Top level of merge sort is inlined, calling the recursive sort twice.
 		std::map<const void*, size_t> blocksCallees;
 		for (const auto& m : RelativeCall.Lookup(blocksFn))
 			++blocksCallees[m.ResolveAddress<const void*>(1)];
@@ -2349,14 +2395,12 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 		ctx.Require(prologue.has_value(), ResolveError::Mismatch, "command list gather of blocks {} does not start as expected", Signatures::Describe(blocks));
 		const auto copy = ctx.First(CommandListBlockCopy, After(blocksFn, *prologue), "block copy");
 		const auto entryCount = ctx.First(CommandListEntryCount, After(blocksFn, copy), "entry count");
-		// The lists start one list in.
 		const auto tripling = prologue->Get<uint8_t>(1);
 		const auto listSib = prologue->Get<uint8_t>(3);
 		ctx.Require((tripling & 0x3F) == 0 && (listSib & 0x38) == 0 && listSib == prologue->Get<uint8_t>(4), ResolveError::Mismatch,
 			"the command list gather of blocks {} does not index its lists as expected", Signatures::Describe(blocks));
 		const auto listSize = (size_t{1} + (size_t{1} << (tripling >> 6))) << (listSib >> 6);
 
-		// The first block, loaded from the list before the copy.
 		const auto list = static_cast<uint8_t>(((prologue->Get<uint8_t>(2) >> 3) & 7) | 8);
 		const auto beforeCopy = After(blocksFn, *prologue).first(static_cast<size_t>(static_cast<const uint8_t*>(copy.begin(0)) - static_cast<const uint8_t*>(prologue->end(0))));
 		std::optional<int32_t> firstBlock;
@@ -2394,107 +2438,119 @@ namespace XivAlexander::Game::Resolved::CrowdFix {
 	});
 }
 
-// Font replacement's signatures, each matching once in .text.
 namespace XivAlexander::Game::FontCode {
-	// GameFontSet::PickFont, from its start: picks the font for the requested size.
+	// GameFontSet::PickFont.
 	const Signatures::RegexSignature PickFont(R"([\x81\x83]\xB9(....)\x00.{0,11}?\xF3[\x40-\x4F]?\x0F\x10[\x80-\xBF](....)(?:[\x70-\x7F].|\x0F[\x80-\x8F]....)\xF3[\x40-\x4F]?\x0F\x10[\x80-\xBF](....)(?:(?:\xEB.|\xE9....)\xF3[\x40-\x4F]?\x0F\x10[\x80-\xBF](....))?.{0,40}?\x84\xD2(?:[\x70-\x7F].|\x0F[\x80-\x8F]....)[\x48-\x4F]\x8B[\x80-\xBF](....)[\x48-\x4F]\x85[\xC0-\xFF](?:[\x70-\x7F].|\x0F[\x80-\x8F]....)\xF3[\x40-\x4F]?\x0F\x10[\x80-\xBF](....).{0,80}?[\x48-\x4F]\x03[\xC0\xC9\xD2\xDB\xE4\xED\xF6\xFF][\x48-\x4F]\x83\x3C[\xC0-\xFF]\x00(?:\x74.|\x0F\x84....)\xF3[\x40-\x4F]?\x0F\x10[\x44\x4C\x54\x5C\x64\x6C\x74\x7C][\xC0-\xFF](.).{0,40}?\x66[\x40-\x4F]?\x83[\xF8-\xFF]\x08(?:[\x70-\x7F].|\x0F[\x80-\x8F]....).{0,24}?[\x40-\x4F]?\xF6[\x80-\x87](....)\x08)");
-	// Inside GetGlyph: a glyph by direct index, else from the font's glyph map.
+	// GetGlyph.
 	const Signatures::RegexSignature GetGlyph(R"(\xF6[\x80-\x87](....)\x04.{0,12}?(?:[\x48-\x4F]\x8B[\x80-\xBF](....).{0,8}?)?(?:\x74.|\x0F\x84....).{0,8}?[\x40-\x4F]?\x0F\xB6[\x80-\xBF](....).{0,12}?\x81[\xF8-\xFF](?:\xFF\x00|\x00\x01)\x00\x00(?:[\x70-\x7F].|\x0F[\x80-\x8F]....).{0,12}?(?:[\x48-\x4F]\x8B[\x80-\xBF](....).{0,8}?)?[\x48-\x4F]\x8D[\x04-\x3C][\x40-\x7F].{0,8}?[\x48-\x4F]\x8D[\x04-\x3C][\x80-\xBF](?:.{0,16}?[\x48-\x4F]\x8B[\x80-\xBF](....).{0,16}?\xE8(....).{0,8}?[\x48-\x4F]\x8B[\x00-\x3F][\x48-\x4F]\x8B(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].|[\x40-\x43\x45-\x4B\x4D-\x53\x55-\x5B\x5D-\x63\x65-\x6B\x6D-\x73\x75-\x7B\x7D-\x7F])(.)|.{0,24}?[\x40-\x4F]?\x8B[\x80-\xBF](....).{0,24}?\x99.{0,4}?\xD1[\xF8-\xFF].{0,16}?[\x48-\x4F]\x8D[\x04-\x3C][\x40-\x7F].{0,8}?[\x48-\x4F]\x8D[\x04-\x3C][\x80-\xBF]))");
-	// Inside LayOutCharacter: a character's glyph (GetGlyph's call), the secondary font, kerning and CJK spacing.
+	// LayOutCharacter.
 	const Signatures::RegexSignature LayOutCharacter(R"((?:\x80[\xF8-\xFF]\xE0|\x3C\xE0|\x81[\xF8-\xFF]\xE0\x00\x00\x00|\x3D\xE0\x00\x00\x00).{0,40}?(?:\x80[\xF8-\xFF]\xF0|\x3C\xF0|\x81[\xF8-\xFF]\xF0\x00\x00\x00|\x3D\xF0\x00\x00\x00).{0,60}?(?:\x80[\xF8-\xFF]\xF8|\x3C\xF8|\x81[\xF8-\xFF]\xF8\x00\x00\x00|\x3D\xF8\x00\x00\x00).{0,80}?\xE8(....)(?:.{0,40}?(?:[\x48-\x4F]\x8B[\x80-\xBF](....).{0,24}?\x93\x80\xE3\x00|\x93\x80\xE3\x00.{0,24}?[\x48-\x4F]\x8B[\x80-\xBF](....)).{0,24}?\xE8(....).{0,8}?[\x48-\x4F]\x8B[\x00-\x3F][\x48-\x4F]\x8B(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].|[\x40-\x43\x45-\x4B\x4D-\x53\x55-\x5B\x5D-\x63\x65-\x6B\x6D-\x73\x75-\x7B\x7D-\x7F])(.)(?:.{0,24}?[\x40-\x4F]?\xF6[\x80-\x87](....)\x04.{0,40}?[\x40-\x4F]?\x0F\xB6[\x80-\xBF](....).{0,24}?[\x48-\x4F]\x8B[\x80-\xBF](....)|.{0,24}?\xBA\x2D\x00\x00\x00.{0,16}?\xE8....).{0,80}?\x80\x90\xE3\x00|.{0,40}?\xE8(....)(?:[\x48-\x4F]\x8B[\xC0-\xFF])?[\x48-\x4F]\x85\xC0(?:\x74.|\x0F\x84....))(?:.{0,200}?[\x48-\x4F]\x8B[\x80-\xBF](....).{0,16}?[\x48-\x4F]\x85[\xC0-\xFF](?:[\x70-\x7F].|\x0F[\x80-\x8F]....).{0,24}?(?:\xAB\xAA\xAA\xAA\xAA\xAA\xAA\xAA.{0,16}?[\x48-\x4F]\x2B[\x80-\xBF](....)|[\x48-\x4F]\x2B[\x80-\xBF](....).{0,16}?\xAB\xAA\xAA\xAA\xAA\xAA\xAA\xAA).{0,40}?[\x48-\x4F]\x8D[\x04-\x3C][\x40-\x7F].{0,8}?[\x48-\x4F]\x8D[\x04-\x3C][\x80-\xBF].{0,24}?[\x48-\x4F]\x8B[\x80-\xBF](....).{0,40}?[\x48-\x4F]\x89[\x44\x4C\x54\x5C\x64\x6C\x74\x7C]\x24\x20.{0,16}?\xE8.....{0,24}?(?:[\x40-\x4F]?\x0F\xBE(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].|[\x40-\x43\x45-\x4B\x4D-\x53\x55-\x5B\x5D-\x63\x65-\x6B\x6D-\x73\x75-\x7B\x7D-\x7F])(.).{0,8}?[\x40-\x4F]?\x0F\xB6(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].|[\x40-\x43\x45-\x4B\x4D-\x53\x55-\x5B\x5D-\x63\x65-\x6B\x6D-\x73\x75-\x7B\x7D-\x7F])(.)|[\x40-\x4F]?\x0F\xB6(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].|[\x40-\x43\x45-\x4B\x4D-\x53\x55-\x5B\x5D-\x63\x65-\x6B\x6D-\x73\x75-\x7B\x7D-\x7F])(.).{0,8}?[\x40-\x4F]?\x0F\xBE(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C].|[\x40-\x43\x45-\x4B\x4D-\x53\x55-\x5B\x5D-\x63\x65-\x6B\x6D-\x73\x75-\x7B\x7D-\x7F])(.)).{0,40}?\xF3[\x40-\x4F]?\x0F\x10[\x80-\xBF](....)|.{0,200}?[\x48-\x4F]\x89[\x44\x4C\x54\x5C\x64\x6C\x74\x7C]\x24\x28.{0,8}?[\x48-\x4F]\x89[\x44\x4C\x54\x5C\x64\x6C\x74\x7C]\x24\x20\xE8(....)).{0,200}?[\x40-\x4F]?\x0F[\xB6\xBE][\x80-\xBF](....).{0,24}?\x50\x7B\x1C\xFF)");
-	// The text wrapper's SplitWord, from its start: splits a word that doesn't fit a line (FitUnits' call).
+	// Text wrapper SplitWord.
 	const Signatures::RegexSignature SplitWord(R"(\x48\x89\x5C\x24.(?:[\x40\x41]?[\x50-\x57]){1,6}\x48\x83\xEC..{0,16}?[\x44\x45]\x8B[\x88-\x8B\x8D-\x8F](....).{0,16}?[\x44\x45]\x2B[\x88-\x8B\x8D-\x8F](....).{0,24}?\xE8(....)(?:[\x40-\x4F]?\x8B[\xC0-\xFF]\x85\xC0|\x85\xC0[\x40-\x4F]?\x8B[\xC0-\xFF])(?:\x79.|\x0F\x89....).{0,400}?(?:[\x48-\x4F]\x63|[\x40-\x4F]?\x8B)[\x80-\xBF](....).{0,24}?\x83\x3C[\x80-\xBF]\x20)");
-	// AtkTextNode::FreeFontCache, from its start.
+	// AtkTextNode::FreeFontCache.
 	const Signatures::RegexSignature FreeFontCache(R"(\x48\x85\xC9(?:\x74.|\x0F\x84....).{2,24}?\x0F\xB7[\x80-\xBF](....).{0,12}?\x66\x85[\xC0-\xFF](?:\x74.|\x0F\x84....).{0,12}?[\x48\x4C]\x8B[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....).{0,12}?[\x48-\x4F]\x8B[\x40-\x7F](.).{0,12}?(?:\xB8\x00\x01\x00\x00\x66[\x39\x3B][\xC0-\xFF]|\x66\x41?\x81[\xF8-\xFF]\x00\x01)(?:\x73.|\x0F\x83....).{0,12}?[\x48\x49]\xC1[\xE0-\xE7]\x04[\x48-\x4F]\x03[\x80-\xBF](....).{0,64}?\x66\x41?\x89[\x80-\xBF]\1(?:[\x48\x4C]\x8B[\x44-\x7C]\x24.|\x48\x83\xC4.|\x41?[\x58-\x5F])*?\xC3)");
-	// AtkTextNode::BuildFontCache, from its start.
+	// AtkTextNode::BuildFontCache.
 	const Signatures::RegexSignature BuildFontCache(R"(\x48\x85\xC9(?:\x74.|\x0F\x84....).{2,24}?\x0F\xB7[\x80-\xBF](....).{0,12}?\x66\x85[\xC0-\xFF](?:\x74.|\x0F\x84....).{0,12}?[\x48\x4C]\x8B[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....).{0,12}?[\x48-\x4F]\x8B[\x40-\x7F](.).{0,12}?(?:\xB8\x00\x01\x00\x00\x66[\x39\x3B][\xC0-\xFF]|\x66\x41?\x81[\xF8-\xFF]\x00\x01)(?:\x73.|\x0F\x83....).{0,12}?[\x48\x49]\xC1[\xE0-\xE7]\x04[\x48-\x4F]\x03[\x80-\xBF](....).{0,64}?\x66\x41?\x89[\x80-\xBF]\1[\x48\x4C]\x8B[\x80-\xBF](....)(?:[\x40-\x4F]?\x38[\x00-\x3F]|\x80[\x38-\x3F]\x00)(?:\x74.|\x0F\x84....))");
-	// AtkTextNode::ToggleFontCache: the node's cache flag, then BuildFontCache's or FreeFontCache's call.
+	// AtkTextNode::ToggleFontCache.
 	const Signatures::RegexSignature ToggleFontCache(R"(\x48\x85\xC9(?:\x74.|\x0F\x84....).{0,20}?[\x40-\x4F]?\x0F\xB6[\x80-\xBF](....).{0,16}?\x80[\xE0-\xE7]\xBF.{0,16}?[\x40-\x4F]?\x88[\x80-\xBF]\1.{0,8}?[\x40-\x4F]?\xF6[\xC0-\xC7]\x40(?:\x74.|\x0F\x84....)\xE8(....)(?:\xEB.|\xE9....)\xE8(....)\x80[\xA0-\xA7\x60-\x67]\1\xEF)");
-	// AtkFontAnalyzer's constructor: the vtables of its renderer and its render counter.
-	const Signatures::RegexSignature FontAnalyzerVtables(R"(\x48\x8D\x05(....)[\x48\x49]\x89[\x80-\x83\x85-\x87](....).{0,16}?\x48\x8D\x05(....).{0,120}?[\x48\x49]\x89[\x80-\x83\x85-\x87](....).{0,60}?\x41\xB8\xA0\x00\x00\x00.{0,40}?\xE8....\xC7[\x80-\x83\x85-\x87](....)\x03\x00\x00\x00)");
-	// Loading the fonts from the game's table or one of the two lobby ones.
-	const Signatures::RegexSignature FontTables(R"(\x83[\xF8-\xFF]\x01(?:\x75.|\x0F\x85....)\x41?(?:\x83[\xB8-\xBF](....)\x01|\x39[\x80-\xBF](....))[\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)[\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)[\x48-\x4F]\x0F\x45[\xC0-\xFF](?:\xEB.|\xE9....)[\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....).{0,400}?[\x4C\x4D]\x8B(?:\x4C.|[\x48-\x4B\x4D-\x4F])(.).{0,400}?(?:[\x48\x49]\x83[\xC0-\xC7](.).{0,8}?)?\x41?\x83[\xF8-\xFF](.)(?:\x7C.|\x0F\x8C....))");
-	// Inside BakePlateRenderer::AllocateBake: a plate's region of the render texture, by its text size.
+	// AtkFontAnalyzer constructor vtables.
+	const Signatures::RegexSignature FontAnalyzerVtables(R"(\x48\x8D\x05(....)[\x48\x49]\x89[\x80-\x83\x85-\x87](....).{0,16}?\x48\x8D\x05(....).{0,120}?[\x48\x49]\x89[\x80-\x83\x85-\x87](....).{0,60}?\x41\xB8..\x00\x00.{0,40}?\xE8....\xC7[\x80-\x83\x85-\x87](....)\x03\x00\x00\x00)");
+	// Game and lobby font tables.
+	const Signatures::RegexSignature FontTables(R"((?:\x83[\xF8-\xFF]\x01(?:\x75.|\x0F\x85....)|\xEB.)\x41?(?:\x83[\xB8-\xBF](....)\x01|\x39[\x80-\xBF](....))[\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)[\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)[\x48-\x4F]\x0F\x45[\xC0-\xFF](?:\xEB.|\xE9....)[\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....).{0,400}?(?:[\x48\x4C]\x8D[\x04\x0C\x14\x1C\x24\x2C\x34\x3C][\x40-\x7F][\x4C\x4D]\x8B\x4C[\xC0-\xFF](.)|[\x4C\x4D]\x8B(?:\x4C.|[\x48-\x4B\x4D-\x4F])(.)).{0,400}?(?:[\x48\x49]\x83[\xC0-\xC7](.).{0,8}?)?\x41?\x83[\xF8-\xFF](.)(?:\x7C.|\x0F\x8C....))");
+	// BakePlateRenderer::AllocateBake.
 	const Signatures::RegexSignature NamePlateAllocateBake(R"([\x48\x4C]\x8B[\x81\x89\x91\x99\xA1\xA9\xB1\xB9](....).{0,8}?[\x48\x4C]\x8B[\x42\x4A\x52\x5A\x62\x6A\x72\x7A](.).{0,160}?[\x48\x49]\x8D[\x88-\x8F](....).{0,8}?\xE8.{4,24}?[\x40-\x4F]?\x0F\xB7[\x40-\x7F](.).{0,8}?[\x40-\x4F]?\x0F\xB7[\x40-\x7F](.).{0,8}?\x66[\x40-\x4F]?\x83[\xC0-\xC7]\x08.{0,8}?\x66[\x40-\x4F]?\x83[\xC0-\xC7]\x04.{0,16}?\x66[\x40-\x4F]?\x03[\xC0-\xFF].{0,8}?\x66[\x40-\x4F]?\x03[\xC0-\xFF])");
-	// AddonNamePlate's update calling AllocateBake for the plates to bake.
+	// AddonNamePlate::Update BakePlate caller.
 	const Signatures::RegexSignature NamePlateAllocateBakeCaller(R"((?:[\x48-\x4F]\x8B[\x80-\xBF](....)[\x48-\x4F]\x03[\xC0-\xFF].{0,80}?[\x48\x49]\x8D[\x88-\x8F](....)[\x40-\x4F]?\xC6[\x40-\x47](.)\x00[\x48-\x4F]\x8B[\xD0-\xD7]\xE8(....)[\x48-\x4F]\x83[\xC0-\xC7](.)[\x48-\x4F]\x81[\xF8-\xFF](....)|[\x48\x49]\x8D[\x88-\x8F](....).{0,16}?(?:[\x48-\x4F]\x6B[\xC0-\xFF](.)|[\x48-\x4F]\x69[\xC0-\xFF](....)).{0,8}?[\x48-\x4F]\x03[\x80-\xBF](....).{0,8}?\xE8(....)\x84\xC0(?:\x74.|\x0F\x84....)(?:[\x40-\x4F]?\xC6[\x40-\x47](.)\x00)?))");
-	// AddonNamePlate's update looping over every plate's text node.
+	// AddonNamePlate::Update node loop.
 	const Signatures::RegexSignature NamePlateObjectsLoop(R"([\x48-\x4F]\x8B[\x80-\xBF](....)\x33\xD2[\x48-\x4F]\x8B[\x4C\x54].(.)\xE8....[\x48-\x4F]\x8B[\x80-\xBF]\1.{0,8}?\xE8....[\x48\x49]\x83[\xC0-\xC7](.)[\x48\x49]\x81[\xF8-\xFF](....)(?:\x7C.|\x0F\x8C....)(?:\xEB.|\xE9....))");
-	// Inside BakePlateRenderer's per-node setup: the current bake data it reads from the renderer.
+	// BakePlateRenderer per-node setup.
 	const Signatures::RegexSignature NamePlateBakePrepare(R"(\x48(?:\x83\xEC.|\x81\xEC....).{0,16}?\xE8....[\x48\x49]\x83[\xB8-\xBB\xBD-\xBF](....)\x00(?:\x74.|\x0F\x84....).{0,8}?\xE8.....{0,12}?\xC7[\x40-\x47].\x00\x00\x80\x3F\xC7[\x40-\x47].\x00\x00\x80\x3F.{0,8}?[\x48\x4C]\x8B[\x80-\xBF]\1)");
-	// Inside BakePlateRenderer::Draw: the plate's map lookup, then the renderer's flag that draws it live instead of baked.
+	// BakePlateRenderer::Draw.
 	const Signatures::RegexSignature NamePlateDraw(R"(\x80[\x78-\x7F]\x19\x00(?:\x75.|\x0F\x85....).{0,16}?\x80[\xB8-\xBB\xBD-\xBF](....)\x00.{0,16}?(?:\x75.|\x0F\x85....)[\x48-\x4F]\x3B[\xC0-\xFF](?:\x74.|\x0F\x84....))");
-	// The constructor storing AtkTextNodeRenderer's vtable at +0x28, then its scale; the next renderer's vtable is stored before or after it.
+	// AtkTextNodeRenderer vtable initialization.
 	const Signatures::RegexSignature TextNodeRendererVtable(R"(\x48\x8D\x05(....).{0,8}?[\x48\x4C]\x89[\x40-\x7F]\x28.{0,40}?\xC7[\x40-\x47]\x50\x00\x00\x80\x3F)");
-	// Inside BakePlateRenderer::DrawBaked: a baked region at the node's transform.
+	// BakePlateRenderer::DrawBaked.
 	const Signatures::RegexSignature NamePlateDrawBaked(R"(\xF3[\x40-\x4F]?\x0F\x10[\x42\x4A\x52\x5A\x62\x6A\x72\x7A](.).{0,8}?\xF3[\x40-\x4F]?\x0F\x10[\x42\x4A\x52\x5A\x62\x6A\x72\x7A](.).{0,300}?[\x40-\x4F]?\x0F\xB7[\x80-\xBF](....).{0,48}?\xE8....[\x40-\x4F]?\x0F\xB7[\x80-\xBF](....).{0,8}?[\x40-\x4F]?\x0F\xBF[\x40-\x7F](.).{0,8}?\x83[\xC0-\xC7]\x08.{0,400}?[\x40-\x4F]?\x0F\xB6[\x40-\x7F](.)(?:[\x40-\x4F]?\x88[\x40-\x7F].){4}.{0,200}?[\x40-\x4F]?\x0F\x2E.{1,6}?(?:\x7A.|\x0F\x8A....)(?:\x75.|\x0F\x85....)[\x40-\x4F]?[\xB8-\xBF]\x00\x00\x18\x00)");
-	// AtkServer::LoadShaders' loop over the shader pairs.
-	const Signatures::RegexSignature AtkServerLoadShadersLoop(R"([\x48\x49]\x81[\xC0-\xC7](....)[\x40\x41]?[\xB8-\xBF](\x09\x00\x00\x00).{0,16}?[\x48\x49]\x8B[\x80-\xBF](....)[\x48\x49]\x8B[\x88-\x8F](....)[\x48\x49]\x85\xC9(?:\x74.|\x0F\x84....)\x48\x8B\x01\xFF\x50..{0,32}?[\x48\x49]\x8B(?:[\x80-\xBF](....)|[\x40-\x7F](.))[\x48\x49]\x89[\x08-\x0F\x48-\x4F\x88-\x8F].{0,32}?[\x48\x49]\x8B[\x48-\x4F](.)[\x48\x49]\x85\xC9)");
-	// Inside AtkServer::BindShaders: a pass's vertex and pixel shaders.
+	// AtkServer::LoadShaders loop.
+	const Signatures::RegexSignature AtkServerLoadShadersLoop(R"([\x48\x49]\x81[\xC0-\xC7](....)[\x40\x41]?[\xB8-\xBF]([\x08-\x10]\x00\x00\x00).{0,16}?[\x48\x49]\x8B[\x80-\xBF](....)[\x48\x49]\x8B[\x88-\x8F](....)[\x48\x49]\x85\xC9(?:\x74.|\x0F\x84....)\x48\x8B\x01\xFF\x50..{0,32}?[\x48\x49]\x8B(?:[\x80-\xBF](....)|[\x40-\x7F](.))[\x48\x49]\x89[\x08-\x0F\x48-\x4F\x88-\x8F].{0,32}?[\x48\x49]\x8B[\x48-\x4F](.)[\x48\x49]\x85\xC9)");
+	// AtkServer::BindShaders.
 	const Signatures::RegexSignature AtkServerBindFontShaders(R"([\x48-\x4F]\x8B[\x84\x8C\x94\x9C\xA4\xAC\xB4\xBC]([\xC0-\xFF])(....).{0,16}?[\x48-\x4F]\x89[\x40-\x47\x80-\x87].{0,24}?[\x40-\x4F]?\x84[\xC0-\xFF](?:\x74.|\x0F\x84....)[\x48-\x4F]\x8B[\x84\x8C\x94\x9C\xA4\xAC\xB4\xBC]\1(....)(?:[\x48-\x4F]\x89[\x40-\x47\x80-\x87].{0,16}?)?(?:\xEB.|\xE9....|\xC3)[\x48-\x4F]\x8B[\x84\x8C\x94\x9C\xA4\xAC\xB4\xBC]\1(....))");
-	// Inside Kernel::ImmediateContext::SetPixelShader.
+	// Kernel::ImmediateContext::SetPixelShader.
 	const Signatures::RegexSignature KernelSetPixelShader(R"([\x48\x4C]\x8B[\x81\x89\x91\x99\xA1\xA9\xB1\xB9](....)[\x48\x4C]\x8D[\x81\x89\x91\x99\xA1\xA9\xB1\xB9]....[\x40-\x4F]?\x8B[\x42\x4A\x52\x5A\x6A\x72\x7A](.).{0,400}?[\x48\x49]\x8B[\x50-\x53\x55-\x57](.).{0,16}?\x48\x8B\x01\xFF\x50\x48[\x4C\x4D\x48\x49]\x89(?:[\x80-\x83\x85-\xBF]|[\x84\x8C\x94\x9C\xA4\xAC\xB4\xBC]\x24)\1)");
-	// Inside AtkFontManager::BuildFont: a font's textures, header and kerning from its FDT.
-	const Signatures::RegexSignature BuildFont(R"(\x66[\x3B\x39][\x40-\x7F](.)(?:\x73.|\x0F\x83....).{0,40}?[\x48-\x4F]\x69[\xC0-\xFF](....)[\x48-\x4F]\x03[\x40-\x7F](.).{0,8}?[\x40-\x4F]?\xF6[\x80-\xBF](....)\x02.{0,80}?\x66[\x40-\x4F]?[\x3B\x39][\x80-\xBF](....)(?:\x73.|\x0F\x83....).{0,24}?[\x48-\x4F]\x8B[\x04\x0C\x14\x1C\x24\x2C\x34\x3C][\xC0-\xC4\xC6-\xCC\xCE-\xD4\xD6-\xDC\xDE-\xE4\xE6-\xEC\xEE-\xF4\xF6-\xFC\xFE\xFF][\x48-\x4F]\x8B[\x80-\xBF](....)[\x48-\x4F]\x89[\x44\x4C\x54\x5C\x64\x6C\x74\x7C][\xC0-\xFF](.).{0,40}?[\x48-\x4F]\x8B[\x40-\x7F](.)[\x48-\x4F]\x8B[\x00-\x3F]\xFF[\x90-\x97].....{0,800}?[\x40-\x4F]?\x0F\x10[\x40-\x7F]\x04[\x40-\x4F]?\x0F\x11[\x80-\xBF](....)\xF2[\x40-\x4F]?\x0F\x10[\x40-\x7F]\x14\xF2[\x40-\x4F]?\x0F\x11[\x80-\xBF](....)[\x40-\x4F]?\x8B[\x40-\x7F]\x1C[\x40-\x4F]?\x89[\x80-\xBF](....).{0,60}?[\x48-\x4F]\x89[\x80-\xBF](....).{0,400}?[\x40-\x4F]?\x8B[\x40-\x7F]\x04[\x40-\x4F]?\x89[\x80-\xBF](....).{0,60}?[\x48-\x4F]\x89[\x80-\xBF](....).{0,60}?[\x48-\x4F]\x8D[\x40-\x7F]\x10.{0,60}?[\x40-\x4F]?\x8B[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F][\x48-\x4F]\x8D[\x40-\x7F]\x10[\x40-\x4F]?\x89[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F][\x48-\x4F]\x8D[\x40-\x7F](.).{0,200}?[\x40-\x4F]?\x0F\xB6[\x80-\xBF](....).{0,16}?[\x40-\x4F]?\x80[\xE0-\xE7]\xFB(?:[\x40-\x4F]?\x80[\xC8-\xCF]\x01)?(?:[\x40-\x4F]?\x88[\x80-\xBF]\16)?[\x40-\x4F]?\x88[\x80-\xBF](....).{0,60}?[\x40-\x4F]?\x8B[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F]\x81[\xF8-\xFF]\xFF\x00\x00\x00(?:\x77.|\x0F\x87....).{0,24}?[\x48-\x4F]\x83[\xC0-\xC7](.))");
-	// Inside the font renderer's quad of a glyph: its box and the font's texture width.
+	// AtkFontManager::BuildFont.
+	const Signatures::RegexSignature BuildFont(R"(\x66[\x3B\x39][\x40-\x7F](.)(?:\x73.|\x0F\x83....).{0,40}?[\x48-\x4F]\x69[\xC0-\xFF](....)[\x48-\x4F]\x03[\x40-\x7F](.).{0,8}?[\x40-\x4F]?\xF6[\x80-\xBF](....)\x02.{0,80}?\x66[\x40-\x4F]?[\x3B\x39][\x80-\xBF](....)(?:\x73.|\x0F\x83....).{0,24}?[\x48-\x4F]\x8B[\x04\x0C\x14\x1C\x24\x2C\x34\x3C][\xC0-\xC4\xC6-\xCC\xCE-\xD4\xD6-\xDC\xDE-\xE4\xE6-\xEC\xEE-\xF4\xF6-\xFC\xFE\xFF][\x48-\x4F]\x8B[\x80-\xBF](....)[\x48-\x4F]\x89(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C][\xC0-\xFF](.)|[\x84\x8C\x94\x9C\xA4\xAC\xB4\xBC][\xC0-\xFF](....)).{0,40}?[\x48-\x4F]\x8B(?:[\x40-\x7F].|[\x80-\xBF]....)[\x48-\x4F]\x8B[\x00-\x3F]\xFF[\x90-\x97].....{0,800}?[\x40-\x4F]?\x0F\x10[\x40-\x7F]\x04[\x40-\x4F]?\x0F\x11[\x80-\xBF](....)\xF2[\x40-\x4F]?\x0F\x10[\x40-\x7F]\x14\xF2[\x40-\x4F]?\x0F\x11[\x80-\xBF](....)[\x40-\x4F]?\x8B[\x40-\x7F]\x1C[\x40-\x4F]?\x89[\x80-\xBF](....).{0,60}?[\x48-\x4F]\x89[\x80-\xBF](....).{0,400}?[\x40-\x4F]?\x8B[\x40-\x7F]\x04[\x40-\x4F]?\x89[\x80-\xBF](....).{0,60}?[\x48-\x4F]\x89[\x80-\xBF](....).{0,60}?[\x48-\x4F]\x8D[\x40-\x7F]\x10.{0,60}?[\x40-\x4F]?\x8B[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F][\x48-\x4F]\x8D[\x40-\x7F]\x10[\x40-\x4F]?\x89[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F][\x48-\x4F]\x8D[\x40-\x7F](.).{0,200}?[\x40-\x4F]?\x0F\xB6[\x80-\xBF](....).{0,16}?[\x40-\x4F]?\x80[\xE0-\xE7]\xFB(?:[\x40-\x4F]?\x80[\xC8-\xCF]\x01)?(?:[\x40-\x4F]?\x88[\x80-\xBF]\16)?[\x40-\x4F]?\x88[\x80-\xBF](....).{0,60}?[\x40-\x4F]?\x8B[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F]\x81[\xF8-\xFF]\xFF\x00\x00\x00(?:\x77.|\x0F\x87....).{0,24}?[\x48-\x4F]\x83[\xC0-\xC7](.))");
+	// Font renderer glyph quad.
 	const Signatures::RegexSignature GlyphQuad(R"(\x0F\xB6[\x40-\x7F](.).{0,40}?[\x40-\x4F]?\x0F\xB6[\x40-\x7F](.).{0,40}?[\x40-\x4F]?\x0F\xBE[\x40-\x7F](.).{0,40}?[\x40-\x4F]?\x0F\xBE[\x40-\x7F](.).{0,400}?[\x40-\x4F]?\x84[\xC0-\xFF](?:\x75.|\x0F\x85....)[\x40-\x4F]?\x0F\xB6[\x40-\x7F](.).{0,8}?[\x40-\x4F]?\x0F\xB7[\x80-\xBF](....).{0,40}?[\x40-\x4F]?\x80[\xE0-\xE7]\x03.{0,40}?[\x40-\x4F]?\xC1[\xE8-\xEF]\x02.{0,400}?[\x40-\x4F]?[\xB8-\xBF]\xFF\x0F\x00\x00.{0,200}?(?:\x66[\x40-\x4F]?\x23[\x40-\x7F](.).{0,8}?[\x40-\x4F]?\x8B[\x40-\x7F]\7|[\x40-\x4F]?\x8B[\x40-\x7F](.).{0,8}?[\x40-\x4F]?\x0F\xB7[\x40-\x7F]\8).{0,80}?[\x40-\x4F]?\xC1[\xE8-\xEF]\x0C)");
-	// AtkTextNodeRenderer::Draw taking the node's font set from AtkStage's font manager.
+	// AtkTextNodeRenderer::Draw font set lookup.
 	const Signatures::RegexSignature TextNodeFontSet(R"(\x0F\xB6[\x80-\xBF](....).{0,8}?[\x48-\x4F]?\xC1[\xE8-\xEF]\x04.{0,8}?[\x48-\x4F]\x69[\xC0-\xFF](....)[\x48\x4C]\x8B[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....).{0,16}?[\x48-\x4F]\x8B[\x40-\x7F](.).{0,8}?[\x48-\x4F]\x03[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F].{0,8}?\xFF[\x50-\x57]\x18)");
-	// AtkTextNodeRenderer's per-node setup: the requested size and the node's scale.
+	// AtkTextNodeRenderer per-node setup.
 	const Signatures::RegexSignature TextNodeSetUp(R"(\x0F\xB6[\x80-\xBF](....).{0,40}?\x0F\x5B[\xC0-\xFF]\xF3[\x40-\x4F]?\x0F\x11[\x80-\xBF](....)[\x40-\x4F]?\x0F\xB6[\x80-\xBF]\1.{0,12}?\x0F\x5B[\xC0-\xFF]\xF3[\x40-\x4F]?\x0F\x11[\x80-\xBF](....).{0,40}?\xF3[\x40-\x4F]?\x0F\x11[\x80-\xBF](....).{0,24}?\xF3[\x40-\x4F]?\x0F\x11[\x80-\xBF](....))");
-	// Inside AtkFontManager's initialization: the fonts and the font sets.
+	// AtkFontManager initialization.
 	const Signatures::RegexSignature InitFontManager(R"(\x66[\x40-\x4F]?\x89[\x40-\x7F](.).{0,24}?[\x48-\x4F]\x69[\xC0-\xFF](....).{0,40}?[\x48-\x4F]\x89[\x40-\x7F](.).{0,40}?\xB9(....)\xE8.....{0,24}?\x41?[\xB8-\xBF]([\x01-\x3F]\x00\x00\x00).{0,300}?[\x48-\x4F]\x81[\xC0-\xC7](....).{0,40}?[\x48-\x4F]\x89[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F])");
-	// Filling the font sets' slots, and each font's italic correction.
+	// Font set slot setup.
 	const Signatures::RegexSignature SetUpFontSets(R"(\x83[\x78-\x7F].\x02(?:\x75.|\x0F\x85....).{0,24}?[\x48-\x4F]\x8B[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F].{0,200}?[\x40-\x4F]?\x8D[\x40-\x7F]([\x04-\x10]).{0,60}?[\x48-\x4F]\x81[\xC0-\xC7].....{0,24}?[\x48-\x4F]\x89[\x00-\x03\x06-\x0B\x0E-\x13\x16-\x1B\x1E-\x23\x26-\x2B\x2E-\x33\x36-\x3B\x3E\x3F].{0,8}?[\x40-\x4F]?\xC6[\x80-\x87](....)[\x01-\x08].{0,8}?[\x48-\x4F]\x89[\x80-\xBF](....).{0,8}?\xC7[\x40-\x47](.)....\xC7[\x40-\x47](.)\x00\x00\x80\x3F.{0,60}?[\x48-\x4F]\x8D[\x40-\x7F](.).{0,40}?\x80[\xA0-\xA7](....)\xFD)");
-	// AtkModule reloading the UI shaders (AtkServer::LoadShaders) and the fonts.
+	// AtkModule font and UI shader reload.
 	const Signatures::RegexSignature AtkModuleReloadFontShaders(R"([\x48\x49]\x8B[\x88-\x8B\x8D-\x8F](....)[\x48\x49]\x85\xC9(?:\x74.|\x0F\x84....)\xE8(....).{0,16}?\xBA([\x01-\x7F]\x00\x00\x00).{0,8}?[\x48\x49]\x8D[\x88-\x8B\x8D-\x8F](....).{0,8}?[\x4C\x4D]\x8D[\x80-\x83\x85-\x87]\1.{0,8}?\xE8(....))");
-	// Loading a font of the font manager: its texture count, against the most it can have.
+	// Font loading.
 	const Signatures::RegexSignature LoadFont(R"(\x66[\x3B\x39][\x40-\x7F](.)(?:\x73.|\x0F\x83....|\x72.|\x0F\x82....).{0,40}?[\x48-\x4F]\x69[\xC0-\xFF](....)[\x48-\x4F]\x03[\x40-\x7F](.)[\x40-\x4F]?\xF6[\x80-\xBF](....)\x01.{0,40}?\x41?\x83[\x38-\x3F](.)(?:\x7C.|\x0F\x8C....).{0,24}?\x83[\xB8-\xBF](....)\x00(?:\x74.|\x0F\x84....).{0,200}?\x66[\x40-\x4F]?\x89[\x80-\xBF](....).{0,16}?[\x40-\x4F]?\x88[\x80-\xBF](....))");
-	// Unloading the font manager's loaded fonts: each texture's resource handle released, it and the texture nulled, then the loaded flags cleared.
+	// Font unloading.
 	const Signatures::RegexSignature UnloadFont(R"([\x40-\x4F]?\xF6[\x80-\x87](....)\x01(?:\x74.|\x0F\x84....).{0,16}?\x66[\x40-\x4F]?[\x3B\x39][\x80-\xBF](....)(?:\x73.|\x0F\x83....).{0,40}?\xE8....[\x48-\x4F]\x89[\x04\x0C\x14\x1C\x24\x2C\x34\x3C][\xC0-\xFF][\x48-\x4F]\x89(?:[\x44\x4C\x54\x5C\x64\x6C\x74\x7C][\xC0-\xFF](.)|[\x84\x8C\x94\x9C\xA4\xAC\xB4\xBC][\xC0-\xFF](....)).{0,120}?\x80[\xA0-\xA7](....)\xFC)");
-	// AtkModule unloading the fonts after the AtkServer's shaders, jumping over those without an AtkServer; the font manager's destroy at shutdown frees the AtkServer there instead.
+	// AtkModule font and UI shader unload.
 	const Signatures::RegexSignature AtkModuleUnloadFontShaders(R"([\x48\x49]\x8B[\x80-\xBF](....).{0,8}?[\x48\x49]\x85[\xC0-\xFF](?:\x74(.)|\x0F\x84(....))(?:(?![\x48-\x4F][\x89\x8B][\x80-\xBF]\1).){0,120}?[\x48\x49]\x8D[\x88-\x8B\x8D-\x8F](....).{0,12}?[\xE8\xE9](....))");
-	// Inside AtkUnitBase::CountCollisionNodes: the node list, recursing into components.
+	// AtkUnitBase::CountCollisionNodes.
 	const Signatures::RegexSignature CountCollisionNodes(R"(\x0F\xB7[\x40-\x7F](.).{0,12}?[\x48-\x4F]\x8B[\x40-\x7F](.).{0,60}?(?:\xE8\x03\x00\x00.{0,60}?\x66[\x40-\x4F]?\x39[\x40-\x7F](.)|\x66[\x40-\x4F]?\x81[\x78-\x7F](.)\xE8\x03)(?:\x72.|\x0F\x82....)[\x48-\x4F]\x8B[\x80-\xBF](....)(?:\xEB.[\x31\x33][\xC0-\xFF])?[\x48-\x4F]\x85[\xC0-\xFF](?:\x74.|\x0F\x84....)(?:[\x48-\x4F]\x83[\xC0-\xC7](.)|[\x48-\x4F]\x8D[\x40-\x7F](.)).{0,8}?\xE8(....))");
-	// Inside AtkUnitBase::UpdateCollisionNodeList: the unit's own ULD manager.
+	// AtkUnitBase::UpdateCollisionNodeList.
 	const Signatures::RegexSignature UpdateCollisionNodeList(R"([\x48\x49]\x8D[\x50-\x57](.).{0,16}?\xE8(....)\x89[\x80-\xBF](....)\x85\xC0(?:\x74.|\x0F\x84....).{0,12}?\xE8.....{0,8}?\x8B[\x80-\xBF]\3)");
-	// AtkUnitBase::SetScale, from its start: the loaded units, through AtkStage's unit manager.
+	// AtkUnitBase::SetScale.
 	const Signatures::RegexSignature SetScale(R"([\x48-\x4F]\x85\xC9(?:\x74.|\x0F\x84....).{0,60}?[\x48\x4C]\x8B[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....).{0,30}?[\x48-\x4F]\x8B[\x40-\x7F](.).{0,40}?\x0F\xB7[\x80-\xBF](....)(?:\xEB.)\x0F\xB7[\x80-\xBF](....).{0,40}?(?:\x0F[\xB7\xBF]|\x66[\x40-\x4F]?[\x39\x3B])[\x80-\xBF](....).{0,40}?(?:\x00\x01\x00\x00|\x81[\xF8-\xFF]\x00\x01).{0,30}?[\x48-\x4F]\x8B[\x84-\xBC][\xC0-\xFF](....).{0,40}?\x66[\x40-\x4F]?\x39[\x80-\xBF]\4)");
-	// Inside ResourceHandle's destructor: its file name, an MSVC std::string.
+	// ResourceHandle destructor.
 	const Signatures::RegexSignature ResourceHandleDtor(R"([\x48\x4C]\x8D[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)[\x48-\x4F]\x8B[\xC0-\xFF][\x48-\x4F]\x89[\x00-\x3F].{0,8}?\xB8\x01\x00\x00\x00\x87[\x80-\xBF](....).{0,80}?\xF7[\x40-\x7F](.)\x00\x00\x00\x0C.{0,200}?[\x48-\x4F]\x8B[\x40-\x7F](.)[\x48-\x4F]\x83[\xF8-\xFF]\x10(?:\x72.|\x0F\x82....)[\x48-\x4F]\x8B[\x40-\x7F](.).{0,24}?\xE8....(?:[\x48-\x4F]\x89[\x40-\x7F](.)[\x48-\x4F]\xC7[\x40-\x47]\4\x0F\x00\x00\x00|[\x48-\x4F]\xC7[\x40-\x47]\4\x0F\x00\x00\x00.{0,8}?[\x48-\x4F]\x89[\x40-\x7F](.)).{0,24}?[\x40-\x4F]?\x88[\x40-\x7F]\5)");
-	// Inside Kernel::Texture's creation of its views: the device and the D3D11 texture.
+	// Kernel::Texture view creation.
 	const Signatures::RegexSignature TextureCreateViews(R"((?:[\x48\x4C]\x8B[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....).{0,24}?(?:\x4C\x8D[\x48-\x4F](.)[\x48\x49]\x8B[\x50-\x57](.)|[\x48\x49]\x8B[\x50-\x57](.)\x4C\x8D[\x48-\x4F](.))|(?:\x4C\x8D[\x48-\x4F](.)[\x48\x49]\x8B[\x50-\x57](.)|[\x48\x49]\x8B[\x50-\x57](.)\x4C\x8D[\x48-\x4F](.)).{0,10}?[\x48\x4C]\x8B[\x05\x0D\x15\x1D\x25\x2D\x35\x3D](....)).{0,8}?[\x48-\x4F]\x8B[\x88-\x8F](....)[\x48-\x4F]\x8B[\x00-\x3F]\xFF[\x50-\x57]\x38)");
-	// Inside Device::CreateTexture2D: allocating and filling a Kernel::Texture.
+	// Device::CreateTexture2D.
 	const Signatures::RegexSignature CreateTexture2D(R"(\xBA(....).{0,30}?\xFF[\x50-\x57]\x10.{0,40}?\xE8(....).{0,120}?[\x48-\x4F]\x89[\x40-\x7F](.).{0,4}?[\x48-\x4F]\x8B[\x00-\x3F][\x48-\x4F]\x89[\x40-\x7F](.)[\x48-\x4F]\x89[\x40-\x7F](.).{0,16}?\xC7[\x40-\x47](.)\x01\x00\x00\x00.{0,8}?[\x40-\x4F]?\x88[\x40-\x7F](.).{0,8}?[\x40-\x4F]?\x89[\x40-\x7F](.)[\x40-\x4F]?\x89[\x40-\x7F](.)\xC6[\x40-\x47](.)\x01[\x40-\x4F]?\xF7[\xC0-\xC7]\x00\x18\x00\x00(?:\x75.|\x0F\x85....).{0,8}?\xE8(....))");
-	// AtkResNode::SetScale's body: both scales stored.
+	// AtkResNode::SetScale.
 	const Signatures::RegexSignature AtkResNodeSetScale(R"([\x40-\x4F]?\x8B[\x81\x89\x91\x99\xA9\xB1\xB9](....)(?:[\x40-\x4F]?\x8B[\xC0-\xFF])?(?:\xA8\x01|\xF6[\xC0-\xC7]\x01)(?:\x75.|\x0F\x85....)\xF3[\x40-\x4F]?\x0F\x10[\x40-\x7F](.)[\x40-\x4F]?\x0F\x2E[\xC0-\xFF](?:\x7A.|\x0F\x8A....)(?:\x75.|\x0F\x85....)\xF3[\x40-\x4F]?\x0F\x10[\x40-\x7F](.)[\x40-\x4F]?\x0F\x2E[\xC0-\xFF](?:\x7A.|\x0F\x8A....)(?:\x74.|\x0F\x84....).{0,40}?(?:\xF3[\x40-\x4F]?\x0F\x11[\x40-\x7F]\2.{0,8}?\xF3[\x40-\x4F]?\x0F\x11[\x40-\x7F]\3|\xF3[\x40-\x4F]?\x0F\x11[\x40-\x7F]\3.{0,8}?\xF3[\x40-\x4F]?\x0F\x11[\x40-\x7F]\2).{0,24}?\xF3[\x40-\x4F]?\x0F\x10[\x40-\x7F](.)[\x40-\x4F]?\x0F\x57[\xC0-\xFF][\x40-\x4F]?\x0F\x2E[\xC0-\xFF](?:\x7A.|\x0F\x8A....)(?:\x75.|\x0F\x85....)(?:\x83\xA1\1\xFB|[\x40-\x4F]?\x83[\xE0-\xE7]\xFB[\x40-\x4F]?\x89[\x81\x89\x91\x99\xA9\xB1\xB9]\1))");
-	// Inside AtkResNode::DispatchEvent: the walk up the parent nodes.
+	// AtkResNode::DispatchEvent.
 	const Signatures::RegexSignature AtkResNodeDispatchEvent(R"(\x48\x85\xC9(?:[\x74\x75].|\x0F[\x84\x85]....).{0,16}?\xF6\x42\x02\x01.{0,8}?(?:\x74.|\x0F\x84....).{0,16}?[\x48-\x4F]\x8B[\x40-\x7F](.)[\x48-\x4F]\x85[\xC0-\xFF](?:\x74.|\x0F\x84....).{0,16}?\x0F\xB6[\x40-\x7F](.)\x3B[\xC0-\xFF](?:\x74.|\x0F\x84....)[\x48-\x4F]\x8B[\x40-\x7F](.)[\x48-\x4F]\x85[\xC0-\xFF](?:\x75.|\x0F\x85....).{0,16}?[\x48\x49]\x8D[\x48-\x4F]\1.{0,8}?\xE8(....)\x84\xC0(?:\x75.|\x0F\x85....)[\x48-\x4F]\x8B[\x40-\x7F](.)[\x48-\x4F]\x85[\xC0-\xFF](?:\x75.|\x0F\x85....))");
-	// The font renderer shearing an italic glyph's quad: the analyzer state's flags.
+	// Font renderer italic quad shear.
 	const Signatures::RegexSignature ItalicQuad(R"(\xF7[\x40-\x47](.)\x00\x00\x00\x08.{0,40}?\x74.\xF3[\x40-\x4F]?\x0F\x10[\x80-\xBF](....))");
-	// The <italic> macro setting the analyzer state's italic flag.
+	// Italic text macro handler.
 	const Signatures::RegexSignature ItalicMacro(R"(\x0F\xBA[\xF0-\xF7]\x1B.{0,32}?\x0F\xBA[\xE0-\xE7]\x1B(?:\x72.|\x0F\x82....)\x0F\xBA[\xE8-\xEF]\x1E[\x40-\x4F]?\x89[\x40-\x7F](.))");
-	// A caller of the text node's measure setup testing bit 28 of the font set's draw flags it returns (dword, or its top byte).
+	// Measure setup call sites.
 	const Signatures::RegexSignature MeasureSetUpCall(R"(\xE8(....)(?:[\x48\x4C]\x8B[\xC0\xC8\xD0\xD8\xE0\xE8\xF0\xF8]|[\x48\x49]\x89[\xC0-\xC7])[\x40-\x4F]?(?:\xF7[\x80-\x83\x85-\x87](....)\x00\x00\x00\x10|\xF6[\x80-\x83\x85-\x87](....)\x10))");
-	// The measure setup storing the node's font size as the set's unscaled size, once per axis or both from one conversion.
+	// Measure setup unscaled font size.
 	const Signatures::RegexSignature MeasureFontSize(R"([\x40-\x4F]?\x0F\xB6[\x80-\xBF](....)(?:\x66[\x40-\x4F]?\x0F\x6E[\xC0-\xFF][\x40-\x4F]?\x0F\x5B[\xC0-\xFF]|\xF3[\x40-\x4F]?\x0F\x2A[\xC0-\xFF])\xF3[\x40-\x4F]?\x0F\x11[\x80-\xBF](....)(?:\xF3[\x40-\x4F]?\x0F\x11[\x80-\xBF](....))?)");
-	// The measure setup squaring and adding a row of the node's transform.
+	// Measure setup node transform row.
 	const Signatures::RegexSignature MeasureTransformRow(R"(\xF3[\x40-\x4F]?\x0F\x10[\x40-\x7F](.)\xF3[\x40-\x4F]?\x0F\x10[\x40-\x7F](.)\xF3[\x40-\x4F]?\x0F\x59[\xC0-\xFF]\xF3[\x40-\x4F]?\x0F\x59[\xC0-\xFF]\xF3[\x40-\x4F]?\x0F\x58[\xC0-\xFF])");
-	// The measure setup copying the node's pick scale to the set, before the transform rows.
+	// Measure setup pick scale.
 	const Signatures::RegexSignature MeasurePickScale(R"((?:[\x40-\x4F]?\x8B[\x80-\xBF](....)[\x40-\x4F]?\x89[\x80-\xBF](....)|\xF3[\x40-\x4F]?\x0F\x10[\x80-\xBF](....)\xF3[\x40-\x4F]?\x0F\x11[\x80-\xBF](....)).{0,16}?\xF3[\x40-\x4F]?\x0F\x10[\x40-\x7F].\xF3[\x40-\x4F]?\x0F\x10[\x40-\x7F].\xF3[\x40-\x4F]?\x0F\x59)");
-	// A test of a byte's bit 6 (a text node's word wrap flag, with the text flags' offset).
+	// Text node word wrap flag test.
 	const Signatures::RegexSignature TextFlagWordWrapTest(R"([\x40-\x4F]?\xF6[\x80-\x83\x85-\x87](....)\x40)");
-	// An index times the size of a font set (imul r64, r64, imm32).
+	// Font set array stride multiplication.
 	const Signatures::RegexSignature FontSetIndex(R"([\x48-\x4F]\x69[\xC0-\xFF](....))");
-	// The text wrapper's call, after its fifth argument (paging) is stored.
+	// Text wrapper call site.
 	const Signatures::RegexSignature TextWrapCall(R"(\xC6\x44\x24\x20[\x00\x01].{0,24}?\xE8(....))");
-	// AtkTextNodeRenderer's per-node setup copying a text flag into bit 26 of the set's draw flags: a bit-field merge (shl; xor; and; xor), or masked then shifted.
+	// AtkTextNodeRenderer bold draw flag.
 	const Signatures::RegexSignature TextNodeBold(R"([\x40-\x4F]?\x0F\xB6[\x80-\xBF](....)(?:.{0,12}?[\x40-\x4F]?\xC1[\xE0-\xE7](.).{0,12}?(?:\x25|\x81[\xE0-\xE7])\x00\x00\x00\x04|[\x40-\x4F]?\x83[\xE0-\xE7](.)[\x40-\x4F]?\xC1[\xE0-\xE7](.)))");
 }
 
 namespace XivAlexander::Game::Resolved::Fonts {
 	namespace {
-		// A capture as a little-endian signed integer, from the first of its groups that matched (they are alternatives of the pattern).
+		struct ModuleInitFunctions {
+			void* Reload{};
+			void* LoadShaders{};
+			void* InitFontManager{};
+			int32_t Server{};
+			int32_t FontManager{};
+		};
+
+		std::string to_string(const ModuleInitFunctions& value) {
+			return std::format("Reload {}, LoadShaders {}, InitFontManager {}, AtkServer +0x{:X}, font manager +0x{:X}",
+				Signatures::Describe(value.Reload), Signatures::Describe(value.LoadShaders), Signatures::Describe(value.InitFontManager), value.Server, value.FontManager);
+		}
+
+		// Extracts little-endian integer capture from the first matching group.
 		std::optional<int32_t> TryCaptured(const ScanResult& m, std::initializer_list<size_t> groups) {
 			for (const auto group : groups) {
 				const auto& g = m.Match()[group];
@@ -2516,12 +2572,11 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			ResolveContext::Fail(ResolveError::Invalid, std::format("{} not captured", what));
 		}
 
-		// Where a captured rel32 points.
-		template<typename T = void*>
-		T CapturedTarget(const ScanResult& m, std::initializer_list<size_t> groups, std::string_view what) {
+		template<typename TValue = void*>
+		TValue CapturedTarget(const ScanResult& m, std::initializer_list<size_t> groups, std::string_view what) {
 			for (const auto group : groups) {
 				if (m.Match()[group].matched)
-					return m.ResolveAddress<T>(group);
+					return m.ResolveAddress<TValue>(group);
 			}
 			ResolveContext::Fail(ResolveError::Invalid, std::format("{} not captured", what));
 		}
@@ -2530,36 +2585,14 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			return Address(ctx.FunctionContaining(m.begin(0), what).data());
 		}
 
-		// A signature that may be missing, or no longer unique, without failing the part.
-		std::optional<ScanResult> TryUnique(const ResolveContext& ctx, const RegexSignature& signature) {
-			auto all = ctx.All(signature, ctx.Text());
-			if (all.size() != 1)
-				return std::nullopt;
-			return std::move(all.front());
-		}
-
 		void* CalledFunction(const ResolveContext& ctx, const ScanResult& m, std::initializer_list<size_t> groups, std::string_view what) {
 			return Address(ctx.FunctionStartingAt(CapturedTarget<const void*>(m, groups, what), what).data());
-		}
-
-		std::vector<std::span<const uint8_t>> FunctionRuns(const ResolveContext& ctx, const void* function, std::string_view what) {
-			auto parts = FunctionParts(ctx, ctx.FunctionStartingAt(function, what).data());
-			std::ranges::sort(parts, {}, [](const auto& part) { return part.data(); });
-
-			std::vector<std::span<const uint8_t>> runs;
-			for (const auto part : parts) {
-				if (!runs.empty() && runs.back().data() + runs.back().size() == part.data())
-					runs.back() = {runs.back().data(), runs.back().size() + part.size()};
-				else
-					runs.push_back(part);
-			}
-			return runs;
 		}
 
 		std::vector<const void*> CalleesOf(const ResolveContext& ctx, const void* function, std::string_view what) {
 			std::vector<const void*> callees;
 			for (const auto run : FunctionRuns(ctx, function, what)) {
-				for (const auto& call : RelativeCall.Lookup(run, RegexSignature::FromNextByte)) {
+				for (const auto& call : RelativeCall.Lookup(run, RegexSignature::LookupFrom::FromNextByte)) {
 					if (const auto target = call.ResolveAddress<const void*>(1); ctx.InSection(target, ".text") && !ctx.FunctionStartingAt(target).empty())
 						callees.push_back(target);
 				}
@@ -2567,35 +2600,6 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			std::ranges::sort(callees);
 			callees.erase(std::ranges::unique(callees).begin(), callees.end());
 			return callees;
-		}
-
-		std::vector<const void*> FunctionsAfter(const ResolveContext& ctx, const void* function, size_t count) {
-			const auto base = reinterpret_cast<const uint8_t*>(*ctx.Module());
-			const auto image = xivres::pe_image::from_loaded(base);
-			const auto table = image.function_table();
-
-			std::vector<const void*> functions;
-			for (auto it = std::ranges::upper_bound(table, static_cast<uint32_t>(static_cast<const uint8_t*>(function) - base), {}, &xivres::pe_image::runtime_function::BeginAddress);
-				it != table.end() && functions.size() < count; ++it) {
-				if (image.primary_of(*it).BeginAddress == it->BeginAddress)
-					functions.push_back(base + it->BeginAddress);
-			}
-			return functions;
-		}
-
-		std::vector<const void*> FunctionsBefore(const ResolveContext& ctx, const void* function, size_t count) {
-			const auto base = reinterpret_cast<const uint8_t*>(*ctx.Module());
-			const auto image = xivres::pe_image::from_loaded(base);
-			const auto table = image.function_table();
-
-			std::vector<const void*> functions;
-			for (auto it = std::ranges::lower_bound(table, static_cast<uint32_t>(static_cast<const uint8_t*>(function) - base), {}, &xivres::pe_image::runtime_function::BeginAddress);
-				it != table.begin() && functions.size() < count;) {
-				--it;
-				if (image.primary_of(*it).BeginAddress == it->BeginAddress)
-					functions.push_back(base + it->BeginAddress);
-			}
-			return functions;
 		}
 
 		ScanResult UniqueIn(const ResolveContext& ctx, const RegexSignature& signature, std::span<const void* const> functions, std::string_view what) {
@@ -2616,28 +2620,29 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			return UniqueIn(ctx, signature, std::span<const void* const>(&function, 1), what);
 		}
 
-		std::optional<ScanResult> TryUniqueIn(const ResolveContext& ctx, const RegexSignature& signature, const void* function) {
-			if (ctx.FunctionStartingAt(function).empty())
-				return std::nullopt;
-			std::vector<ScanResult> all;
-			for (const auto run : FunctionRuns(ctx, function, "function")) {
-				for (auto& m : ctx.All(signature, run))
-					all.push_back(std::move(m));
-			}
-			if (all.size() != 1)
-				return std::nullopt;
-			return std::move(all.front());
-		}
-
 		ScanResult UniqueInSlots(const ResolveContext& ctx, void* const* vtable, const RegexSignature& signature, std::string_view what) {
 			const auto slots = ctx.Vtable(vtable, 8, what);
 			return ctx.UniqueSlot(slots, what, [&](size_t, std::span<const uint8_t> fn) { return ctx.Find(signature, fn); }).second;
 		}
-	}
 
-	std::string to_string(const ModuleInitFunctions& value) {
-		return std::format("Reload {}, LoadShaders {}, InitFontManager {}, AtkServer +0x{:X}, font manager +0x{:X}",
-			Signatures::Describe(value.Reload), Signatures::Describe(value.LoadShaders), Signatures::Describe(value.InitFontManager), value.Server, value.FontManager);
+		const Signatures::ComplexSignature<ModuleInitFunctions> ModuleInit("Fonts.ModuleInit", [](ResolveContext& ctx) {
+			const auto m = ctx.Unique(FontCode::AtkModuleReloadFontShaders, ctx.Text(), "shader reload");
+			return ModuleInitFunctions{
+				.Reload = FunctionOf(ctx, m, "shader reload"),
+				.LoadShaders = CalledFunction(ctx, m, {2}, "LoadShaders"),
+				.InitFontManager = CalledFunction(ctx, m, {5}, "InitFontManager"),
+				.Server = Captured(m, {1}, "AtkServer"),
+				.FontManager = Captured(m, {4}, "font manager"),
+			};
+		});
+
+		const Signatures::ComplexSignature<void* const*> TextNodeRenderer("Fonts.TextNodeRenderer", [](ResolveContext& ctx) {
+			return CapturedTarget<void* const*>(ctx.Unique(FontCode::TextNodeRendererVtable, ctx.Text(), "AtkTextNodeRenderer vtable"), {1}, "AtkTextNodeRenderer vtable");
+		});
+
+		const Signatures::ComplexSignature<void*> NamePlateUpdate("Fonts.NamePlateUpdate", [](ResolveContext& ctx) {
+			return FunctionOf(ctx, ctx.Unique(FontCode::NamePlateAllocateBakeCaller, ctx.Text(), "AllocateBake's caller"), "AddonNamePlate's update");
+		});
 	}
 
 	std::string to_string(const StageLayout& value) {
@@ -2700,8 +2705,8 @@ namespace XivAlexander::Game::Resolved::Fonts {
 	}
 
 	std::string to_string(const ShaderTablesLayout& value) {
-		return std::format("BindShaders {}, pixel shader files +0x{:X}, pixel shaders +0x{:X}, D3D shader +0x{:X}",
-			Signatures::Describe(value.BindFontShaders), value.PixelShaderFiles, value.PixelShaders, value.D3DShader);
+		return std::format("BindShaders {}, {} shaders, pixel shader files +0x{:X}, pixel shaders +0x{:X}, D3D shader +0x{:X}",
+			Signatures::Describe(value.BindFontShaders), value.ShaderCount, value.PixelShaderFiles, value.PixelShaders, value.D3DShader);
 	}
 
 	std::string to_string(const EdgeShaderFunctions& value) {
@@ -2719,25 +2724,6 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			Signatures::Describe(value.TextWrapLayout));
 	}
 
-	const Signatures::ComplexSignature<ModuleInitFunctions> ModuleInit("Fonts.ModuleInit", [](ResolveContext& ctx) {
-		const auto m = ctx.Unique(FontCode::AtkModuleReloadFontShaders, ctx.Text(), "shader reload");
-		return ModuleInitFunctions{
-			.Reload = FunctionOf(ctx, m, "shader reload"),
-			.LoadShaders = CalledFunction(ctx, m, {2}, "LoadShaders"),
-			.InitFontManager = CalledFunction(ctx, m, {5}, "InitFontManager"),
-			.Server = Captured(m, {1}, "AtkServer"),
-			.FontManager = Captured(m, {4}, "font manager"),
-		};
-	});
-
-	const Signatures::ComplexSignature<void* const*> TextNodeRenderer("Fonts.TextNodeRenderer", [](ResolveContext& ctx) {
-		return CapturedTarget<void* const*>(ctx.Unique(FontCode::TextNodeRendererVtable, ctx.Text(), "AtkTextNodeRenderer vtable"), {1}, "AtkTextNodeRenderer vtable");
-	});
-
-	const Signatures::ComplexSignature<void*> NamePlateUpdate("Fonts.NamePlateUpdate", [](ResolveContext& ctx) {
-		return FunctionOf(ctx, ctx.Unique(FontCode::NamePlateAllocateBakeCaller, ctx.Text(), "AllocateBake's caller"), "AddonNamePlate's update");
-	});
-
 	const Signatures::ComplexSignature<StageLayout> Stage("Fonts.Stage", [](ResolveContext& ctx) {
 		const auto m = UniqueInSlots(ctx, ctx.Get(TextNodeRenderer), FontCode::TextNodeFontSet, "TextNodeFontSet");
 		return StageLayout{
@@ -2747,7 +2733,7 @@ namespace XivAlexander::Game::Resolved::Fonts {
 	});
 
 	const Signatures::ComplexSignature<FontManagerLayout> FontManager("Fonts.FontManager", [](ResolveContext& ctx) {
-		// Builds without the shader reload (before 2017.09) are scanned whole; InitFontManager's pattern is unique there.
+		// Older builds lack shader reload, so fall back to whole-text lookup for InitFontManager.
 		ModuleInitFunctions init;
 		const auto m = ModuleInit.Resolve(init, ctx.Module()) == ResolveError::Ok
 			? UniqueIn(ctx, FontCode::InitFontManager, init.InitFontManager, "InitFontManager")
@@ -2782,16 +2768,15 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		const auto getGlyphFunction = CalledFunction(ctx, layOut, {1}, "GetGlyph");
 		const auto getGlyph = UniqueIn(ctx, FontCode::GetGlyph, getGlyphFunction, "GetGlyph");
 		const auto& init = ctx.Get(ModuleInit);
-		const auto fontManagerFunctions = FunctionsAfter(ctx, init.InitFontManager, 16);
+		const auto fontManagerFunctions = FunctionsAdjacent(ctx, init.InitFontManager, 16, true);
 		const auto build = UniqueIn(ctx, FontCode::BuildFont, fontManagerFunctions, "BuildFont");
 		const auto quad = ctx.Unique(FontCode::GlyphQuad, text, "GlyphQuad");
 		const auto load = UniqueIn(ctx, FontCode::LoadFont, fontManagerFunctions, "LoadFont");
 
-		// AtkModule's shader and font unload is the function right after its reload.
 		const void* unloadTarget{};
-		for (const auto function : FunctionsAfter(ctx, init.Reload, 4)) {
+		for (const auto function : FunctionsAdjacent(ctx, init.Reload, 4, true)) {
 			for (const auto run : FunctionRuns(ctx, function, "function after the shader reload")) {
-				for (const auto& m : FontCode::AtkModuleUnloadFontShaders.Lookup(run, RegexSignature::FromNextByte)) {
+				for (const auto& m : FontCode::AtkModuleUnloadFontShaders.Lookup(run, RegexSignature::LookupFrom::FromNextByte)) {
 					if (m.Get<int32_t>(1) != init.Server || m.Get<int32_t>(4) != init.FontManager)
 						continue;
 					const auto skipTo = m.Match()[2].matched ? m.begin<const uint8_t>(2) + 1 + m.Get<int8_t>(2) : m.begin<const uint8_t>(3) + 4 + m.Get<int32_t>(3);
@@ -2811,7 +2796,7 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			.BuildFont = FunctionOf(ctx, build, "BuildFont"),
 			.UnloadFont = Address(ctx.FunctionStartingAt(unloadTarget, "UnloadFont").data()),
 			.MaxTextures = Captured(load, {5}, "max textures"),
-			.Textures = Captured(build, {7}, "textures"),
+			.Textures = Captured(build, {7, 8}, "textures"),
 			.KerningCount = Captured(build, {13}, "kerning count"),
 			.TextureWidth = Captured(quad, {6}, "texture width"),
 			.Size = Captured(build, {10}, "size"),
@@ -2828,7 +2813,7 @@ namespace XivAlexander::Game::Resolved::Fonts {
 				ResolveError::Mismatch, "UnloadFont disagrees with BuildFont on the font's fields");
 		}
 
-		// Only set in copies of fonts; without it, italics overhang the next glyph.
+		// Optional on copied fonts.
 		if (const auto setUp = TryUnique(ctx, FontCode::SetUpFontSets))
 			res.XShift = TryCaptured(*setUp, {2});
 		return res;
@@ -2891,7 +2876,6 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		};
 		ctx.Require(Captured(freeCache, {1}, "font cache slot") == res.FontCacheSlot, ResolveError::Mismatch, "BuildFontCache and FreeFontCache disagree on the font cache slot");
 
-		// Without it, italics are the game's shear.
 		std::optional<int32_t> stateFlags;
 		auto agree = true;
 		for (const auto signature : {&FontCode::ItalicQuad, &FontCode::ItalicMacro}) {
@@ -2908,13 +2892,16 @@ namespace XivAlexander::Game::Resolved::Fonts {
 
 	const Signatures::ComplexSignature<FontTablesLayout> FontTables("Fonts.FontTables", [](ResolveContext& ctx) {
 		const auto m = ctx.Unique(FontCode::FontTables, ctx.Text(), "font tables");
+		const auto entrySize = m.Match()[8].matched
+			? Captured(m, {8}, "entry size")
+			: (ctx.Require(m.Match()[6].matched, ResolveError::NotFound, "entry size not found"), 0x18);
 		return FontTablesLayout{
 			.Game = CapturedTarget(m, {5}, "game table"),
 			.LobbyA = CapturedTarget(m, {3}, "lobby table A"),
 			.LobbyB = CapturedTarget(m, {4}, "lobby table B"),
-			.Count = Captured(m, {8}, "table length"),
-			.EntrySize = Captured(m, {7}, "entry size"),
-			.FdtName = Captured(m, {6}, "FDT name"),
+			.Count = Captured(m, {9}, "table length"),
+			.EntrySize = entrySize,
+			.FdtName = Captured(m, {6, 7}, "FDT name"),
 		};
 	});
 
@@ -2924,9 +2911,9 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		const auto caller = UniqueIn(ctx, FontCode::NamePlateAllocateBakeCaller, update, "AllocateBake's caller");
 		const auto allocateFunction = CalledFunction(ctx, caller, {4, 11}, "AllocateBake");
 		const auto allocate = UniqueIn(ctx, FontCode::NamePlateAllocateBake, allocateFunction, "AllocateBake");
-		const auto prepare = UniqueIn(ctx, FontCode::NamePlateBakePrepare, FunctionsBefore(ctx, allocateFunction, 8), "BakePrepare");
+		const auto prepare = UniqueIn(ctx, FontCode::NamePlateBakePrepare, FunctionsAdjacent(ctx, allocateFunction, 8, false), "BakePrepare");
 		const auto prepareFunction = FunctionOf(ctx, prepare, "BakePrepare");
-		const auto draw = UniqueIn(ctx, FontCode::NamePlateDrawBaked, FunctionsAfter(ctx, prepareFunction, 16), "DrawBaked");
+		const auto draw = UniqueIn(ctx, FontCode::NamePlateDrawBaked, FunctionsAdjacent(ctx, prepareFunction, 16, true), "DrawBaked");
 		const auto dispatch = ctx.Unique(FontCode::AtkResNodeDispatchEvent, text, "AtkResNode::DispatchEvent");
 		const auto setScale = ctx.Unique(FontCode::AtkResNodeSetScale, text, "AtkResNode::SetScale");
 		NamePlateFunctions res{
@@ -2943,7 +2930,6 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			.BakeTextYOffset = Captured(draw, {5}, "bake text Y offset"),
 			.BakeAlpha = Captured(draw, {6}, "bake alpha"),
 			.RendererCurrentBakeData = Captured(prepare, {1}, "current bake"),
-			// The transform's first row is captured as its two floats; the matrix starts at the first.
 			.NodeTransform = (std::min)(Captured(draw, {1}, "transform"), Captured(draw, {2}, "transform")),
 			.NodeWidth = Captured(draw, {3}, "node width"),
 			.NodeHeight = Captured(draw, {4}, "node height"),
@@ -2951,14 +2937,13 @@ namespace XivAlexander::Game::Resolved::Fonts {
 			.NodeScaleX = Captured(setScale, {2}, "node scale"),
 		};
 
-		// The caller has the array's size before 7.00, the loop over the plates since.
 		auto arraySize = TryCaptured(caller, {6});
 		if (!arraySize)
 			arraySize = Captured(UniqueIn(ctx, FontCode::NamePlateObjectsLoop, update, "the plates' loop"), {4}, "object array size");
 		res.ObjectCount = *arraySize / (std::max)(res.ObjectSize, 1);
 
-		// Draw is the function before PrepareNode; without it or its flag, only the baked modes are available.
-		if (const auto before = FunctionsBefore(ctx, prepareFunction, 1); !before.empty()) {
+		// Optional live nameplate draw precedes PrepareNode, leaving only baked modes when absent.
+		if (const auto before = FunctionsAdjacent(ctx, prepareFunction, 1, false); !before.empty()) {
 			if (const auto live = TryUniqueIn(ctx, FontCode::NamePlateDraw, before.front()); live) {
 				res.Draw = Address(before.front());
 				res.RendererFixedFontResolution = TryCaptured(*live, {1}).value_or(0);
@@ -2975,6 +2960,7 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		const auto vertexShaders = Captured(loop, {1}, "vertex shaders");
 		ShaderTablesLayout res{
 			.BindFontShaders = FunctionOf(ctx, bind, "BindShaders"),
+			.ShaderCount = Captured(loop, {2}, "shader count"),
 			.PixelShaderFiles = vertexShaders + Captured(loop, {5, 6}, "pixel shader files"),
 			.PixelShaders = Captured(bind, {4}, "pixel shaders"),
 			.D3DShader = Captured(set, {3}, "D3D shader"),
@@ -3016,20 +3002,11 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		}
 		ctx.Require(setUp != nullptr, ResolveError::NotFound, "measure setup caller not found");
 
-		const auto allIn = [&ctx](const RegexSignature& signature, const void* function, std::string_view what) {
-			std::vector<ScanResult> all;
-			for (const auto run : FunctionRuns(ctx, function, what)) {
-				for (auto& m : ctx.All(signature, run))
-					all.push_back(std::move(m));
-			}
-			return all;
-		};
-
 		MeasureFunctions res{.SetUp = Address(ctx.FunctionStartingAt(setUp, "measure setup").data())};
 
 		std::optional<int32_t> fontSize;
 		std::set<int32_t> sizes;
-		for (const auto& m : allIn(FontCode::MeasureFontSize, setUp, "measure setup")) {
+		for (const auto& m : AllIn(ctx, FontCode::MeasureFontSize, setUp, "measure setup")) {
 			ctx.Require(!fontSize || *fontSize == m.Get<int32_t>(1), ResolveError::Ambiguous, "measure setup reads more than one font size");
 			fontSize = m.Get<int32_t>(1);
 			sizes.insert(m.Get<int32_t>(2));
@@ -3039,9 +3016,8 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		ctx.Require(sizes.size() == 2 && *sizes.rbegin() == *sizes.begin() + 4, ResolveError::Mismatch, "unscaled size not stored once per axis");
 		res.SetUnscaledSizeY = *sizes.rbegin();
 
-		// The rows may be read in either order, and the first one only in older versions.
 		std::set<int32_t> rows;
-		for (const auto& m : allIn(FontCode::MeasureTransformRow, setUp, "measure setup")) {
+		for (const auto& m : AllIn(ctx, FontCode::MeasureTransformRow, setUp, "measure setup")) {
 			const auto [lo, hi] = std::minmax<int32_t>(m.Get<int8_t>(1), m.Get<int8_t>(2));
 			ctx.Require(hi == lo + 4, ResolveError::Mismatch, "transform row not of two adjacent floats");
 			rows.insert(lo);
@@ -3054,7 +3030,7 @@ namespace XivAlexander::Game::Resolved::Fonts {
 
 		const auto renderer = FunctionOf(ctx, UniqueInSlots(ctx, ctx.Get(TextNodeRenderer), FontCode::TextNodeSetUp, "TextNodeSetUp"), "TextNodeSetUp");
 		std::optional<std::pair<int32_t, uint32_t>> bold;
-		for (const auto& m : allIn(FontCode::TextNodeBold, renderer, "TextNodeSetUp")) {
+		for (const auto& m : AllIn(ctx, FontCode::TextNodeBold, renderer, "TextNodeSetUp")) {
 			uint32_t bit;
 			if (m.Match()[2].matched) {
 				const auto shift = m.Get<uint8_t>(2);
@@ -3076,8 +3052,7 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		res.NodeTextFlags = bold->first;
 		res.NodeBoldFlag = static_cast<uint8_t>(bold->second);
 
-		// The word wrap of a node's text is called by every function that tests the node's word wrap flag and calls the measure setup
-		// (AtkTextNode::ApplyTextFlow and its inlined copies); of what they all call, it is the one indexing the font sets by font type.
+		// Word wrap callee is shared by measure callers that test the wrap flag and indexes font sets.
 		std::set<const void*> wrappers;
 		std::optional<std::vector<const void*>> common;
 		for (const auto& m : ctx.All(FontCode::TextFlagWordWrapTest, ctx.Text())) {
@@ -3114,19 +3089,13 @@ namespace XivAlexander::Game::Resolved::Fonts {
 		}
 		ctx.Require(nodeWrap != nullptr, ResolveError::NotFound, "word wrap not found");
 
-		// The node word wrap hands its text to the text wrapper, which scripts and addons call too; its layout is the one function only it calls.
+		// Text wrap layout helper is called exclusively by the text wrapper.
 		const auto wrapper = CalledFunction(ctx, UniqueIn(ctx, FontCode::TextWrapCall, nodeWrap, "text wrapper call"), {1}, "text wrapper");
 		const auto text = ctx.Text();
-		const auto callSites = [&](const void* target) {
-			size_t n = 0;
-			for (size_t i = 0; i + 5 <= text.size(); i++) {
-				if (text[i] == 0xE8 && text.data() + i + 5 + *reinterpret_cast<const int32_t*>(text.data() + i + 1) == target)
-					n++;
-			}
-			return n;
-		};
 		for (const auto callee : CalleesOf(ctx, wrapper, "text wrapper")) {
-			if (callSites(callee) != 1)
+			size_t sites = 0;
+			ForEachDirectCall(text, callee, [&](size_t) { ++sites; });
+			if (sites != 1)
 				continue;
 			ctx.Require(!res.TextWrapLayout, ResolveError::Ambiguous, "the text wrapper calls more than one function nothing else calls");
 			res.TextWrapLayout = const_cast<void*>(callee);

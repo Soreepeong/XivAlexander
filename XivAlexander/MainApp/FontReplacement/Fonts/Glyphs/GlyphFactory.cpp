@@ -68,7 +68,7 @@ FontReplacement::GameGlyph* FontReplacement::GlyphFactory::GameGlyphOf(const Siz
 FontReplacement::GameGlyph* FontReplacement::GlyphFactory::Convert(const SizedFont& sized, GameFont* font, const GameGlyph* game, uint32_t utf8Value) {
 	if (const auto glyph = FromGameGlyph(sized, font, game, utf8Value))
 		return glyph;
-	return Spacer(sized, static_cast<int>(StdRound(static_cast<float>(game->Width + game->OffsetX) * GetGameScale(sized, font))), utf8Value);
+	return Spacer(sized, static_cast<int>(std::round(static_cast<float>(game->Width + game->OffsetX) * GetGameScale(sized, font))), utf8Value);
 }
 
 float FontReplacement::GlyphFactory::GetGameScale(const SizedFont& sized, GameFont* font) {
@@ -79,7 +79,7 @@ FontReplacement::GameGlyph* FontReplacement::GlyphFactory::FromGameGlyph(const S
 	if (!game)
 		return nullptr;
 	const auto textureIndex = game->TextureIndex();
-	const auto texture = textureIndex < (std::min)(static_cast<int>(font->TextureCount()), GameFont::MaxTextures) ? font->GetTexture(textureIndex) : 0;
+	const auto texture = textureIndex < (std::min)(static_cast<int>(font->TextureCount()), GameFont::MaxTextures()) ? font->GetTexture(textureIndex) : 0;
 	if (!texture || !GameTextureReader::CanRead(texture))
 		return nullptr;
 
@@ -87,7 +87,7 @@ FontReplacement::GameGlyph* FontReplacement::GlyphFactory::FromGameGlyph(const S
 	const auto top = game->OffsetY - font->Ascent();
 	int left, t, w, h;
 	RasterGlyph::ScaledBounds(0, top, game->Width, game->Height, scale, 0, 0, left, t, w, h);
-	RasterGlyph r{static_cast<int>(StdRound(static_cast<float>(game->Width + game->OffsetX) * scale)), left, t, w, h, std::vector<uint8_t>(static_cast<size_t>(w) * h)};
+	RasterGlyph r{static_cast<int>(std::round(static_cast<float>(game->Width + game->OffsetX) * scale)), left, t, w, h, std::vector<uint8_t>(static_cast<size_t>(w) * h)};
 	const GameTextureSource pixels{texture, game->X(), game->Y(), game->Width, game->Height, game->Channel(), top, scale};
 
 	// Its box starts at the pen, with room for the edge in its own empty columns. A margin left of it would move it right.

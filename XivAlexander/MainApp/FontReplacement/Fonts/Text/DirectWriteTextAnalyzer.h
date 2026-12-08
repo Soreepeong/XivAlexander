@@ -9,7 +9,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 	class DirectWriteTextAnalyzer {
 		DirectWriteServices& m_services;
-		std::vector<DWRITE_SCRIPT_ANALYSIS> m_scripts = std::vector<DWRITE_SCRIPT_ANALYSIS>(256);
 
 	public:
 		explicit DirectWriteTextAnalyzer(DirectWriteServices& services)
@@ -18,7 +17,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		DirectWriteTextAnalyzer(const DirectWriteTextAnalyzer&) = delete;
 		DirectWriteTextAnalyzer& operator=(const DirectWriteTextAnalyzer&) = delete;
 
-		// The runs cover all of the text, in order.
-		void Itemize(std::span<const wchar_t> text, std::vector<TextRun>& runs);
+		void Itemize(std::span<const wchar_t> text, std::vector<TextRun>& runs) const;
 	};
 }

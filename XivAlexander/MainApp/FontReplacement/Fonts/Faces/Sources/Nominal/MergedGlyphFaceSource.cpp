@@ -55,14 +55,7 @@ public:
 		const auto& g = Get(codepoint);
 		if (!g)
 			return false;
-		const auto x = drawX + g->Left;
-		const auto y = drawY + m_metrics.Ascent + g->Top;
-		for (auto row = (std::max)(0, -y); row < g->Height && row + y < destHeight; row++) {
-			for (auto col = (std::max)(0, -x); col < g->Width && col + x < destWidth; col++) {
-				auto& d = pBuf[(static_cast<size_t>(row + y) * destWidth + col + x) * stride];
-				d = (std::max)(d, g->Alpha[static_cast<size_t>(row) * g->Width + col]);
-			}
-		}
+		RasterGlyph::BlitMax(pBuf, stride, destWidth, destHeight, *g, drawX + g->Left, drawY + m_metrics.Ascent + g->Top);
 		return true;
 	}
 

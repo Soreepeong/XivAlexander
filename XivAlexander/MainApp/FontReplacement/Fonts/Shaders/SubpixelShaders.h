@@ -12,26 +12,20 @@ namespace XivAlexander {
 namespace XivAlexander::Apps::MainApp::FontReplacement {
 	class FrameState;
 
-	// Per-channel coverage needs the SRC1_COLOR / INV_SRC_COLOR blend, so the text, highlight and shadow passes get shaders that output it.
+	// Swaps text, highlight, and emboss pixel shaders and stages dual-source SRC1_COLOR blending for subpixel atlases.
 	class SubpixelShaders {
 	public:
 		struct SettingsRecord {
 			SubpixelOrder Order = SubpixelOrder::None;
-
-			// 0 to 1.
 			float Level = 1;
 
-			// k of coverage * (k + 1) / (coverage * k + 1).
+			// k in coverage * (k + 1) / (coverage * k + 1).
 			float Contrast = 0.5f;
 
-			// The display's gamma, which blending corrects for.
 			float Gamma = 1.8f;
-
-			// Contrast for glyphs drawn scaled, which are blended as grayscale.
 			float GrayscaleContrast = 1;
 
 			[[nodiscard]] static SettingsRecord FromWindow(HWND window);
-
 			[[nodiscard]] static SettingsRecord From(FontReplacementSubpixelMode mode, const FontReplacementClearTypeConfig& clearType, HWND window);
 
 			bool operator==(const SettingsRecord&) const = default;
@@ -41,13 +35,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		};
 
 	private:
-		// AtkServer's font shader pairs: 4 text, 5 edge, 6 glare, 7 highlight, 8 emboss (the drop shadow, FontPS's bytecode).
-		enum class ShaderPass : int {
-			Font = 4,
-			FontHighlight = 7,
-			FontEmboss = 8,
-		};
-
 		struct DrawState {
 			uint32_t Blend;
 			uint32_t Padding;
@@ -57,7 +44,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		};
 
 		struct PassShader {
-			ShaderPass Pass;
+			int Pass = -1;
 			const char* File;
 			int Code;
 			const char* CodeFile;
@@ -70,25 +57,18 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		std::optional<Host::Hook<void, uintptr_t, int, uint8_t>> m_bindShadersHook;
 		std::optional<Host::Hook<void, uintptr_t, DrawState*, uint8_t>> m_setDrawStateHook;
 
-		// The game's last SetDrawState, valid until the frame ends.
 		struct DrawStateMemo {
 			bool Has = false;
 			uintptr_t Server = 0;
 			DrawState State{};
 			uint8_t Divisor = 1;
 			bool SubpixelTexture = false;
-
-			// The blend state given to the game for it.
 			uint32_t Staged = 0;
 		};
 
 		FrameState& m_state;
 		std::array<PassShader, 3> m_passes;
-
-		// The settings, with the shader swaps made for them.
 		SettingsRecord m_settings;
-
-		// From the last BindShaders.
 		bool m_alternate = false;
 		bool m_passActive = false;
 
@@ -101,24 +81,18 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		SubpixelShaders& operator=(const SubpixelShaders&) = delete;
 		~SubpixelShaders();
 
-		[[nodiscard]] bool Active() const { return Enabled(); }
+		[[nodiscard]] bool Active() const { return m_settings.Order != SubpixelOrder::None; }
 
-		// Turned off if value can't be applied.
 		void TryApply(const SettingsRecord& value);
 
-		// Once a frame, as the game takes the shaders out when it loads its shaders again, and has none before it first loads them.
-		// If the shaders can't be made, it is off until font replacement is set up again, as after a failure in the hooks.
+		// Re-installs shaders after UI shader reloads and disables subpixel rendering on failure.
 		void Ensure();
 
-		// At Present, as the texture of the game's last draw state may be gone by the next frame.
+		// Clears the cached draw state at Present before its texture can be freed.
 		void ForgetDrawState() { m_last.Has = false; }
 
 	private:
-		[[nodiscard]] bool Enabled() const { return m_settings.Order != SubpixelOrder::None; }
-
-		// The hooks are made the first time it is on, which throws if a signature isn't found.
 		void Apply(const SettingsRecord& value);
-
 		void Resolve();
 
 		[[nodiscard]] PassShader* FindPass(int pass);
@@ -128,9 +102,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 		[[nodiscard]] uint32_t Decide(uintptr_t server, const DrawState& state, bool subpixelTexture);
 
-		// Off at once, and the failure keeps it off until font replacement is set up again.
 		void Fail(const std::exception& e);
-
 		void RestoreAndReleaseAll();
 	};
 }

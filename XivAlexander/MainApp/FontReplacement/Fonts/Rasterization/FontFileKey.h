@@ -3,7 +3,7 @@
 #include "MainApp/FontReplacement/Utilities/Misc.h"
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// Of the face's first file only; Loader is null if the face has none.
+	// Reference key for a face's primary font file.
 	struct FontFileKey {
 		IDWriteFontFilePtr File;
 		IDWriteFontFileLoaderPtr Loader;

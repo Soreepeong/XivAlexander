@@ -8,20 +8,20 @@
 namespace LoaderInterface = XivAlexander::LoaderInterface;
 
 namespace {
-	// Guards the state below; never held while calling into XivAlexander64.dll or freeing it.
+	// Guards state fields and is never held across calls into XivAlexander64.dll or FreeLibrary.
 	SRWLOCK s_lock = SRWLOCK_INIT;
 
 	// Serializes loading XivAlexander64.dll.
 	SRWLOCK s_loadLock = SRWLOCK_INIT;
 
-	// The reference this loader holds on XivAlexander64.dll, and how it got loaded.
 	HMODULE s_feature;
 	LoaderInterface::LoadMode s_mode;
 
-	// Held while a feature DLL loaded into a running process may call back into this one.
+	// Held while XivAlexander64.dll may call back into this loader DLL.
 	HMODULE s_selfReference;
 
 	LoaderInterface::CreateProcessArgumentFilter volatile s_argumentFilter;
+	volatile LONG s_inArgumentFilter;
 
 	LoaderInterface::LoaderInfo s_info;
 	wchar_t* s_programDirectory;
@@ -45,19 +45,26 @@ namespace {
 		InterlockedExchangePointer(reinterpret_cast<void* volatile*>(&s_argumentFilter), reinterpret_cast<void*>(filter));
 	}
 
+	void DrainArgumentFilter() {
+		while (s_inArgumentFilter)
+			Sleep(1);
+	}
+
 	void __stdcall CallbackReleaseFeatures() {
 		HMODULE released{};
 		{
 			const Lock lock(&s_lock);
-			// Features started before the entry point keep their DLL loaded, as their hooks may still be referenced.
+			// Startup loads keep XivAlexander64.dll mapped because hooks installed before entry point may stay referenced.
 			if (s_mode == LoaderInterface::LoadMode::Remote) {
 				CallbackSetCreateProcessArgumentFilter(nullptr);
 				released = s_feature;
 				s_feature = nullptr;
 			}
 		}
-		if (released)
+		if (released) {
+			DrainArgumentFilter();
 			FreeLibrary(released);
+		}
 	}
 
 	void Adopt(HMODULE hModule, LoaderInterface::LoadMode mode) {
@@ -76,8 +83,8 @@ namespace {
 		using namespace Loader;
 		if (!s_programDirectory) {
 			const auto dir = ProgramDirectory();
-			s_programDirectory = static_cast<wchar_t*>(Alloc((dir.size() + 1) * sizeof(wchar_t)));
-			memcpy(s_programDirectory, dir.c_str(), dir.size() * sizeof(wchar_t));
+			s_programDirectory = static_cast<wchar_t*>(Alloc((dir.Size() + 1) * sizeof(wchar_t)));
+			memcpy(s_programDirectory, dir.CStr(), dir.Size() * sizeof(wchar_t));
 		}
 		s_info = {
 			.Size = static_cast<uint32_t>(sizeof s_info),
@@ -94,10 +101,10 @@ namespace {
 		return s_info;
 	}
 
-	// False with the reason if the DLL cannot be loaded; otherwise result is a LoaderInterface::InitializeResult.
+	// Returns false with error text on load failure, or true with result set to LoaderInterface::InitializeResult.
 	bool LoadAndInitialize(const Loader::Str& path, LoaderInterface::LoadMode mode, int32_t& result, Loader::Str& error) {
 		using namespace Loader;
-		const auto hModule = LoadLibraryW(path.c_str());
+		const auto hModule = LoadLibraryW(path.CStr());
 		if (!hModule) {
 			error = LastErrorText(L"LoadLibraryW");
 			return false;
@@ -105,7 +112,7 @@ namespace {
 
 		if (const auto initialize = reinterpret_cast<LoaderInterface::InitializeFunction>(GetProcAddress(hModule, LoaderInterface::InitializeExportName))) {
 			result = initialize(&MakeLoaderInfo(mode));
-			// A failed start before the entry point may have left hooks behind; unloading the DLL under them is worse.
+			// Retain XivAlexander64.dll on startup init failure because partial early hooks may already be live.
 			if (result == LoaderInterface::Initialized || (result == LoaderInterface::Failed && mode != LoaderInterface::LoadMode::Remote)) {
 				Adopt(hModule, mode);
 			} else {
@@ -116,7 +123,7 @@ namespace {
 			return true;
 		}
 
-		// An XivAlexander64.dll from before the loader DLLs.
+		// Legacy pre-split XivAlexander64.dll without loader interface exports.
 		if (mode == LoaderInterface::LoadMode::Remote) {
 			const auto enable = reinterpret_cast<size_t(*)(size_t)>(GetProcAddress(hModule, "EnableXivAlexander"));
 			if (!enable) {
@@ -136,7 +143,6 @@ namespace {
 				FreeLibrary(hModule);
 				return false;
 			}
-			// It follows child processes itself, and starts as if its own entry point patch had run.
 			EnableInjectOnCreateProcess(0);
 			PinModule(hModule);
 			const auto params = PatchEntryPoint(GetCurrentProcess(), error);
@@ -153,25 +159,28 @@ namespace {
 }
 
 const wchar_t* Loader::FilterCreateProcessArguments(const wchar_t* applicationPath, const wchar_t* arguments) {
+	InterlockedIncrement(&s_inArgumentFilter);
 	const auto filter = s_argumentFilter;
-	return filter ? filter(applicationPath, arguments) : nullptr;
+	const auto result = filter ? filter(applicationPath, arguments) : nullptr;
+	InterlockedDecrement(&s_inArgumentFilter);
+	return result;
 }
 
 void Loader::LoadFeaturesBeforeEntryPoint(bool asProxy) {
 	const Lock loadLock(&s_loadLock);
 	const auto dir = ProgramDirectory();
-	const auto path = dir.empty() ? Str() : Join(dir, FeatureDllName);
+	const auto path = dir.Empty() ? Str() : Join(dir, FeatureDllName);
 	Str error;
-	if (!path.empty()) {
+	if (!path.Empty()) {
 		int32_t result;
 		if (LoadAndInitialize(path, asProxy ? LoaderInterface::LoadMode::Proxy : LoaderInterface::LoadMode::EntryPoint, result, error))
 			return;
 	}
 
-	const auto pathText = path.empty() ? Str(LoadStr(IDS_ERROR_LOAD_INSTALLED_NOPATH)) : Format(LoadStr(IDS_ERROR_LOAD_INSTALLED_PATH), path);
+	const auto pathText = path.Empty() ? Str(LoadStr(IDS_ERROR_LOAD_INSTALLED_NOPATH)) : Format(LoadStr(IDS_ERROR_LOAD_INSTALLED_PATH), path);
 	const auto text = Format(LoadStr(IDS_ERROR_LOAD_INSTALLED), pathText, error, ButtonText(IDABORT), ButtonText(IDRETRY), ButtonText(IDIGNORE));
 	while (true) {
-		switch (ShowMessageBox(nullptr, text.c_str(), MB_ICONWARNING | MB_ABORTRETRYIGNORE)) {
+		switch (ShowMessageBox(nullptr, text.CStr(), MB_ICONWARNING | MB_ABORTRETRYIGNORE)) {
 			case IDRETRY:
 				OpenUrl(LoadStr(IDS_URL_HELP));
 				break;
@@ -189,7 +198,7 @@ extern "C" size_t EnableXivAlexander(size_t bEnable) {
 	using namespace Loader;
 	using EnableFn = size_t(*)(size_t);
 
-	// The feature DLL is called without s_lock held, as its own threads may call back while it shuts down.
+	// Invoke XivAlexander64.dll without s_lock held because shutdown threads call back into this DLL.
 	HMODULE feature{};
 	auto mode = LoaderInterface::LoadMode::Remote;
 	{
@@ -209,9 +218,20 @@ extern "C" size_t EnableXivAlexander(size_t bEnable) {
 		}
 
 		const Lock loadLock(&s_loadLock);
+		{
+			const Lock lock(&s_lock);
+			if (s_feature)
+				feature = AddReference(s_feature);
+		}
+		if (feature) {
+			const auto enable = reinterpret_cast<EnableFn>(GetProcAddress(feature, "EnableXivAlexander"));
+			const auto result = enable ? enable(1) : static_cast<size_t>(-1);
+			FreeLibrary(feature);
+			return result;
+		}
 		int32_t result;
 		const auto dir = ProgramDirectory();
-		if (Str error; dir.empty() || !LoadAndInitialize(Join(dir, FeatureDllName), LoaderInterface::LoadMode::Remote, result, error)) {
+		if (Str error; dir.Empty() || !LoadAndInitialize(Join(dir, FeatureDllName), LoaderInterface::LoadMode::Remote, result, error)) {
 			DebugPrint(L"EnableXivAlexander(1) error: {}", error);
 			return static_cast<size_t>(-1);
 		}
@@ -223,10 +243,10 @@ extern "C" size_t EnableXivAlexander(size_t bEnable) {
 		return 0;
 	}
 
-	// Another copy of the loader, such as one in the game folder, may have loaded it.
+	// Another loader instance (e.g. proxy DLL in the game folder) may already hold the feature DLL loaded.
 	if (!feature) {
 		const auto path = Join(ProgramDirectory(), FeatureDllName);
-		if (!GetModuleHandleExW(0, path.c_str(), &feature))
+		if (!GetModuleHandleExW(0, path.CStr(), &feature))
 			return 0;
 	}
 
@@ -248,10 +268,11 @@ extern "C" size_t EnableXivAlexander(size_t bEnable) {
 			CallbackSetCreateProcessArgumentFilter(nullptr);
 			releasedFeature = s_feature;
 			s_feature = nullptr;
-			// The caller, a remote thread through Utils::Win32::InjectedModule, holds a reference of its own.
+			// The caller holds a reference on this DLL through InjectedModule until returning.
 			releasedSelf = s_selfReference;
 			s_selfReference = nullptr;
 		}
+		DrainArgumentFilter();
 		if (releasedFeature)
 			FreeLibrary(releasedFeature);
 		if (releasedSelf)
@@ -271,6 +292,6 @@ bool Loader::ReleaseSelfReference() {
 	}
 	if (released)
 		FreeLibrary(released);
-	// Features started before the entry point stay, and so does this DLL that they call back into.
+	// Keep this loader DLL pinned while startup-loaded features can still invoke its callbacks.
 	return noFeature;
 }

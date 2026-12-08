@@ -9,8 +9,7 @@
 #endif
 #include <jsmn.h>
 
-// The few settings the loader needs, read from the tokens jsmn makes of a JSON document. Only a document that is one
-// value (and whitespace) is taken; a document that does not parse yields nothing, as with nlohmann::json::parse.
+// Minimal jsmn-backed JSON reader for loader settings. Non-conforming documents yield nothing.
 namespace Loader::Json {
 	class Document {
 		const char* m_text = nullptr;
@@ -26,7 +25,7 @@ namespace Loader::Json {
 		~Document() { Free(m_tokens); }
 
 		[[nodiscard]] bool Parse(const char* data, size_t size);
-		[[nodiscard]] struct Value Root() const;
+		[[nodiscard]] Value Root() const;
 	};
 
 	struct Value {
@@ -39,23 +38,21 @@ namespace Loader::Json {
 		[[nodiscard]] bool IsArray() const { return Is(JSMN_ARRAY); }
 		[[nodiscard]] bool IsString() const { return Is(JSMN_STRING); }
 
-		// The index of the token after this value and everything in it.
+		// Returns the token index immediately following this value and its children.
 		[[nodiscard]] int Next() const;
 
-		// For a string, the length of its text between the quotes, which no decoded form exceeds.
+		// Bounds decoded UTF-8 length because no unescaped form is longer than the raw slice.
 		[[nodiscard]] size_t RawLength() const;
 
-		// Decodes a string (escapes resolved, \uXXXX pairs combined) to UTF-8 into out, which holds RawLength bytes.
-		// False if the escapes are invalid.
+		// Decodes a JSON string into out (sized at least RawLength bytes), returning false on invalid escapes.
 		bool DecodeUtf8(char* out, size_t& length) const;
 		[[nodiscard]] Str DecodeWide() const;
 		[[nodiscard]] bool Equals(const char* utf8) const;
 	};
 
-	// Calls f(key, value) for each member of an object, in document order.
 	void ForEachMember(const Value& obj, void(*f)(void* ctx, const Value& key, const Value& value), void* ctx);
 	void ForEachElement(const Value& arr, void(*f)(void* ctx, const Value& value), void* ctx);
 
-	// The value of the last member named key, as nlohmann::json keeps the last of duplicate keys.
+	// Returns the last matching key to mirror nlohmann::json duplicate-key handling.
 	[[nodiscard]] Value Find(const Value& obj, const char* key);
 }

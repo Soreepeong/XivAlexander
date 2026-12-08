@@ -9,15 +9,16 @@ namespace XivAlexander {
 }
 
 namespace XivAlexander::Apps::MainApp::Features {
-	/// Port of CrowdFix (SheepGoMeh) fixes for per-frame work that scales with nearby objects; toggles apply at the next frame start on the main thread.
+	/// Port of CrowdFix (SheepGoMeh) fixes for per-frame work that scales with nearby objects.
+	/// Toggles apply at the next frame start on the main thread.
 	class CrowdFix {
 	public:
-		/// When a fix's state (not only its detail) changes; on game threads too, so listeners should only post to their own.
+		/// Fires when a fix's state changes, including from game threads. Listeners should post to their own thread.
 		xivres::util::listener_manager<CrowdFix, void> OnStatusChange;
 
 	private:
 		struct Implementation;
-		// Declared after OnStatusChange: undoing the fixes on destruction fires it.
+		// Declared after OnStatusChange so destruction fires it while it is still alive.
 		const std::unique_ptr<Implementation> m_pImpl;
 
 	public:
@@ -49,7 +50,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 		struct FixStatus {
 			FixState State = FixState::Off;
-			std::string Detail;  // For developers; English.
+			std::string Detail;  // Diagnostic text in English.
 		};
 
 		explicit CrowdFix(const std::function<bool(Fix)>& initiallyEnabled);
@@ -58,7 +59,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 		[[nodiscard]] static ConfigItem<bool>& ConfigItemOf(RuntimeConfigRepository& runtime, Fix fix);
 
 		void SetEnabled(Fix fix, bool enabled);
-		/// Whether the fix is set to be enabled; GetStatus tells whether it is in effect.
+		/// Whether the fix is requested to be enabled. Call GetStatus for its live state.
 		[[nodiscard]] bool IsEnabled(Fix fix) const;
 		[[nodiscard]] bool IsAvailable(Fix fix) const;
 		[[nodiscard]] FixStatus GetStatus(Fix fix) const;

@@ -44,7 +44,7 @@ namespace {
 		};
 	}
 
-	// Whether a ChainLoad entry is a DLL that install moved aside, i.e. <game>\xivalex.chaindll.N\<slot name>.
+	// Matches a DLL previously moved aside by install under <game>\xivalex.chaindll.N\<slot name>.
 	bool IsMovedAsideChainDll(const std::filesystem::path& entry, const std::filesystem::path& gamePath, const std::filesystem::path& slotName) {
 		const auto full = Utils::Win32::TranslatePath(entry, gamePath);
 		if (_wcsicmp(full.filename().c_str(), slotName.c_str()) != 0)
@@ -110,18 +110,18 @@ int XivAlexander::LoaderApp::Actions::InstallUninstall::Run() {
 }
 
 bool XivAlexander::LoaderApp::Actions::InstallUninstall::Install(const std::filesystem::path& gamePath, InstallMode installMode, const Paths& paths, bool allowElevation) {
-	// The game folder stub looks for the program files, so those go first.
+	// The game folder stub expects the program files to already exist.
 	InstallProgramFiles(paths);
-	return RunGameFilesPart(true, NormalizeGamePath(gamePath), installMode, paths, allowElevation);
+	return RunGameFilesPart(GameFilesAction::Install, NormalizeGamePath(gamePath), installMode, paths, allowElevation);
 }
 
 bool XivAlexander::LoaderApp::Actions::InstallUninstall::Uninstall(const std::filesystem::path& gamePath, const Paths& paths, bool allowElevation) {
-	return RunGameFilesPart(false, NormalizeGamePath(gamePath), InstallMode::D3D, paths, allowElevation);
+	return RunGameFilesPart(GameFilesAction::Uninstall, NormalizeGamePath(gamePath), InstallMode::D3D, paths, allowElevation);
 }
 
-bool XivAlexander::LoaderApp::Actions::InstallUninstall::RunGameFilesPart(bool install, const std::filesystem::path& gamePath, InstallMode installMode, const Paths& paths, bool allowElevation) {
+bool XivAlexander::LoaderApp::Actions::InstallUninstall::RunGameFilesPart(GameFilesAction action, const std::filesystem::path& gamePath, InstallMode installMode, const Paths& paths, bool allowElevation) {
 	if (!allowElevation || Utils::Win32::IsUserAnAdmin() || IsDirectoryWritable(gamePath)) {
-		if (install)
+		if (action == GameFilesAction::Install)
 			InstallGameFiles(gamePath, installMode, paths);
 		else
 			UninstallGameFiles(gamePath, paths);
@@ -133,7 +133,7 @@ bool XivAlexander::LoaderApp::Actions::InstallUninstall::RunGameFilesPart(bool i
 		L"--game-files-only",
 		L"--config-dir", paths.ConfigDir.wstring(),
 		L"--program-dir", paths.ProgramDir.wstring(),
-		L"--action", xivres::util::unicode::convert<std::wstring>(Dll::LoaderActionToString(install ? Dll::LoaderAction::Install : Dll::LoaderAction::Uninstall)),
+		L"--action", xivres::util::unicode::convert<std::wstring>(Dll::LoaderActionToString(action == GameFilesAction::Install ? Dll::LoaderAction::Install : Dll::LoaderAction::Uninstall)),
 		L"--install-mode", xivres::util::unicode::convert<std::wstring>(argparse::details::repr(installMode)),
 	};
 	if (paths.Quiet)
@@ -153,7 +153,8 @@ bool XivAlexander::LoaderApp::Actions::InstallUninstall::RunGameFilesPart(bool i
 }
 
 bool XivAlexander::LoaderApp::Actions::InstallUninstall::IsDirectoryWritable(const std::filesystem::path& dir) {
-	const auto testPath = dir / std::format(L".xivalex_write_test_{}", GetCurrentProcessId());
+	static std::atomic<uint64_t> s_counter = 0;
+	const auto testPath = dir / std::format(L".xivalex_write_test_{}_{}_{}", GetCurrentProcessId(), GetCurrentThreadId(), s_counter.fetch_add(1, std::memory_order_relaxed));
 	const auto hFile = CreateFileW(testPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
 	if (hFile == INVALID_HANDLE_VALUE)
 		return false;
@@ -264,11 +265,11 @@ void XivAlexander::LoaderApp::Actions::InstallUninstall::RevertChainLoadDlls(
 			if (exists(f) && Dll::IsXivAlexanderDll(f))
 				QueueRemoval(f, success, revert);
 		} catch (const Utils::Win32::Error&) {
-			// not a PE file with version information; not ours
+			// Skip files without PE version info.
 		}
 	}
 
-	// Only DLLs that install moved aside go back; a ChainLoad entry the user set elsewhere stays where it is.
+	// Only restore DLLs moved aside by install; leave user-configured ChainLoad entries intact.
 	const auto restore = [&](const wchar_t* slotName, ConfigItem<std::vector<std::filesystem::path>>& item) {
 		const auto slot = gamePath / slotName;
 		auto list = item.Value();

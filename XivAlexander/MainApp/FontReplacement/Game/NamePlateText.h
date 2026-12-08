@@ -7,12 +7,9 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	class FontReplacer;
 	struct GameFontSet;
 
-	// The game bakes each plate's text once per change at the text node's unscaled size and resamples it at every distance, so this
-	// bakes it at its on-screen size at 100 percent instead.
+	// Rebakes nameplate text at its 100%-distance on-screen scale instead of unscaled.
 	class NamePlateText {
 		FontReplacer& m_replacer;
-
-		// Keyed by the object's BakeData, which is its first member.
 		std::map<uintptr_t, float> m_bakeScales;
 
 		int m_addonBakePlate = 0;
@@ -30,7 +27,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		int m_rendererCurrentBakeData = 0;
 		int m_rendererFixedFontResolution = 0;
 
-		// The transform is a 2x2 matrix of floats, row by row.
 		int m_nodeTransform = 0;
 		int m_nodeWidth = 0;
 		int m_nodeHeight = 0;
@@ -46,7 +42,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		std::optional<Host::Hook<void, uintptr_t, float*, GameFontSet*, uintptr_t>> m_prepareHook;
 		std::optional<Host::Hook<void, uintptr_t, uintptr_t, uintptr_t>> m_drawBakedHook;
 
-		// Null if the game's draw isn't found; the live mode then draws as the baked one.
+		// Empty when unresolved, falling back to BakedAtFullSize.
 		std::optional<Host::Hook<void, uintptr_t, uintptr_t>> m_bakePlateDrawHook;
 
 	public:
@@ -55,30 +51,23 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		NamePlateText& operator=(const NamePlateText&) = delete;
 		~NamePlateText();
 
-		// Between frames. The plates are baked again when next drawn. They are reachable only through the renderer a hook last saw, which is
-		// embedded in the NamePlate addon.
+		// Marks all plates for rebaking on the next draw.
 		void Rebake();
 
-		// Game thread.
 		void SetMode(FontReplacementNamePlateMode mode);
 
-		// Game thread; false for any node until a hook has seen the renderer.
+		// Returns false until a hook has observed the renderer.
 		[[nodiscard]] bool IsPlateText(uintptr_t node) const;
 
 	private:
 		[[nodiscard]] FontReplacementNamePlateMode GetEffectiveMode() const;
-
-		/// <returns>The NamePlate addon the last seen renderer is in, or 0 if it is gone.</returns>
 		[[nodiscard]] uintptr_t FindAddon() const;
 
-		// Rebakes requested while no renderer was reachable wait for this, as the plates are reachable only through one.
 		void SeeRenderer(uintptr_t renderer);
 
 		[[nodiscard]] bool NeedsToBeBaked(uintptr_t obj) const;
 		void SetNeedsToBeBaked(uintptr_t obj) const;
 		[[nodiscard]] float& Transform(uintptr_t node, int index) const;
-
-		// OnRequestedUpdate scaled the plate by this update's distance factor, which it stored as the bake alpha, factor^(1/4) * 255.
 		[[nodiscard]] std::optional<float> GetFullSizeScale(uintptr_t obj) const;
 
 		uint8_t AllocateBakeDetour(uintptr_t renderer, uintptr_t obj);

@@ -44,6 +44,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	class PackQueue {
 	public:
 		using BuildFn = std::function<void(Pack& pack)>;
+		using ApplyFn = std::function<void(Pack& pack)>;
 
 		class ApplyLock {
 			std::unique_lock<std::recursive_mutex> m_lock;
@@ -66,6 +67,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		bool m_stopBuilding = false;
 		std::vector<Utils::Win32::Thread> m_builders;
 		BuildFn m_build;
+		ApplyFn m_apply;
 
 		mutable std::recursive_mutex m_applyMtx;
 
@@ -75,11 +77,10 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 		void Discover(Window::ProgressPopupWindow& progressWindow);
 
-		void Start(size_t builderCount, BuildFn build);
+		void Start(size_t builderCount, BuildFn build, ApplyFn apply = {});
 
 		void Stop();
 
-		[[nodiscard]] std::map<std::filesystem::path, Pack>& All() const { return m_packs; }
 		[[nodiscard]] Pack* Find(const std::filesystem::path& indexPath) const;
 		[[nodiscard]] Pack* Find(const xivres::path_spec& pathSpec) const;
 

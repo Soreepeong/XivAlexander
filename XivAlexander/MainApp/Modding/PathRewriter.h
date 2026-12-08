@@ -1,8 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
-#include <optional>
 #include <string>
 
 #include "MainApp/Modding/DialogueSpeakers.h"
@@ -16,11 +16,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 	class PathRewriter {
 		const std::shared_ptr<Config> m_config;
-		const std::optional<VirtualSqPacks>& m_sqpacks;
+		const std::atomic<const VirtualSqPacks*>& m_sqpacks;
 		DialogueSpeakers m_speakers;
 
 	public:
-		PathRewriter(std::filesystem::path gamePath, const std::optional<VirtualSqPacks>& sqpacks);
+		PathRewriter(std::filesystem::path gamePath, const std::atomic<const VirtualSqPacks*>& sqpacks);
 		~PathRewriter();
 
 		[[nodiscard]] std::string Rewrite(const std::string& original, std::string& description) const;

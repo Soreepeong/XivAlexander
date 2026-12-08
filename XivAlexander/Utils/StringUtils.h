@@ -21,7 +21,7 @@ namespace Utils {
 		return xivres::util::unicode::convert<std::string>(path.wstring());
 	}
 
-	// Narrow strings fold ASCII letters only; wide strings compare as the file system does.
+	// Narrow comparison folds ASCII letters only while wide comparison matches filesystem case folding.
 	[[nodiscard]] inline bool EqualsI(std::string_view a, std::string_view b) {
 		const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
 		return std::ranges::equal(a, b, [&lower](char x, char y) { return lower(x) == lower(y); });
@@ -45,6 +45,18 @@ namespace Utils {
 
 	[[nodiscard]] inline bool EndsWithI(std::wstring_view s, std::wstring_view suffix) {
 		return s.size() >= suffix.size() && EqualsI(s.substr(s.size() - suffix.size()), suffix);
+	}
+
+	[[nodiscard]] inline bool ContainsI(std::wstring_view haystack, std::wstring_view needle) {
+		if (needle.empty())
+			return true;
+		if (haystack.size() < needle.size())
+			return false;
+		for (size_t i = 0; i <= haystack.size() - needle.size(); ++i) {
+			if (EqualsI(haystack.substr(i, needle.size()), needle))
+				return true;
+		}
+		return false;
 	}
 }
 

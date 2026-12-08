@@ -6,6 +6,39 @@
 #include "Misc/Logger.h"
 #include "XivAlexander.h"
 
+namespace {
+	std::mutex s_allBaseWindowsMtx;
+	std::set<const XivAlexander::Apps::MainApp::Window::BaseWindow*> s_allBaseWindows;
+}
+
+void XivAlexander::Apps::MainApp::Window::SetWindowAppUserModelId(HWND hWnd, LPCWSTR appUserModelId, Misc::Logger& logger, const char* windowDescription) {
+	const char* lastStep = "";
+	try {
+		try {
+			IPropertyStorePtr store;
+			PROPVARIANT pv{};
+			const auto clearPv = xivres::util::on_dtor([&pv] { void(PropVariantClear(&pv)); });
+
+			lastStep = "SHGetPropertyStoreForWindow";
+			if (const auto r = SHGetPropertyStoreForWindow(hWnd, IID_IPropertyStore, reinterpret_cast<void**>(&store)); FAILED(r))
+				throw _com_error(r);
+
+			lastStep = "InitPropVariantFromString";
+			if (const auto r = InitPropVariantFromString(appUserModelId, &pv); FAILED(r))
+				throw _com_error(r);
+
+			lastStep = "store->SetValue";
+			if (const auto r = store->SetValue(PKEY_AppUserModel_ID, pv); FAILED(r))
+				throw _com_error(r);
+		} catch (const _com_error& e) {
+			if (e.Error() != HRESULT_FROM_WIN32(ERROR_CANCELLED))
+				throw Utils::Win32::Error(e);
+		}
+	} catch (const Utils::Win32::Error& e) {
+		logger.Format<LogLevel::Warning>(LogCategory::General, "Failed to set System.AppUserModel.ID for {} at step {}: {}", windowDescription, lastStep, e.what());
+	}
+}
+
 HWND XivAlexander::Apps::MainApp::Window::BaseWindow::InternalCreateWindow(
 	const WNDCLASSEXW& wndclassex,
 	_In_opt_ LPCWSTR lpWindowName,
@@ -37,7 +70,10 @@ HWND XivAlexander::Apps::MainApp::Window::BaseWindow::InternalCreateWindow(
 		if (!pBase)
 			return DefWindowProcW(hwnd, uMsg, wParam, lParam);
 
-		return pBase->WndProc(hwnd, uMsg, wParam, lParam);
+		const auto result = pBase->WndProc(hwnd, uMsg, wParam, lParam);
+		if (uMsg == WM_NCDESTROY)
+			SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+		return result;
 	};
 
 	if (!RegisterClassExW(&c) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
@@ -50,8 +86,6 @@ HWND XivAlexander::Apps::MainApp::Window::BaseWindow::InternalCreateWindow(
 	}
 	return hWnd;
 }
-
-std::set<const XivAlexander::Apps::MainApp::Window::BaseWindow*> s_allBaseWindows;
 
 XivAlexander::Apps::MainApp::Window::BaseWindow::BaseWindow(const WNDCLASSEXW& wndclassex,
 	_In_opt_ LPCWSTR lpWindowName,
@@ -68,23 +102,31 @@ XivAlexander::Apps::MainApp::Window::BaseWindow::BaseWindow(const WNDCLASSEXW& w
 	, m_logger(Misc::Logger::Acquire())
 	, m_windowClass(wndclassex)
 	, m_hWnd(InternalCreateWindow(wndclassex, lpWindowName, dwStyle, dwExStyle, X, Y, nWidth, nHeight, hWndParent, hMenu, this)) {
-	s_allBaseWindows.insert(this);
-	m_cleanup += [this]() { s_allBaseWindows.erase(this); };
+	{
+		std::lock_guard lock(s_allBaseWindowsMtx);
+		s_allBaseWindows.insert(this);
+	}
+	m_cleanup += [this]() {
+		std::lock_guard lock(s_allBaseWindowsMtx);
+		s_allBaseWindows.erase(this);
+	};
 	m_cleanup += m_config->Runtime.Ui.Language.OnChange([this]() {
-		this->ApplyLanguage(m_config->Runtime.GetLangId());
+		RunOnUiThread([this]() { ApplyLanguage(m_config->Runtime.GetLangId()); }, false);
 	});
 	m_cleanup += m_config->Runtime.Ui.ThemeMode.OnChange([this]() {
-		OnThemeChanged();
+		RunOnUiThread([this]() { OnThemeChanged(); }, false);
 	});
 }
 
 XivAlexander::Apps::MainApp::Window::BaseWindow::~BaseWindow() {
+	m_cleanup.clear();
 	Destroy();
 	UnregisterClassW(m_windowClass.lpszClassName, Dll::Module());
 }
 
-const std::set<const XivAlexander::Apps::MainApp::Window::BaseWindow*>& XivAlexander::Apps::MainApp::Window::BaseWindow::All() {
-	return s_allBaseWindows;
+std::vector<const XivAlexander::Apps::MainApp::Window::BaseWindow*> XivAlexander::Apps::MainApp::Window::BaseWindow::All() {
+	std::lock_guard lock(s_allBaseWindowsMtx);
+	return {s_allBaseWindows.begin(), s_allBaseWindows.end()};
 }
 
 bool XivAlexander::Apps::MainApp::Window::BaseWindow::IsDialogLike() const {
@@ -101,11 +143,10 @@ auto XivAlexander::Apps::MainApp::Window::BaseWindow::RunOnUiThread(std::functio
 			fn();
 		return immediateIfNoWindow;
 	}
-	const auto pfn = new std::function(std::move(fn));
-	if (!PostMessageW(m_hWnd, AppMessageRunOnUiThread, 1, reinterpret_cast<LPARAM>(pfn))) {
-		delete pfn;
+	auto pfn = std::make_unique<std::function<void()>>(std::move(fn));
+	if (!PostMessageW(m_hWnd, AppMessageRunOnUiThread, 1, reinterpret_cast<LPARAM>(pfn.get())))
 		return false;
-	}
+	pfn.release();
 	return true;
 }
 
@@ -115,7 +156,7 @@ double XivAlexander::Apps::MainApp::Window::BaseWindow::GetZoom() const {
 		UINT newDpiX = 96;
 		UINT newDpiY = 96;
 
-		bool fallback = false;
+		bool fallback = !m_hShCore;
 		if (m_hShCore) {
 			const auto pGetDpiForMonitor = m_hShCore.GetProcAddress<decltype(&GetDpiForMonitor)>("GetDpiForMonitor");
 			if (!pGetDpiForMonitor || FAILED(pGetDpiForMonitor(hMonitor, MONITOR_DPI_TYPE::MDT_EFFECTIVE_DPI, &newDpiX, &newDpiY)))
@@ -133,7 +174,6 @@ double XivAlexander::Apps::MainApp::Window::BaseWindow::GetZoom() const {
 		}
 		return std::min(newDpiY, newDpiX) / 96.;
 	} catch (const std::exception&) {
-		// uninterested in handling errors here
 		return 1.;
 	}
 }
@@ -145,9 +185,9 @@ bool XivAlexander::Apps::MainApp::Window::BaseWindow::IsDarkModeEnabled(bool ref
 		case ThemeMode::Light:
 			return false;
 		default:
-			if (refresh)
-				return m_bDarkMode;
-			return m_bDarkMode = IsSystemDarkModeEnabled();
+			if (!refresh && m_darkMode)
+				return *m_darkMode;
+			return *(m_darkMode = IsSystemDarkModeEnabled());
 	}
 }
 
@@ -161,14 +201,12 @@ LRESULT XivAlexander::Apps::MainApp::Window::BaseWindow::WndProc(HWND hwnd, UINT
 	switch (uMsg) {
 		case AppMessageRunOnUiThread: {
 			if (wParam) {
-				const auto fn = reinterpret_cast<std::function<void()>*>(lParam);
+				const std::unique_ptr<std::function<void()>> fn(reinterpret_cast<std::function<void()>*>(lParam));
 				(*fn)();
-				delete fn;
-			} else {
-				const auto fn = reinterpret_cast<std::function<LRESULT()>*>(lParam);
-				return (*fn)();
+				return 0;
 			}
-			break;
+			const auto fn = reinterpret_cast<std::function<LRESULT()>*>(lParam);
+			return (*fn)();
 		}
 
 		case WM_ACTIVATE:
@@ -177,33 +215,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::BaseWindow::WndProc(HWND hwnd, UINT
 			break;
 
 		case WM_CREATE: {
-			const char* lastStep = "";
-			try {
-				try {
-					IPropertyStorePtr store;
-					PROPVARIANT pv{};
-
-					lastStep = "SHGetPropertyStoreForWindow";
-					if (const auto r = SHGetPropertyStoreForWindow(hwnd, IID_IPropertyStore, reinterpret_cast<void**>(&store)); FAILED(r))
-						throw _com_error(r);
-
-					lastStep = "InitPropVariantFromString";
-					if (const auto r = InitPropVariantFromString(L"Soreepeong.XivAlexander", &pv); FAILED(r))
-						throw _com_error(r);
-
-					lastStep = "store->SetValue";
-					if (const auto r = store->SetValue(PKEY_AppUserModel_ID, pv); FAILED(r))
-						throw _com_error(r);
-
-					PropVariantClear(&pv);
-				} catch (const _com_error& e) {
-					if (e.Error() != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-						throw Utils::Win32::Error(e);
-					}
-				}
-			} catch (const Utils::Win32::Error& e) {
-				m_logger->Format<LogLevel::Warning>(LogCategory::General, "Failed to set System.AppUserModel.ID for XivAlexander window at step {}: {}", lastStep, e.what());
-			}
+			SetWindowAppUserModelId(hwnd, L"Soreepeong.XivAlexander", *m_logger, "XivAlexander window");
 			ApplyDarkMode();
 			break;
 		}
@@ -273,6 +285,11 @@ LRESULT XivAlexander::Apps::MainApp::Window::BaseWindow::OnSysCommand(WPARAM com
 }
 
 void XivAlexander::Apps::MainApp::Window::BaseWindow::OnDestroy() {
+	MSG msg;
+	while (PeekMessageW(&msg, m_hWnd, AppMessageRunOnUiThread, AppMessageRunOnUiThread, PM_REMOVE)) {
+		if (msg.wParam)
+			delete reinterpret_cast<std::function<void()>*>(msg.lParam);
+	}
 	IPropertyStorePtr store;
 	PROPERTYKEY pkey{};
 	if (SUCCEEDED(PSGetPropertyKeyFromName(L"System.AppUserModel.ID", &pkey))

@@ -52,7 +52,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	std::string DialogueSpeakers::ForceLanguageForSpeaker(const std::string& path) const {
-		if (m_config->Runtime.Modding.Languages.ForcedCharacterLanguages.Snapshot()->empty() && !m_config->Runtime.Modding.Logging.DialogueCharacterNames)
+		const auto forced = m_config->Runtime.Modding.Languages.ForcedCharacterLanguages.Snapshot();
+		if (forced->empty() && !m_config->Runtime.Modding.Logging.DialogueCharacterNames)
 			return {};
 
 		const auto pathSpec = xivres::path_spec(path);
@@ -95,17 +96,15 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 							"Dialogue character name={} path={}", speaker, path);
 					}
 
-					// The speaker's first enabled entry, else the unnamed one; names compare case-insensitively.
-					const auto& forced = m_config->Runtime.Modding.Languages.ForcedCharacterLanguages.Value();
 					const auto find = [&forced](const std::string& name) {
-						return std::ranges::find_if(forced, [&name](const ForcedCharacterLanguage& entry) {
+						return std::ranges::find_if(*forced, [&name](const ForcedCharacterLanguage& entry) {
 							return entry.Enabled && xivres::util::unicode::convert<std::string>(entry.Name, &xivres::util::unicode::lower) == name;
 						});
 					};
 					auto it = find(speaker);
-					if (it == forced.end())
+					if (it == forced->end())
 						it = find("");
-					if (it == forced.end() || it->Language.empty())
+					if (it == forced->end() || it->Language.empty())
 						return {};
 
 					const auto scdName = std::string(pathSpec.parts().back());

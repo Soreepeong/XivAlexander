@@ -39,10 +39,11 @@ struct XivAlexander::Apps::MainApp::App::Implementation_GameWindow final {
 
 	std::mutex RunOnGameLoopMtx;
 	std::queue<std::function<void()>> RunOnGameLoopQueue{};
+	std::atomic<bool> HasPendingGameLoopWork{};
 
-	HWND Handle{};
-	DWORD ThreadId{};
-	bool IsFocused{};
+	std::atomic<HWND> Handle{};
+	std::atomic<DWORD> ThreadId{};
+	std::atomic<bool> IsFocused{};
 	std::shared_ptr<Misc::Hooks::WndProcFunction> SubclassHook{};
 
 	std::mutex TitleMtx;
@@ -80,6 +81,7 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 	const std::shared_ptr<Config> Config;
 
 	xivres::util::on_dtor::multi Cleanup;
+	std::recursive_mutex FeatureMtx;
 
 	bool WindowGhostingDisabled = false;
 
@@ -92,13 +94,12 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 	std::optional<Features::Modding::ResourceOverrider> ResourceOverrider;
 	std::optional<Features::AltCodecMusicSupport> AltCodecMusicSupport;
 
-	// Read by other threads through the getters; set with Make and cleared with Remove.
+	// Read by other threads through the getters. Set with Make and cleared with Remove.
 	std::atomic<std::shared_ptr<Features::LoginSessions>> LoginSessions;
 	std::atomic<std::shared_ptr<Features::CrowdFix>> CrowdFix;
 	std::atomic<std::shared_ptr<Features::NetworkTimingHandler>> NetworkTimingHandler;
 	std::atomic<std::shared_ptr<Features::MainThreadTimingHandler>> MainThreadTimingHandler;
 
-	// Optional
 	std::optional<Features::ImeModeIndicator> ImeModeIndicator;
 	std::optional<Features::DisplayLanguage> DisplayLanguage;
 	std::optional<Features::FontReplacement> FontReplacement;
@@ -125,7 +126,7 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 			}
 
 			this->App.m_bInternalUnloadInitiated = true;
-			void(Utils::Win32::Thread(L"XivAlexander::App::XivAlexApp::Implementation::SetupTrayWindow::XivAlexUnloader", [] {
+			void(Utils::Win32::Thread(L"XivAlexander::MainApp::App::Implementation::SetupMainWindow::Unloader", [] {
 				Dll::DisableAllApps(nullptr);
 				}, Utils::Win32::LoadedModule::LoadMore(Dll::Module())));
 			});
@@ -158,15 +159,17 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 		Cleanup.clear();
 	}
 
-	template<typename T, typename... TArgs>
-	static void Make(std::atomic<std::shared_ptr<T>>& slot, TArgs&&... args) {
+	template<typename TFeature, typename... TArgs>
+	void Make(std::atomic<std::shared_ptr<TFeature>>& slot, TArgs&&... args) {
+		std::lock_guard lock(FeatureMtx);
 		Remove(slot);
-		slot.store(std::make_shared<T>(std::forward<TArgs>(args)...));
+		slot.store(std::make_shared<TFeature>(std::forward<TArgs>(args)...));
 	}
 
-	/// Destroys the feature on this thread before returning, as std::optional::reset did, once those holding it from a getter are done.
-	template<typename T>
-	static void Remove(std::atomic<std::shared_ptr<T>>& slot) {
+	// Destroys the feature on this thread once callers holding it from a getter finish.
+	template<typename TFeature>
+	void Remove(std::atomic<std::shared_ptr<TFeature>>& slot) {
+		std::lock_guard lock(FeatureMtx);
 		auto feature = slot.exchange(nullptr);
 		while (feature && feature.use_count() > 1)
 			Sleep(1);
@@ -265,7 +268,6 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 		}
 	}
 
-	// Runs update now, on every change of item, and when version-sensitive features get allowed or disallowed.
 	void BindVersionSensitive(ConfigItemBase& item, const std::function<void()>& update, std::function<void()> onUnbind) {
 		Cleanup += item.AddAndCallOnChange(update, std::move(onUnbind));
 		Cleanup += Config->Runtime.OnVersionSensitiveFeaturesAllowedChange(update);
@@ -280,12 +282,12 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 			}
 		}
 
-		PatchCode.emplace(App);
-		// early: the mix rate has to be in place before the game sets up its audio
-		AudioResampler.emplace(App);
+		PatchCode.emplace();
+		// Must be set up before the game initializes audio.
+		AudioResampler.emplace();
 		Cleanup += [this] { AudioResampler.reset(); };
 
-		OpcodeGuesser.emplace(App);
+		OpcodeGuesser.emplace();
 		
 		SocketHook.emplace(App);
 		Cleanup += [this] { SocketHook.reset(); };
@@ -293,11 +295,11 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 		ResourceOverrider.emplace(App);
 		Cleanup += [this] { ResourceOverrider.reset(); };
 
-		AltCodecMusicSupport.emplace(App);
+		AltCodecMusicSupport.emplace();
 		Cleanup += [this] { AltCodecMusicSupport.reset(); };
 
-		// before the main window, which lists and receives sessions
-		Make(LoginSessions, App);
+		// Before the main window, which lists and receives sessions.
+		Make(LoginSessions);
 		Cleanup += [this] { Remove(LoginSessions); };
 		{
 			const auto showSelectedAlias = [this] {
@@ -333,29 +335,52 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 			[this] { Remove(MainThreadTimingHandler); });
 
 		Cleanup += Config->Runtime.Opcodes.UseOpcodeFinder.AddAndCallOnBoolChange(
-			[this] { IpcTypeFinder.emplace(App); },
-			[this] { IpcTypeFinder.reset(); });
+			[this] {
+				std::lock_guard lock(FeatureMtx);
+				IpcTypeFinder.emplace(App);
+			},
+			[this] {
+				std::lock_guard lock(FeatureMtx);
+				IpcTypeFinder.reset();
+			});
 
 		Cleanup += Config->Runtime.Opcodes.UseAllIpcMessageLogger.AddAndCallOnBoolChange(
-			[this] { AllIpcMessageLogger.emplace(App); },
-			[this] { AllIpcMessageLogger.reset(); });
+			[this] {
+				std::lock_guard lock(FeatureMtx);
+				AllIpcMessageLogger.emplace(App);
+			},
+			[this] {
+				std::lock_guard lock(FeatureMtx);
+				AllIpcMessageLogger.reset();
+			});
 
 		Cleanup += Config->Runtime.Ui.LogWindow.Show.AddAndCallOnBoolChange(
-			[this] { LogWindow.emplace(); },
-			[this] { LogWindow.reset(); });
+			[this] {
+				std::lock_guard lock(FeatureMtx);
+				LogWindow.emplace();
+			},
+			[this] {
+				std::lock_guard lock(FeatureMtx);
+				LogWindow.reset();
+			});
 
 		{
 			const auto updateAltCodecMusicSupport = [this] {
+				std::lock_guard lock(FeatureMtx);
 				if (Config->Runtime.Modding.UseAltCodecMusicSupport && Config->Runtime.AreVersionSensitiveFeaturesAllowed(LogCategory::AltCodecMusic, "Alternate codecs for musics"))
 					AltCodecMusicSupport->Enable();
 				else
 					AltCodecMusicSupport->Disable();
 			};
-			BindVersionSensitive(Config->Runtime.Modding.UseAltCodecMusicSupport, updateAltCodecMusicSupport, [this] { AltCodecMusicSupport->Disable(); });
+			BindVersionSensitive(Config->Runtime.Modding.UseAltCodecMusicSupport, updateAltCodecMusicSupport, [this] {
+				std::lock_guard lock(FeatureMtx);
+				AltCodecMusicSupport->Disable();
+			});
 		}
 
 		{
 			const auto updateImeModeIndicator = [this] {
+				std::lock_guard lock(FeatureMtx);
 				if (Config->Runtime.GameWindow.UseImeModeIndicator && Config->Runtime.AreVersionSensitiveFeaturesAllowed(LogCategory::General, "IME mode indicator for Korean and Chinese IMEs")) {
 					if (!ImeModeIndicator)
 						ImeModeIndicator.emplace();
@@ -363,12 +388,15 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 					ImeModeIndicator.reset();
 				}
 			};
-			BindVersionSensitive(Config->Runtime.GameWindow.UseImeModeIndicator, updateImeModeIndicator, [this] { ImeModeIndicator.reset(); });
+			BindVersionSensitive(Config->Runtime.GameWindow.UseImeModeIndicator, updateImeModeIndicator, [this] {
+				std::lock_guard lock(FeatureMtx);
+				ImeModeIndicator.reset();
+			});
 		}
 
 		{
-			// Exists only while the settings ask for other rules than the game's; it applies changes among those itself.
 			const auto updateDisplayLanguage = [this] {
+				std::lock_guard lock(FeatureMtx);
 				if (Features::DisplayLanguage::IsNeeded() && Config->Runtime.AreVersionSensitiveFeaturesAllowed(LogCategory::GameResourceOverrider, "Display language")) {
 					if (DisplayLanguage)
 						DisplayLanguage->Update();
@@ -379,7 +407,10 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 				}
 			};
 			auto& languages = Config->Runtime.Modding.Languages;
-			BindVersionSensitive(languages.ResourceOverride, updateDisplayLanguage, [this] { DisplayLanguage.reset(); });
+			BindVersionSensitive(languages.ResourceOverride, updateDisplayLanguage, [this] {
+				std::lock_guard lock(FeatureMtx);
+				DisplayLanguage.reset();
+			});
 			Cleanup += languages.TalkLines.OnChange(updateDisplayLanguage);
 			Cleanup += Config->Runtime.Modding.Enabled.OnChange(updateDisplayLanguage);
 		}
@@ -388,10 +419,11 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 			using Fix = Features::CrowdFix::Fix;
 			auto& runtime = Config->Runtime;
 			const auto updateCrowdFix = [this] {
-				auto& runtime = Config->Runtime;
-				if (runtime.CrowdFix.Enabled && runtime.AreVersionSensitiveFeaturesAllowed(LogCategory::General, "CrowdFix")) {
+				std::lock_guard lock(FeatureMtx);
+				auto& rt = Config->Runtime;
+				if (rt.CrowdFix.Enabled && rt.AreVersionSensitiveFeaturesAllowed(LogCategory::General, "CrowdFix")) {
 					if (!CrowdFix.load())
-						Make(CrowdFix, [&runtime](Fix fix) { return Features::CrowdFix::ConfigItemOf(runtime, fix).Value(); });
+						Make(CrowdFix, [&rt](Fix fix) { return Features::CrowdFix::ConfigItemOf(rt, fix).Value(); });
 				} else {
 					Remove(CrowdFix);
 				}
@@ -408,18 +440,22 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 		}
 
 		{
-			// Merged text exists only while modding is on; its chat rewrite part hooks the game.
 			const auto updateOutgoingText = [this] {
+				std::lock_guard lock(FeatureMtx);
 				OutgoingText.reset();
 				if (Config->Runtime.Modding.Enabled)
 					OutgoingText.emplace(App, Config->Runtime.AreVersionSensitiveFeaturesAllowed(LogCategory::SocketHook, "Changing merged names in chat back"));
 			};
-			BindVersionSensitive(Config->Runtime.Modding.Enabled, updateOutgoingText, [this] { OutgoingText.reset(); });
+			BindVersionSensitive(Config->Runtime.Modding.Enabled, updateOutgoingText, [this] {
+				std::lock_guard lock(FeatureMtx);
+				OutgoingText.reset();
+			});
 		}
 
 		{
-			// Set up off the game's thread, which it waits for; a version of the game it can't work with leaves it off.
+			// Runs off the game thread, which waits for it.
 			const auto updateFontReplacement = [this] {
+				std::lock_guard lock(FeatureMtx);
 				if (Config->Runtime.FontReplacement.Enabled && Config->Runtime.AreVersionSensitiveFeaturesAllowed(LogCategory::FontReplacement, "Font replacement")) {
 					if (!FontReplacement) {
 						try {
@@ -432,8 +468,10 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 					FontReplacement.reset();
 				}
 			};
-			// The feature applies its other settings itself; only turning it on or off is acted on here.
-			BindVersionSensitive(Config->Runtime.FontReplacement.Enabled, updateFontReplacement, [this] { FontReplacement.reset(); });
+			BindVersionSensitive(Config->Runtime.FontReplacement.Enabled, updateFontReplacement, [this] {
+				std::lock_guard lock(FeatureMtx);
+				FontReplacement.reset();
+			});
 		}
 	}
 };
@@ -441,7 +479,7 @@ struct XivAlexander::Apps::MainApp::App::Implementation {
 XivAlexander::Apps::MainApp::App::Implementation_GameWindow::Implementation_GameWindow(MainApp::App& app)
 	: App(app)
 	, Config(Config::Acquire())
-	, InitThread(Utils::Win32::Thread(L"XivAlexApp::Implementation_GameWindow::Initializer", [this] { InitializeThreadBody(); })) {
+	, InitThread(Utils::Win32::Thread(L"XivAlexander::MainApp::App::Implementation_GameWindow::Initializer", [this] { InitializeThreadBody(); })) {
 }
 
 XivAlexander::Apps::MainApp::App::Implementation_GameWindow::~Implementation_GameWindow() {
@@ -452,26 +490,26 @@ XivAlexander::Apps::MainApp::App::Implementation_GameWindow::~Implementation_Gam
 }
 
 void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::InitializeThreadBody() {
+	HWND hWnd{};
 	do {
 		if (StopEvent.Wait(100) == WAIT_OBJECT_0)
 			return;
-		Handle = Dll::FindGameMainWindow(false);
-	} while (!Handle);
+		hWnd = Dll::FindGameMainWindow(false);
+	} while (!hWnd);
 
-	ThreadId = GetWindowThreadProcessId(Handle, nullptr);
-
-	SubclassHook = std::make_shared<Misc::Hooks::WndProcFunction>("GameMainWindow", Handle);
-	IsFocused = GetForegroundWindow() == Handle;
+	ThreadId.store(GetWindowThreadProcessId(hWnd, nullptr));
+	SubclassHook = std::make_shared<Misc::Hooks::WndProcFunction>("GameMainWindow", hWnd);
+	IsFocused.store(GetForegroundWindow() == hWnd);
+	Handle.store(hWnd);
 
 	Cleanup += SubclassHook->SetHook([this](HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 		return SubclassProc(hwnd, msg, wParam, lParam);
 		});
 
-	auto& config = App.m_pImpl->Config->Runtime;
-	Cleanup += config.GameWindow.AlwaysOnTop.AddAndCallOnChange([&] {
-		SetWindowPos(Handle, config.GameWindow.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+	Cleanup += Config->Runtime.GameWindow.AlwaysOnTop.AddAndCallOnChange([this] {
+		SetWindowPos(Handle.load(), Config->Runtime.GameWindow.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
 	});
-	Cleanup += [this] { SetWindowPos(Handle, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); };
+	Cleanup += [this] { SetWindowPos(Handle.load(), HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE); };
 
 	Cleanup += Config->Runtime.GameWindow.TitleMode.AddAndCallOnChange([this] { UpdateWindowTitle(); });
 	Cleanup += Config->Runtime.GameWindow.TitlePrefixFormat.OnChange([this] { UpdateWindowTitle(); });
@@ -479,35 +517,9 @@ void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::InitializeThre
 	Cleanup += [this] { UpdateWindowTitle(true); };
 
 	ReadyEvent.Set();
-	RunOnGameLoop([&] {
-		auto lastStep = "";
-		try {
-			try {
-				IPropertyStorePtr store;
-				PROPVARIANT pv{};
-
-				lastStep = "SHGetPropertyStoreForWindow";
-				if (const auto r = SHGetPropertyStoreForWindow(Handle, IID_IPropertyStore, reinterpret_cast<void**>(&store)); FAILED(r))
-					throw _com_error(r);
-
-				lastStep = "InitPropVariantFromString";
-				if (const auto r = InitPropVariantFromString(L"SquareEnix.FFXIV", &pv); FAILED(r))
-					throw _com_error(r);
-
-				lastStep = "store->SetValue";
-				if (const auto r = store->SetValue(PKEY_AppUserModel_ID, pv); FAILED(r))
-					throw _com_error(r);
-
-				void(PropVariantClear(&pv));
-			} catch (const _com_error& e) {
-				if (e.Error() != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-					throw Utils::Win32::Error(e);
-				}
-			}
-		} catch (const Utils::Win32::Error& e) {
-			App.m_pImpl->Logger->Format<LogLevel::Warning>(LogCategory::General, "Failed to set System.AppUserModel.ID for the game window at step {}: {}", lastStep, e.what());
-		}
-		});
+	RunOnGameLoop([this] {
+		Window::SetWindowAppUserModelId(Handle.load(), L"SquareEnix.FFXIV", *App.m_pImpl->Logger, "the game window");
+	});
 }
 
 void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::RunOnGameLoop(std::function<void()> f) {
@@ -515,9 +527,13 @@ void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::RunOnGameLoop(
 		return f();
 
 	ReadyEvent.Wait();
+	const auto hWnd = Handle.load();
+	if (!hWnd)
+		return f();
+
 	const auto hEvent = Utils::Win32::Event::Create();
 	{
-		std::lock_guard _lock(RunOnGameLoopMtx);
+		std::lock_guard lock(RunOnGameLoopMtx);
 		RunOnGameLoopQueue.emplace([this, &f, &hEvent] {
 			try {
 				try {
@@ -533,9 +549,10 @@ void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::RunOnGameLoop(
 			}
 			hEvent.Set();
 			});
+		HasPendingGameLoopWork.store(true, std::memory_order_release);
 	}
 
-	SendMessageW(Handle, WM_NULL, 0, 0);
+	SendMessageW(hWnd, WM_NULL, 0, 0);
 	hEvent.Wait();
 }
 
@@ -551,10 +568,11 @@ void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::SetTitleAlias(
 
 void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::UpdateWindowTitle(bool removeDecoration) {
 	const auto lock = std::lock_guard(TitleMtx);
-	if (!Handle)
+	const auto hWnd = Handle.load();
+	if (!hWnd)
 		return;
 
-	auto current = Utils::Win32::GetWindowString(Handle);
+	auto current = Utils::Win32::GetWindowString(hWnd);
 
 	if (AppliedTitle.empty() || current != AppliedTitle) {
 		OriginalTitle = std::move(current);
@@ -584,7 +602,7 @@ void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::UpdateWindowTi
 		if (AppliedTitle.empty())
 			return;
 		AppliedTitle.clear();
-		SetWindowTextW(Handle, OriginalTitle.c_str());
+		SetWindowTextW(hWnd, OriginalTitle.c_str());
 		return;
 	}
 
@@ -609,42 +627,48 @@ void XivAlexander::Apps::MainApp::App::Implementation_GameWindow::UpdateWindowTi
 	}
 
 	AppliedTitle = title;
-	SetWindowTextW(Handle, title.c_str());
+	SetWindowTextW(hWnd, title.c_str());
 }
 
-HWND XivAlexander::Apps::MainApp::App::Implementation_GameWindow::GetHwnd(bool wait /*= false*/) const {
+HWND XivAlexander::Apps::MainApp::App::Implementation_GameWindow::GetHwnd(bool wait) const {
 	if (wait && ReadyEvent.Wait(false, { StopEvent }) == WAIT_OBJECT_0 + 1)
 		return nullptr;
-	return Handle;
+	return Handle.load();
 }
 
-DWORD XivAlexander::Apps::MainApp::App::Implementation_GameWindow::GetThreadId(bool wait /*= false*/) const {
+DWORD XivAlexander::Apps::MainApp::App::Implementation_GameWindow::GetThreadId(bool wait) const {
 	if (wait && ReadyEvent.Wait(false, { StopEvent }) == WAIT_OBJECT_0 + 1)
 		return 0;
-	return ThreadId;
+	return ThreadId.load();
 }
 
 bool XivAlexander::Apps::MainApp::App::IsGameWindowFocused() const {
-	return m_pGameWindow && m_pGameWindow->IsFocused;
+	return m_pGameWindow && m_pGameWindow->IsFocused.load();
 }
 
 LRESULT CALLBACK XivAlexander::Apps::MainApp::App::Implementation_GameWindow::SubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-	while (!RunOnGameLoopQueue.empty()) {
-		std::function<void()> fn;
-		{
-			std::lock_guard _lock(RunOnGameLoopMtx);
-			fn = std::move(RunOnGameLoopQueue.front());
-			RunOnGameLoopQueue.pop();
+	if (HasPendingGameLoopWork.load(std::memory_order_acquire)) {
+		for (;;) {
+			std::function<void()> fn;
+			{
+				std::lock_guard lock(RunOnGameLoopMtx);
+				if (RunOnGameLoopQueue.empty()) {
+					HasPendingGameLoopWork.store(false, std::memory_order_release);
+					break;
+				}
+				fn = std::move(RunOnGameLoopQueue.front());
+				RunOnGameLoopQueue.pop();
+			}
+			fn();
 		}
-		fn();
 	}
 
 	switch (msg) {
 		case WM_SETFOCUS:
-			IsFocused = true;
+			IsFocused.store(true);
 			break;
 		case WM_KILLFOCUS:
-			IsFocused = false;
+			IsFocused.store(false);
 			break;
 	}
 
@@ -657,7 +681,7 @@ XivAlexander::Apps::MainApp::App::App()
 	: m_pImpl(std::make_unique<Implementation>(*this))
 	, m_pGameWindow(std::make_unique<Implementation_GameWindow>(*this))
 	, m_loadCompleteEvent(Utils::Win32::Event::Create())
-	, m_myLoop(L"XivAlexander::App::XivAlexApp::CustomMessageLoopBody", [this] { CustomMessageLoopBody(); }) {
+	, m_myLoop(L"XivAlexander::MainApp::App::CustomMessageLoopBody", [this] { CustomMessageLoopBody(); }) {
 	m_loadCompleteEvent.Wait();
 }
 
@@ -665,9 +689,7 @@ XivAlexander::Apps::MainApp::App::~App() {
 	m_loadCompleteEvent.Set();
 
 	if (!IsUnloadable().empty()) {
-		// Unloading despite IsUnloadable being set.
-		// Either process is terminating to begin with, or something went wrong,
-		// so terminating self is the right choice.
+		// Force-terminate if unloading while IsUnloadable is still set.
 		TerminateProcess(GetCurrentProcess(), 0);
 	}
 
@@ -677,13 +699,11 @@ XivAlexander::Apps::MainApp::App::~App() {
 	m_myLoop.Wait();
 
 	if (!m_bInternalUnloadInitiated) {
-		// Being destructed from DllMain(Process detach).
-		// Should have been cleaned up first, but couldn't get a chance,
-		// so the only thing possible is to force quit, or an error message will appear.
+		// Force-terminate on ungraceful DllMain process detach to avoid teardown errors.
 		TerminateProcess(GetCurrentProcess(), 0);
 	}
 
-	// Not reset: that nulls m_pImpl before the features go, while their hooks call back into the app from game threads until each is torn down.
+	// Keep m_pImpl valid until every feature's destructor finishes unhooking game threads.
 	delete m_pImpl.get();
 	(void)m_pImpl.release();
 }
@@ -691,7 +711,7 @@ XivAlexander::Apps::MainApp::App::~App() {
 void XivAlexander::Apps::MainApp::App::CustomMessageLoopBody() {
 	const auto activationContextCleanup = Dll::ActivationContext().With();
 
-	// File dialogs need a single-threaded apartment; without one this thread is in the game's multithreaded one, where they hang.
+	// File dialogs require an STA instead of the game's MTA.
 	const auto comInitialized = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
 	const auto comCleanup = xivres::util::on_dtor([comInitialized] {
 		if (comInitialized)
@@ -762,7 +782,7 @@ DWORD XivAlexander::Apps::MainApp::App::GetGameWindowThreadId(bool wait) const {
 }
 
 bool XivAlexander::Apps::MainApp::App::IsRunningOnGameMainThread() const {
-	return GetCurrentThreadId() == m_pGameWindow->ThreadId;
+	return GetCurrentThreadId() == m_pGameWindow->ThreadId.load();
 }
 
 void XivAlexander::Apps::MainApp::App::RunOnGameLoop(std::function<void()> f) {
@@ -838,12 +858,4 @@ size_t Dll::EnableXivAlexander(size_t bEnable) {
 				e.what());
 		return -1;
 	}
-}
-
-size_t Dll::ReloadConfiguration(void*) {
-	const auto config = XivAlexander::Config::Acquire();
-	config->Runtime.Reload();
-	config->Game.Reload();
-	config->PatchCode.Reload();
-	return 0;
 }

@@ -47,7 +47,7 @@ namespace {
 		if (updated == prev)
 			return RemoteConfigUpdateResult::NotChanged;
 
-		std::ofstream(repository.GetConfigPath()) << updated;
+		Utils::SaveToFile(repository.GetConfigPath(), updated);
 		repository.Reload();
 		return RemoteConfigUpdateResult::Changed;
 	}
@@ -73,7 +73,6 @@ namespace {
 				if (Utils::ParseJsonFromFile(path) == updated)
 					continue;
 			} catch (...) {
-				// missing or broken; overwrite
 			}
 			Utils::SaveJsonToFile(path, updated);
 			changed++;
@@ -83,8 +82,6 @@ namespace {
 }
 
 void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_Configure(int menuId) {
-	auto& config = m_config->Runtime;
-
 	switch (menuId) {
 		case ID_CONFIGURE_EDITRUNTIMECONFIGURATION:
 			if (m_runtimeConfigEditor && !m_runtimeConfigEditor->IsDestroyed())
@@ -112,64 +109,8 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_Configure(i
 			CheckUpdatedOpcodes(true);
 			return;
 
-		case ID_CONFIGURE_CHECKFORUPDATEDOPCODESONSTARTUP:
-			config.Opcodes.CheckForUpdatesOnStartup.Toggle();
-			return;
-
-		case ID_CONFIGURE_USEMORECPUTIME:
-			config.FramerateControl.UseMoreCpuTime.Toggle();
-			return;
-
-		case ID_CONFIGURE_BACKGROUND_FRAMERATE_LIMIT:
-			config.FramerateControl.UseBackgroundLimit.Toggle();
-			return;
-
 		case ID_CONFIGURE_LOCKFRAMERATE:
 			m_cleanupFramerateLockDialog = Dialog::FramerateLockingDialog::Show(m_app, m_hWnd);
-			return;
-
-		case ID_CONFIGURE_SYNCHRONIZEPROCESSING:
-			config.FramerateControl.SynchronizeProcessing.Toggle();
-			return;
-
-		case ID_CONFIGURE_WINDOWTITLE_PID_NONE:
-			config.GameWindow.TitleMode = GameWindowTitleMode::None;
-			return;
-
-		case ID_CONFIGURE_WINDOWTITLE_PID_PREFIX:
-			config.GameWindow.TitleMode = GameWindowTitleMode::Prefix;
-			return;
-
-		case ID_CONFIGURE_WINDOWTITLE_PID_SUFFIX:
-			config.GameWindow.TitleMode = GameWindowTitleMode::Suffix;
-			return;
-
-		case ID_CONFIGURE_LANGUAGE_SYSTEMDEFAULT:
-			config.Ui.Language = Language::SystemDefault;
-			return;
-
-		case ID_CONFIGURE_LANGUAGE_ENGLISH:
-			config.Ui.Language = Language::English;
-			return;
-
-		case ID_CONFIGURE_LANGUAGE_KOREAN:
-			config.Ui.Language = Language::Korean;
-			return;
-
-		case ID_CONFIGURE_LANGUAGE_JAPANESE:
-			config.Ui.Language = Language::Japanese;
-			return;
-
-		case ID_CONFIGURE_THEME_SYSTEM:
-			config.Ui.ThemeMode = ThemeMode::System;
-			return;
-
-		case ID_CONFIGURE_THEME_LIGHT:
-			config.Ui.ThemeMode = ThemeMode::Light;
-			return;
-
-		case ID_CONFIGURE_THEME_DARK:
-			config.Ui.ThemeMode = ThemeMode::Dark;
 			return;
 
 		case ID_CONFIGURE_OPENCONFIGURATIONDIRECTORY:
@@ -183,41 +124,40 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_Configure(i
 }
 
 void XivAlexander::Apps::MainApp::Window::MainWindow::CheckUpdatedOpcodes(bool showResultMessageBox) {
-	void(Utils::Win32::Thread(L"CheckUpdatedOpcodes", [this, showResultMessageBox] {
-		const auto releaseInfo = Misc::GameInstallationDetector::GetGameReleaseInfo();
-
+	void(Utils::Win32::Thread(L"CheckUpdatedOpcodes", [lifetime = m_lifetime, config = m_config, logger = m_logger, showResultMessageBox] {
 		auto opcodes = RemoteConfigUpdateResult::NotFound;
 		size_t patchCodesChanged = 0;
 		std::string error;
 
 		try {
-			opcodes = UpdateConfigFromRemote(m_config->Game, std::format("https://raw.githubusercontent.com/Soreepeong/XivAlexander/main/StaticData/OpcodeDefinition/game.{}.{}.json", releaseInfo.CountryCode, releaseInfo.GameVersion));
+			const auto releaseInfo = Misc::GameInstallationDetector::GetGameReleaseInfo();
+			opcodes = UpdateConfigFromRemote(config->Game, std::format("https://raw.githubusercontent.com/Soreepeong/XivAlexander/main/StaticData/OpcodeDefinition/game.{}.{}.json", releaseInfo.CountryCode, releaseInfo.GameVersion));
 			switch (opcodes) {
 				case RemoteConfigUpdateResult::NotFound:
-					m_logger->Log(LogCategory::General, "No updates to opcodes yet.");
+					logger->Log(LogCategory::General, "No updates to opcodes yet.");
 					break;
 				case RemoteConfigUpdateResult::NotChanged:
-					m_logger->Log(LogCategory::General, "No updates to opcodes.");
+					logger->Log(LogCategory::General, "No updates to opcodes.");
 					break;
 				case RemoteConfigUpdateResult::Changed:
-					m_logger->Log(LogCategory::General, "Opcodes updated.");
+					logger->Log(LogCategory::General, "Opcodes updated.");
 					break;
 			}
 		} catch (const std::exception& e) {
-			m_logger->Format<LogLevel::Error>(LogCategory::General, "Opcode update check failed: {}", e.what());
+			logger->Format<LogLevel::Error>(LogCategory::General, "Opcode update check failed: {}", e.what());
 			error = e.what();
 		}
 
 		try {
-			patchCodesChanged = UpdatePatchCodesFromRemote(m_config->PatchCode.GetDirectory());
+			patchCodesChanged = UpdatePatchCodesFromRemote(config->PatchCode.GetDirectory());
 			if (patchCodesChanged) {
-				m_config->PatchCode.Reload();
-				m_logger->Format(LogCategory::General, "Patch codes updated ({} files).", patchCodesChanged);
+				config->PatchCode.Reload();
+				logger->Format(LogCategory::General, "Patch codes updated ({} files).", patchCodesChanged);
 			} else {
-				m_logger->Log(LogCategory::General, "No updates to patch codes.");
+				logger->Log(LogCategory::General, "No updates to patch codes.");
 			}
 		} catch (const std::exception& e) {
-			m_logger->Format<LogLevel::Error>(LogCategory::General, "Patch code update check failed: {}", e.what());
+			logger->Format<LogLevel::Error>(LogCategory::General, "Patch code update check failed: {}", e.what());
 			if (error.empty())
 				error = e.what();
 		}
@@ -225,13 +165,19 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::CheckUpdatedOpcodes(bool s
 		if (!showResultMessageBox)
 			return;
 
-		if (!error.empty())
-			Dll::MessageBoxF(m_hWnd, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, error);
-		else if (opcodes == RemoteConfigUpdateResult::Changed || patchCodesChanged)
-			Dll::MessageBoxF(m_hWnd, MB_OK, m_config->Runtime.FormatStringRes(IDS_OPCODEUPDATE_OK_CHANGED));
-		else if (opcodes == RemoteConfigUpdateResult::NotFound)
-			Dll::MessageBoxF(m_hWnd, MB_OK, m_config->Runtime.FormatStringRes(IDS_OPCODEUPDATE_ERROR_404));
-		else
-			Dll::MessageBoxF(m_hWnd, MB_OK, m_config->Runtime.FormatStringRes(IDS_OPCODEUPDATE_OK_NOTCHANGED));
-	}));
+		std::lock_guard lock(lifetime->Mtx);
+		if (!lifetime->Window)
+			return;
+
+		lifetime->Window->RunOnUiThread([hWnd = lifetime->Window->Handle(), config, opcodes, patchCodesChanged, error = std::move(error)] {
+			if (!error.empty())
+				Dll::MessageBoxF(hWnd, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, error);
+			else if (opcodes == RemoteConfigUpdateResult::Changed || patchCodesChanged)
+				Dll::MessageBoxF(hWnd, MB_OK, config->Runtime.FormatStringRes(IDS_OPCODEUPDATE_OK_CHANGED));
+			else if (opcodes == RemoteConfigUpdateResult::NotFound)
+				Dll::MessageBoxF(hWnd, MB_OK, config->Runtime.FormatStringRes(IDS_OPCODEUPDATE_ERROR_404));
+			else
+				Dll::MessageBoxF(hWnd, MB_OK, config->Runtime.FormatStringRes(IDS_OPCODEUPDATE_OK_NOTCHANGED));
+		}, false);
+	}, Utils::Win32::LoadedModule::LoadMore(Dll::Module())));
 }

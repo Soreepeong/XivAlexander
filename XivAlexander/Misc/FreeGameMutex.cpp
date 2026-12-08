@@ -23,9 +23,7 @@ namespace {
 	};
 
 	enum class NtObjectInformationClass : ULONG {
-		ObjectBasicInformation [[maybe_unused]] = 0,
-		ObjectNameInformation [[maybe_unused]] = 1,
-		ObjectTypeInformation [[maybe_unused]] = 2,
+		ObjectNameInformation = 1,
 	};
 
 	struct SYSTEM_HANDLE {
@@ -64,8 +62,13 @@ namespace {
 		ACCESS_MASK GrantedAccess;
 	};
 
+	const Utils::Win32::LoadedModule& NtDllModule() {
+		static const Utils::Win32::LoadedModule s_ntdll(GetModuleHandleW(L"ntdll.dll"), false);
+		return s_ntdll;
+	}
+
 	std::optional<std::vector<LocalHandle>> EnumerateLocalHandlesFromProcess() {
-		const auto NtQueryInformationProcess = Utils::Win32::LoadedModule(GetModuleHandleW(L"ntdll.dll"), false)
+		static const auto pNtQueryInformationProcess = NtDllModule()
 			.GetProcAddress<NTSTATUS (NTAPI *)(
 				HANDLE ProcessHandle,
 				NtProcessInformationClass ProcessInformationClass,
@@ -73,13 +76,13 @@ namespace {
 				ULONG ProcessInformationLength,
 				PULONG ReturnLength
 			)>("NtQueryInformationProcess");
-		if (!NtQueryInformationProcess)
+		if (!pNtQueryInformationProcess)
 			return std::nullopt;
 
 		NTSTATUS status;
 		std::vector<char> buffer(0x10000);
 		ULONG returnLength = 0;
-		while ((status = NtQueryInformationProcess(GetCurrentProcess(), NtProcessInformationClass::ProcessHandleInformation, &buffer[0], static_cast<ULONG>(buffer.size()), &returnLength)) == STATUS_INFO_LENGTH_MISMATCH)
+		while ((status = pNtQueryInformationProcess(GetCurrentProcess(), NtProcessInformationClass::ProcessHandleInformation, buffer.data(), static_cast<ULONG>(buffer.size()), &returnLength)) == STATUS_INFO_LENGTH_MISMATCH)
 			buffer.resize(std::max<size_t>(buffer.size() * 2, returnLength + 0x1000));
 		if (!NtSuccess(status))
 			return std::nullopt;
@@ -94,7 +97,7 @@ namespace {
 	}
 
 	std::vector<LocalHandle> EnumerateLocalHandlesFromSystem() {
-		const auto NtQuerySystemInformation = Utils::Win32::LoadedModule(GetModuleHandleW(L"ntdll.dll"), false)
+		static const auto pNtQuerySystemInformation = NtDllModule()
 			.GetProcAddress<NTSTATUS(NTAPI *)(
 				NtSystemInformationClass SystemInformationClass,
 				PVOID SystemInformation,
@@ -102,15 +105,14 @@ namespace {
 				PULONG ReturnLength
 			)>("NtQuerySystemInformation");
 
-		if (!NtQuerySystemInformation)
+		if (!pNtQuerySystemInformation)
 			throw std::runtime_error("ntdll.dll!NtQuerySystemInformation = null");
 
 		NTSTATUS status;
 		std::vector<LocalHandle> result;
-		std::vector<char> handleInfoBuffer;
-		handleInfoBuffer.resize(0x10000);
+		std::vector<char> handleInfoBuffer(0x10000);
 
-		while ((status = NtQuerySystemInformation(NtSystemInformationClass::SystemHandleInformation, &handleInfoBuffer[0], static_cast<ULONG>(handleInfoBuffer.size()), nullptr)) == STATUS_INFO_LENGTH_MISMATCH)
+		while ((status = pNtQuerySystemInformation(NtSystemInformationClass::SystemHandleInformation, handleInfoBuffer.data(), static_cast<ULONG>(handleInfoBuffer.size()), nullptr)) == STATUS_INFO_LENGTH_MISMATCH)
 			handleInfoBuffer.resize(handleInfoBuffer.size() * 2);
 
 		if (!NtSuccess(status))
@@ -132,7 +134,7 @@ namespace {
 	}
 
 	std::wstring GetHandleObjectName(HANDLE hHandle) {
-		const auto NtQueryObject = Utils::Win32::LoadedModule(GetModuleHandleW(L"ntdll.dll"), false)
+		static const auto pNtQueryObject = NtDllModule()
 			.GetProcAddress<NTSTATUS(NTAPI *)(
 				HANDLE ObjectHandle,
 				NtObjectInformationClass ObjectInformationClass,
@@ -141,34 +143,30 @@ namespace {
 				PULONG ReturnLength
 			)>("NtQueryObject");
 
-		if (!NtQueryObject)
+		if (!pNtQueryObject)
 			throw std::runtime_error("ntdll.dll!NtQueryObject = null");
 
 		ULONG returnLength = 0;
-		if (NtSuccess(NtQueryObject(hHandle, NtObjectInformationClass::ObjectNameInformation, nullptr, 0, &returnLength)))
+		if (NtSuccess(pNtQueryObject(hHandle, NtObjectInformationClass::ObjectNameInformation, nullptr, 0, &returnLength)))
 			return L"";
 
-		std::vector<char> objectNameInfo;
-		objectNameInfo.resize(returnLength);
-		if (const auto status = NtQueryObject(hHandle, NtObjectInformationClass::ObjectNameInformation, &objectNameInfo[0], returnLength, NULL); !NtSuccess(status))
+		std::vector<char> objectNameInfo(returnLength);
+		if (const auto status = pNtQueryObject(hHandle, NtObjectInformationClass::ObjectNameInformation, objectNameInfo.data(), returnLength, NULL); !NtSuccess(status))
 			throw std::runtime_error(std::format("NtQueryObject({:p}, ObjectNameInformation) = {}", hHandle, status));
 
 		const auto pObjectName = reinterpret_cast<UNICODE_STRING*>(objectNameInfo.data());
-		if (pObjectName->Length)
-			return pObjectName->Buffer;
+		if (pObjectName->Length && pObjectName->Buffer)
+			return std::wstring(pObjectName->Buffer, pObjectName->Length / sizeof(wchar_t));
 		return L"";
 	}
 }
 
 void XivAlexander::Misc::FreeGameMutex::FreeGameMutex() {
-	// Create a mutex to figure out ObjectTypeNumber.
+	// Create a mutex to identify the kernel Mutex ObjectTypeNumber.
 	const Utils::Win32::Handle hMutexTemp(CreateMutexW(nullptr, false, nullptr),
 		Utils::Win32::Handle::Null,
 		"App::Misc::FreeGameMutex::FreeGameMutex/CreateMutexW");
 	const auto allHandles = EnumerateLocalHandles();
-
-	std::vector<char> objectNameInfo;
-	objectNameInfo.resize(0x1000);
 
 	ULONG mutexTypeNumber = 0x11;
 	for (const auto& handle : allHandles) {

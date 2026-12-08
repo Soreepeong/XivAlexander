@@ -6,8 +6,6 @@
 #include "Utils/Win32/Process.h"
 #include "Utils/Win32/Resource.h"
 
-HANDLE Utils::Win32::g_hDefaultHeap = nullptr;
-
 std::string Utils::Win32::FormatWindowsErrorMessage(unsigned int errorCode, int languageId) {
 	std::set<std::string> messages;
 	for (const auto langId : {
@@ -71,9 +69,9 @@ std::pair<std::string, std::string> Utils::Win32::FormatModuleVersionString(cons
 	buf.resize(GetFileVersionInfoSizeW(pathw.c_str(), &verHandle));
 	if (buf.empty())
 		throw Error("GetFileVersionInfoSizeW");
-	if (!GetFileVersionInfoW(pathw.c_str(), 0, static_cast<DWORD>(buf.size()), &buf[0]))
+	if (!GetFileVersionInfoW(pathw.c_str(), 0, static_cast<DWORD>(buf.size()), buf.data()))
 		throw Error("GetFileVersionInfoW");
-	return FormatModuleVersionString(&buf[0]);
+	return FormatModuleVersionString(buf.data());
 }
 
 std::pair<std::string, std::string> Utils::Win32::FormatModuleVersionString(HMODULE hModule) {
@@ -83,7 +81,7 @@ std::pair<std::string, std::string> Utils::Win32::FormatModuleVersionString(HMOD
 	const auto hVersionResource = GlobalResource(LoadResource(hModule, hDllVersion),
 		nullptr,
 		"FormatModuleVersionString: Failed to load version resource.");
-	const auto lpVersionInfo = LockResource(hVersionResource);  // no need to "UnlockResource"
+	const auto lpVersionInfo = LockResource(hVersionResource);
 	return FormatModuleVersionString(lpVersionInfo);
 }
 
@@ -95,9 +93,6 @@ bool Utils::Win32::EnableTokenPrivilege(HANDLE hToken, LPCTSTR Privilege, bool b
 
 	if (!LookupPrivilegeValue(nullptr, Privilege, &luid)) return false;
 
-	// 
-	// first pass.  get current privilege setting
-	// 
 	tp.PrivilegeCount = 1;
 	tp.Privileges[0].Luid = luid;
 	tp.Privileges[0].Attributes = 0;
@@ -113,9 +108,6 @@ bool Utils::Win32::EnableTokenPrivilege(HANDLE hToken, LPCTSTR Privilege, bool b
 
 	if (GetLastError() != ERROR_SUCCESS) return false;
 
-	// 
-	// second pass.  set privilege based on previous setting
-	// 
 	tpPrevious.PrivilegeCount = 1;
 	tpPrevious.Privileges[0].Luid = luid;
 
@@ -137,8 +129,8 @@ std::wstring Utils::Win32::TryGetThreadDescription(HANDLE hThread) {
 	if (!pfnGetThreadDescription) {
 		if (const auto hMod = LoadedModule(L"kernel32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32, false))
 			pfnGetThreadDescription = hMod.GetProcAddress<decltype(pfnGetThreadDescription)>("GetThreadDescription");
-		else if (const auto hMod = LoadedModule(L"KernelBase.dll", LOAD_LIBRARY_SEARCH_SYSTEM32, false))
-			pfnGetThreadDescription = hMod.GetProcAddress<decltype(pfnGetThreadDescription)>("GetThreadDescription");
+		else if (const auto hBase = LoadedModule(L"KernelBase.dll", LOAD_LIBRARY_SEARCH_SYSTEM32, false))
+			pfnGetThreadDescription = hBase.GetProcAddress<decltype(pfnGetThreadDescription)>("GetThreadDescription");
 	}
 
 	if (!pfnGetThreadDescription)
@@ -148,7 +140,8 @@ std::wstring Utils::Win32::TryGetThreadDescription(HANDLE hThread) {
 	if (const auto hr = pfnGetThreadDescription(hThread, &pName); FAILED(hr))
 		return std::format(L"(failed to read thread description: {})", Error(_com_error(hr)).what());
 
-	return pName;
+	const auto freeName = xivres::util::on_dtor([pName] { LocalFree(pName); });
+	return pName ? std::wstring(pName) : std::wstring();
 }
 
 void Utils::Win32::SetThreadDescription(HANDLE hThread, const std::wstring& description) {
@@ -157,8 +150,8 @@ void Utils::Win32::SetThreadDescription(HANDLE hThread, const std::wstring& desc
 	if (!pfnSetThreadDescription) {
 		if (const auto hMod = LoadedModule(L"kernel32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32, false))
 			pfnSetThreadDescription = hMod.GetProcAddress<decltype(pfnSetThreadDescription)>("SetThreadDescription");
-		else if (const auto hMod = LoadedModule(L"KernelBase.dll", LOAD_LIBRARY_SEARCH_SYSTEM32, false))
-			pfnSetThreadDescription = hMod.GetProcAddress<decltype(pfnSetThreadDescription)>("SetThreadDescription");
+		else if (const auto hBase = LoadedModule(L"KernelBase.dll", LOAD_LIBRARY_SEARCH_SYSTEM32, false))
+			pfnSetThreadDescription = hBase.GetProcAddress<decltype(pfnSetThreadDescription)>("SetThreadDescription");
 	}
 
 	if (pfnSetThreadDescription)
@@ -399,10 +392,36 @@ std::vector<DWORD> Utils::Win32::GetProcessList() {
 	DWORD cb = 0;
 	do {
 		res.resize(res.size() + 1024);
-		EnumProcesses(&res[0], static_cast<DWORD>(sizeof res[0] * res.size()), &cb);
-	} while (cb == sizeof res[0] * res.size());
-	res.resize(cb / sizeof res[0]);
+		EnumProcesses(res.data(), static_cast<DWORD>(sizeof(DWORD) * res.size()), &cb);
+	} while (cb == sizeof(DWORD) * res.size());
+	res.resize(cb / sizeof(DWORD));
 	return res;
+}
+
+bool Utils::Win32::CopyTextToClipboard(HWND hWnd, std::wstring_view text) {
+	const auto bytes = (text.size() + 1) * sizeof(wchar_t);
+	const auto hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+	if (!hMem)
+		return false;
+	if (const auto p = static_cast<wchar_t*>(GlobalLock(hMem))) {
+		std::wmemcpy(p, text.data(), text.size());
+		p[text.size()] = L'\0';
+		GlobalUnlock(hMem);
+	} else {
+		GlobalFree(hMem);
+		return false;
+	}
+	if (!OpenClipboard(hWnd)) {
+		GlobalFree(hMem);
+		return false;
+	}
+	const auto closeClipboard = xivres::util::on_dtor([] { CloseClipboard(); });
+	EmptyClipboard();
+	if (!SetClipboardData(CF_UNICODETEXT, hMem)) {
+		GlobalFree(hMem);
+		return false;
+	}
+	return true;
 }
 
 int Utils::Win32::Error::DefaultLanguageId = MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT);

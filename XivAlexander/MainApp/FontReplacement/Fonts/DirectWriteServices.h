@@ -28,20 +28,16 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 		[[nodiscard]] IDWriteTextAnalyzer& Analyzer() const { return *m_analyzer; }
 
-		// Weight, stretch and style families, as the newer overloads (which take a family model) don't make by default.
+		// Weight-stretch-style collection (unlike the newer family-model overloads).
 		[[nodiscard]] IDWriteFontCollection3& SystemCollection() const { return *m_systemFonts; }
 
 		[[nodiscard]] DirectWriteTextAnalyzer& TextAnalyzer() const { return *m_textAnalyzer; }
-
 		[[nodiscard]] DirectWriteGlyphRasterizer& DirectWrite() const { return *m_directWrite; }
-
 		[[nodiscard]] FreeTypeGlyphRasterizer& FreeType() const { return *m_freeType; }
 
-		// Game thread.
 		[[nodiscard]] SubpixelOrder GetSubpixelOrder() const { return m_directWrite->GetSubpixelOrder(); }
 		void SetSubpixelOrder(SubpixelOrder value);
 
-		// The closest match, simulated if the family lacks it.
 		bool TryFindFont(const FontChanger::Structs::LookupStruct& lookup, IDWriteFont3Ptr& match) const;
 	};
 }

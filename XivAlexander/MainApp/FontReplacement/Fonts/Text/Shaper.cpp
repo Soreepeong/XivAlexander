@@ -2,6 +2,7 @@
 #include "MainApp/FontReplacement/Fonts/Text/Shaper.h"
 
 #include <execution>
+#include <xivres/xivstring.h>
 
 #include "MainApp/FontReplacement/Fonts/Faces/IFaceSource.h"
 #include "MainApp/FontReplacement/Fonts/Faces/LoadedFontElement.h"
@@ -15,17 +16,24 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	constexpr uint8_t NewLineMacro = 0x10;
-	constexpr uint8_t BoldMacro = 0x19;
-	constexpr uint8_t ItalicMacro = 0x1A;
-
-	// A ligature's text elements share its advance evenly.
 	int Share(int advance, int parts, int part) {
 		return advance * (part + 1) / parts - advance * part / parts;
 	}
 }
 
-int FontReplacement::Shaper::ReadRun(const uint8_t* p, ItalicMode italic, bool decode, int& length) {
+int FontReplacement::Shaper::FindRunLength(const uint8_t* p, ItalicMode italic) {
+	auto length = 0;
+	ScanRun(p, italic, ScanMode::LengthOnly, length);
+	return length;
+}
+
+int FontReplacement::Shaper::DecodeRun(const uint8_t* p, ItalicMode italic, int& length) {
+	return ScanRun(p, italic, ScanMode::Decode, length);
+}
+
+int FontReplacement::Shaper::ScanRun(const uint8_t* p, ItalicMode italic, ScanMode mode, int& length) {
+	using PayloadType = xivres::xivstring::xivpayload_type;
+
 	auto& ctx = m_ctx;
 	auto count = 0;
 	auto i = 0;
@@ -35,48 +43,44 @@ int FontReplacement::Shaper::ReadRun(const uint8_t* p, ItalicMode italic, bool d
 		if (b == 0 || b == 0x0A || b == 0x0D)
 			break;
 
-		if (b == GameUtf8::Stx) {
-			// Bold is laid out with another sized font.
-			const auto macro = p[i + 1];
-			if (macro == NewLineMacro || macro == BoldMacro || (macro == ItalicMacro && italic == ItalicMode::Images))
+		if (b == static_cast<uint8_t>(xivres::xivstring::StartOfText)) {
+			const auto macro = static_cast<PayloadType>(p[i + 1]);
+			if (macro == PayloadType::NewLine || macro == PayloadType::Bold || (macro == PayloadType::Italic && italic == ItalicMode::Images))
 				break;
 			const auto total = GameUtf8::MacroLength(p + i);
 			if (total == 0 || i + total > ShapingContext::MaxRunBytes)
 				break;
 
-			// <italic>'s argument must be a plain integer (1 on, 0 off). Anything else ends the run.
-			if (macro == ItalicMacro) {
+			if (macro == PayloadType::Italic) {
 				int payload, n, on, onLength;
 				if (!GameUtf8::TryReadInteger(p + i + 2, payload, n) || !GameUtf8::TryReadInteger(p + i + 2 + n, on, onLength) || onLength != payload)
 					break;
 				inItalic = on != 0;
 			}
 
-			if (decode)
+			if (mode == ScanMode::Decode)
 				std::fill_n(ctx.ByteItalic.begin() + i, total, static_cast<uint8_t>(inItalic));
 			i += total;
 			continue;
 		}
 
-		// Stepped as the game does.
 		const auto charLength = GameUtf8::CharacterLength(p + i);
 		if (charLength == 0 || i + charLength > ShapingContext::MaxRunBytes)
 			break;
-		if (!decode) {
+		if (mode == ScanMode::LengthOnly) {
 			i += charLength;
 			continue;
 		}
 
 		std::fill_n(ctx.ByteItalic.begin() + i, charLength, static_cast<uint8_t>(inItalic));
 
-		// Control characters and broken sequences shape as a replacement character, which keeps them per character.
 		char32_t r = U'\xFFFD';
 		const auto valid = b >= 0x20 && GameUtf8::TryDecode(p + i, charLength, r);
 		if (!valid)
 			r = U'\xFFFD';
 		ctx.EnsureCapacity(count + 2);
 		ctx.TextToByte[count] = valid ? i : -1;
-		const auto units = static_cast<int>(xivres::util::unicode::encode(&ctx.Text[count], r));
+		const auto units = static_cast<int>(xivres::util::unicode::encode(ctx.Text.data() + count, r));
 		if (units == 2)
 			ctx.TextToByte[count + 1] = -1;
 		count += units;
@@ -152,7 +156,7 @@ void FontReplacement::Shaper::AssignSources(int count) {
 				const auto [rune, used] = *decoded;
 				const auto drawn = element->GetDrawnCodepoint(rune);
 				if (drawn != rune && xivres::util::unicode::encode<wchar_t>(nullptr, drawn) == static_cast<size_t>(used))
-					xivres::util::unicode::encode(&ctx.Text[u], drawn);
+					xivres::util::unicode::encode(ctx.Text.data() + u, drawn);
 				u += used;
 			}
 		}
@@ -171,7 +175,7 @@ float FontReplacement::Shaper::GetOwnWidth(IFaceSource& source, float px, std::s
 
 void FontReplacement::Shaper::AddMissing(int start, int end, float pen) {
 	auto& ctx = m_ctx;
-	const auto x = static_cast<int>(StdRound(pen));
+	const auto x = static_cast<int>(std::round(pen));
 	for (auto t = start; t < end;) {
 		const auto length = ctx.NextGrapheme(t, end);
 		ctx.Clusters.push_back({.X0 = x, .X1 = x, .TextStart = t, .TextEnd = t + length});
@@ -191,7 +195,6 @@ void FontReplacement::Shaper::Collect(int count, bool italicImages) {
 		while (end < count && ctx.TextSource[end] == source && (ctx.TextItalic[end] != 0) == inItalic)
 			end++;
 
-		// Text left to the game needs no scripts.
 		if (!source || !source->Element || !source->Element->Source()) {
 			AddMissing(start, end, pen);
 			start = end;
@@ -235,7 +238,6 @@ void FontReplacement::Shaper::CollectPiece(const std::optional<GlyphPick>& glyph
 			AddCluster(*glyphSource, source, px, shaped, position, realItalic, italicImages, pen);
 		position += shapedLength;
 
-		// The source lacks this grapheme.
 		if (position < end) {
 			const auto length = ctx.NextGrapheme(position, end);
 			AddMissing(position, position + length, pen);
@@ -252,12 +254,11 @@ void FontReplacement::Shaper::AddCluster(const GlyphPick& glyphSource, IFaceSour
 	const auto textStart = textOffset + shaped.TextStart;
 	const auto textEnd = textOffset + shaped.TextEnd;
 
-	// What shaping moved the glyphs by besides their own advances, towards the next cluster. Only monospacing replaces the advances, keeping that.
+	// Monospacing replaces base glyph advances while preserving inter-cluster kerning.
 	const auto& mono = element->Def().WrapModifiers.Monospacing;
 	const auto monospaced = mono.is_enabled();
 	auto kerning = monospaced ? source->GetScreenAdvance(px, {glyphs, shaped.Advances, offsets}) - GetOwnWidth(*source, px, glyphs, offsets) : 0.f;
 
-	// In a node's italics, shaped upright, a glyph of one character is drawn with its font's italic, if it has one.
 	if (italicImages && glyphs.size() == 1) {
 		if (const auto decoded = ctx.DecodeAt(textStart, textEnd); decoded && decoded->second == textEnd - textStart) {
 			if (const auto [italic, isReal] = source->GetItalic(); isReal) {
@@ -272,22 +273,21 @@ void FontReplacement::Shaper::AddCluster(const GlyphPick& glyphSource, IFaceSour
 	}
 
 	const auto width = source->GetScreenAdvance(px, {glyphs, shaped.Advances, offsets});
-	const auto rawAdvance = monospaced ? static_cast<int>(StdRound(width - kerning)) : 0;
+	const auto rawAdvance = monospaced ? static_cast<int>(std::round(width - kerning)) : 0;
 
-	// As in xivres's wrapping_fixed_size_font, a monospaced cluster that drops its kerning drops that of the cluster before it too.
 	if (monospaced && mono.DropKerning && rawAdvance > 0) {
 		kerning = 0;
 		if (!ctx.Clusters.empty()) {
 			auto& previous = ctx.Clusters.back();
 			if (previous.TextEnd == textStart && previous.Pick == glyphSource && previous.Kerning != 0) {
 				pen -= previous.Kerning;
-				previous.X1 = static_cast<int>(StdRound(pen));
+				previous.X1 = static_cast<int>(std::round(pen));
 				previous.Kerning = 0;
 			}
 		}
 	}
 
-	const auto x0 = StdRound(pen);
+	const auto x0 = std::round(pen);
 	FontReplacement::PlacedCluster cluster{
 		.Source = source,
 		.Px = px,
@@ -296,7 +296,7 @@ void FontReplacement::Shaper::AddCluster(const GlyphPick& glyphSource, IFaceSour
 		.Offsets = std::move(offsets),
 		.RawAdvance = rawAdvance,
 		.Kerning = kerning,
-		.Origin = StdRound((pen - x0) * ShapingContext::SubpixelSteps) / ShapingContext::SubpixelSteps,
+		.Origin = std::round((pen - x0) * ShapingContext::SubpixelSteps) / ShapingContext::SubpixelSteps,
 		.X0 = static_cast<int>(x0),
 		.TextStart = textStart,
 		.TextEnd = textEnd,
@@ -306,10 +306,10 @@ void FontReplacement::Shaper::AddCluster(const GlyphPick& glyphSource, IFaceSour
 
 	if (monospaced) {
 		pen = static_cast<float>(cluster.X0 + m_cells.GetRaster(*ctx.Sized, cluster).Advance) + kerning;
-		cluster.X1 = static_cast<int>(StdRound(pen));
+		cluster.X1 = static_cast<int>(std::round(pen));
 	} else {
 		const auto spacing = element->GetLetterSpacing(ctx.Sized->Px);
-		cluster.X1 = static_cast<int>(StdRound(pen + width)) + spacing;
+		cluster.X1 = static_cast<int>(std::round(pen + width)) + spacing;
 		pen += width + static_cast<float>(spacing);
 	}
 

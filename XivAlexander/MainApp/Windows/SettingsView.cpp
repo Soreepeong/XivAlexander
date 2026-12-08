@@ -1,9 +1,9 @@
 #include "pch.h"
+#include <cmath>
 #include "MainApp/Windows/SettingsView.h"
 #include "MainApp/Windows/ConfigWindow.h"
 #include "MainApp/Windows/ThemeColors.h"
 
-#include "Utils/StringUtils.h"
 #include "Utils/Win32/Resource.h"
 #include "Utils/Win32/TaskDialogBuilder.h"
 
@@ -25,12 +25,32 @@
 #include "resource.h"
 #include "XivAlexander.h"
 
+_COM_SMARTPTR_TYPEDEF(IDWriteFactory, __uuidof(IDWriteFactory));
+_COM_SMARTPTR_TYPEDEF(IDWriteFontCollection, __uuidof(IDWriteFontCollection));
+_COM_SMARTPTR_TYPEDEF(IDWriteFontFamily, __uuidof(IDWriteFontFamily));
+_COM_SMARTPTR_TYPEDEF(IDWriteFont, __uuidof(IDWriteFont));
+_COM_SMARTPTR_TYPEDEF(IDWriteGdiInterop, __uuidof(IDWriteGdiInterop));
+_COM_SMARTPTR_TYPEDEF(IDWriteLocalizedStrings, __uuidof(IDWriteLocalizedStrings));
+
 namespace {
 	constexpr auto PageClassName = L"XivAlexander::Window::SettingsView::Page";
 
-	// The tree/page divider, matching the line under the host's menu bar, centered in its wider grab area.
+	// Centered in its wider grab area, matching the line under the host's menu bar.
 	constexpr int DividerSize = 1;
 	constexpr int DividerGrabSize = 7;  // At 100% zoom.
+
+	constexpr int MenuPosRestart = 1;
+	constexpr int MenuPosNetwork = 2;
+	constexpr int MenuPosConfigure = 4;
+	constexpr int MenuPosHelp = 6;
+
+	enum FontScriptFlag : uint32_t {
+		ScriptNonCjk = 1u << 0,
+		ScriptHan = 1u << 1,
+		ScriptKana = 1u << 2,
+		ScriptHangul = 1u << 3,
+		ScriptGameSymbols = 1u << 4,
+	};
 
 	enum : UINT {
 		WmRefreshRows = WM_APP + 1,
@@ -45,9 +65,9 @@ namespace {
 		WmCrowdFixStatusChanged,
 	};
 
-	// The controls of the n-th row of the page have the IDs FirstRowControlId + n * ControlsPerRow + RowPart.
+	// Control IDs for row n are FirstRowControlId + n * ControlsPerRow + RowPart.
 	constexpr int FirstRowControlId = 1000;
-	constexpr int FirstTabControlId = 900;  // Of the buttons of the page's tabs, below its rows'.
+	constexpr int FirstTabControlId = 900;
 	constexpr int ControlsPerRow = 10;
 
 	enum RowPart : int {
@@ -63,7 +83,7 @@ namespace {
 		PartStatus,
 	};
 
-	// The tool of the tooltip shown while a "(?)" is clicked or focused; the others are the buttons, by their handles.
+	// Tracked click/focus tooltip tool ID. Hover tools use each button's HWND.
 	constexpr UINT_PTR TrackedHelpToolId = 1;
 
 	constexpr auto HelpMark = L"(?)";
@@ -73,45 +93,28 @@ namespace {
 
 	using Utils::Win32::GetWindowString;
 
-	std::wstring Trim(std::wstring s) {
-		const auto first = s.find_first_not_of(L" \t");
-		if (first == std::wstring::npos)
-			return {};
-		return s.substr(first, s.find_last_not_of(L" \t") - first + 1);
+	std::wstring Trim(std::wstring_view s) {
+		return xivres::util::trim(std::wstring(s));
 	}
 
-	// An item without text is a separator.
-	struct PopupMenuItem {
-		std::wstring Text;
-		std::function<void()> Action;
-		bool Enabled = true;
-		bool Default = false;
-		bool Checked = false;
-	};
-
-	void ShowPopupMenu(HWND hWnd, POINT ptScreen, const std::vector<PopupMenuItem>& items, UINT flags = TPM_RIGHTBUTTON) {
-		const auto hMenu = CreatePopupMenu();
-		const auto destroyMenu = xivres::util::on_dtor([hMenu] { DestroyMenu(hMenu); });
-		for (size_t i = 0; i < items.size(); ++i) {
-			if (items[i].Text.empty()) {
-				AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
-				continue;
-			}
-			AppendMenuW(hMenu, MF_STRING | (items[i].Enabled ? 0 : MF_GRAYED) | (items[i].Checked ? MF_CHECKED : 0), i + 1, items[i].Text.c_str());
-			if (items[i].Default)
-				SetMenuDefaultItem(hMenu, static_cast<UINT>(i + 1), FALSE);
-		}
-		const auto chosen = TrackPopupMenu(hMenu, TPM_RETURNCMD | flags, ptScreen.x, ptScreen.y, 0, hWnd, nullptr);
-		if (chosen > 0 && static_cast<size_t>(chosen) <= items.size() && items[chosen - 1].Action)
-			items[chosen - 1].Action();
+	std::string Trim(std::string_view s) {
+		return xivres::util::trim(std::string(s));
 	}
 
-	/// Drops the shortcut after the tab and the access key, whether marked in place ("&Enable") or after the text ("有効(&E)").
+	std::wstring Wide(std::string_view s) {
+		return xivres::util::unicode::convert<std::wstring>(s);
+	}
+
+	std::string Utf8(std::wstring_view s) {
+		return xivres::util::unicode::convert<std::string>(s);
+	}
+
+	// Drops the tab-separated shortcut and inline or trailing access key.
 	std::wstring CleanMenuText(std::wstring s) {
 		if (const auto tab = s.find(L'\t'); tab != std::wstring::npos)
 			s.resize(tab);
-		static const std::wregex TrailingAccessKey(LR"(\(&[^)]\))");
-		s = std::regex_replace(s, TrailingAccessKey, L"");
+		static const std::wregex s_trailingAccessKey(LR"(\(&[^)]\))");
+		s = std::regex_replace(s, s_trailingAccessKey, L"");
 
 		std::wstring res;
 		for (size_t i = 0; i < s.size(); ++i) {
@@ -122,10 +125,10 @@ namespace {
 			}
 			res += s[i];
 		}
-		return Trim(std::move(res));
+		return Trim(res);
 	}
 
-	/// Per-purpose client GUID so each purpose's dialogs remember their own last folder; FNV-1a of the name (two seeds), stable across builds.
+	// Stable per-purpose GUID via two-seed FNV-1a so each dialog remembers its own last folder.
 	GUID DialogGuid(std::string_view purpose) {
 		const auto hash = [purpose](uint64_t value) {
 			for (const auto c : std::string_view("XivAlexander.SettingsView.FileDialog."))
@@ -139,7 +142,7 @@ namespace {
 		GUID guid{
 			.Data1 = static_cast<uint32_t>(high >> 32),
 			.Data2 = static_cast<uint16_t>(high >> 16),
-			// RFC 9562 version 8 (custom) and variant bits, so it can't be taken for another kind of GUID.
+			// RFC 9562 version 8 (custom) and variant bits.
 			.Data3 = static_cast<uint16_t>((high & 0x0FFF) | 0x8000),
 		};
 		for (size_t i = 0; i < 8; ++i)
@@ -155,7 +158,6 @@ namespace {
 		Preset,
 	};
 
-	/// purpose keys the dialog's remembered last folder (DialogGuid).
 	std::optional<std::filesystem::path> PickPath(HWND hOwner, const std::filesystem::path& initial, PickKind kind, std::string_view purpose) {
 		try {
 			IFileOpenDialogPtr pDialog;
@@ -179,7 +181,7 @@ namespace {
 			}
 			if (!initial.empty() && is_directory(initial)) {
 				IShellItemPtr pFolder;
-				// The presets' folder is only where it starts the first time; after that, where one was last picked from.
+				// SetDefaultFolder only applies on first open, letting Preset dialogs remember their last folder.
 				if (SUCCEEDED(SHCreateItemFromParsingName(initial.c_str(), nullptr, IID_PPV_ARGS(&pFolder)))) {
 					if (kind == PickKind::Preset)
 						pDialog->SetDefaultFolder(pFolder);
@@ -221,7 +223,7 @@ namespace {
 		}
 	}
 
-	/// With the file type's "edit" verb; .json usually has none, so then with what opens it (or "Open with").
+	// Try the "edit" verb first, then fall back to the default verb for types like .json.
 	void EditFile(HWND hOwner, const std::filesystem::path& path) {
 		std::error_code ec;
 		if (!is_regular_file(path, ec)) {
@@ -268,6 +270,8 @@ namespace {
 		T value;
 		if constexpr (std::is_floating_point_v<T>) {
 			value = static_cast<T>(std::wcstod(s.c_str(), &end));
+			if (!std::isfinite(value))
+				return std::nullopt;
 		} else if constexpr (std::is_signed_v<T>) {
 			const auto v = std::wcstoll(s.c_str(), &end, 10);
 			if (v < std::numeric_limits<T>::min() || v > std::numeric_limits<T>::max())
@@ -288,24 +292,7 @@ namespace {
 
 	template<typename T>
 	std::wstring EnumName(T value) {
-		return xivres::util::unicode::convert<std::wstring>(nlohmann::json(value).get<std::string>());
-	}
-}
-
-_COM_SMARTPTR_TYPEDEF(IDWriteFactory, __uuidof(IDWriteFactory));
-_COM_SMARTPTR_TYPEDEF(IDWriteFontCollection, __uuidof(IDWriteFontCollection));
-_COM_SMARTPTR_TYPEDEF(IDWriteFontFamily, __uuidof(IDWriteFontFamily));
-_COM_SMARTPTR_TYPEDEF(IDWriteFont, __uuidof(IDWriteFont));
-_COM_SMARTPTR_TYPEDEF(IDWriteGdiInterop, __uuidof(IDWriteGdiInterop));
-_COM_SMARTPTR_TYPEDEF(IDWriteLocalizedStrings, __uuidof(IDWriteLocalizedStrings));
-
-namespace {
-	std::wstring Wide(const std::string& s) {
-		return xivres::util::unicode::convert<std::wstring>(s);
-	}
-
-	std::string Utf8(const std::wstring& s) {
-		return xivres::util::unicode::convert<std::string>(s);
+		return Wide(nlohmann::json(value).get<std::string>());
 	}
 
 	bool IsValidRegex(const std::string& pattern) {
@@ -326,7 +313,7 @@ namespace {
 		item = std::move(values);
 	}
 
-	/// Moves to before the element currently at index to, as GridView::Source::MoveRow.
+	// Moves element at `from` to before index `to` (matching GridView::Source::MoveRow).
 	template<typename T>
 	void MoveWithin(std::vector<T>& values, size_t from, size_t to) {
 		auto value = std::move(values[from]);
@@ -408,11 +395,11 @@ namespace {
 		};
 	}
 
-	/// Add (picked with the dialog; purpose as PickPath's), Remove, and Show in Explorer.
 	ActionButtons ToggledPathButtons(const XivAlexander::RuntimeConfigRepository& rt, HWND hOwner, ToggledPathList& item, XivAlexander::Apps::MainApp::Window::GridView& grid,
-		UINT addLabelId, PickKind kind, std::string purpose, std::function<void(size_t)> openRow) {
+		UINT addLabelId, PickKind kind, std::string purpose, std::function<void(size_t)> openRow, std::function<xivres::util::on_dtor()> deferRebuild) {
 		return {
-			{rt.GetStringRes(addLabelId), [hOwner, &item, &grid, kind, purpose = std::move(purpose)] {
+			{rt.GetStringRes(addLabelId), [hOwner, &item, &grid, kind, purpose = std::move(purpose), deferRebuild = std::move(deferRebuild)] {
+				const auto defer = deferRebuild();
 				if (const auto path = PickPath(hOwner, {}, kind, purpose)) {
 					auto values = item.Value();
 					values.push_back({.Path = *path});
@@ -429,21 +416,21 @@ namespace {
 		};
 	}
 
-	// DirectWrite's weight, stretch, and style values, with their names; the number leads, as it is what is read back.
-	const std::vector<std::pair<int, UINT>> FontWeights{
+	// DirectWrite weight, stretch, and style values. Leading numbers are parsed back on edit.
+	constexpr std::array<std::pair<int, UINT>, 11> FontWeights{{
 		{100, IDS_SETTINGS_FONT_WEIGHT_100}, {200, IDS_SETTINGS_FONT_WEIGHT_200}, {300, IDS_SETTINGS_FONT_WEIGHT_300}, {350, IDS_SETTINGS_FONT_WEIGHT_350},
 		{400, IDS_SETTINGS_FONT_WEIGHT_400}, {500, IDS_SETTINGS_FONT_WEIGHT_500}, {600, IDS_SETTINGS_FONT_WEIGHT_600}, {700, IDS_SETTINGS_FONT_WEIGHT_700},
 		{800, IDS_SETTINGS_FONT_WEIGHT_800}, {900, IDS_SETTINGS_FONT_WEIGHT_900}, {950, IDS_SETTINGS_FONT_WEIGHT_950},
-	};
-	const std::vector<std::pair<int, UINT>> FontStretches{
+	}};
+	constexpr std::array<std::pair<int, UINT>, 9> FontStretches{{
 		{1, IDS_SETTINGS_FONT_STRETCH_1}, {2, IDS_SETTINGS_FONT_STRETCH_2}, {3, IDS_SETTINGS_FONT_STRETCH_3}, {4, IDS_SETTINGS_FONT_STRETCH_4}, {5, IDS_SETTINGS_FONT_STRETCH_5},
 		{6, IDS_SETTINGS_FONT_STRETCH_6}, {7, IDS_SETTINGS_FONT_STRETCH_7}, {8, IDS_SETTINGS_FONT_STRETCH_8}, {9, IDS_SETTINGS_FONT_STRETCH_9},
-	};
-	const std::vector<std::pair<int, UINT>> FontStyles{
+	}};
+	constexpr std::array<std::pair<int, UINT>, 3> FontStyles{{
 		{0, IDS_SETTINGS_FONT_STYLE_NORMAL}, {1, IDS_SETTINGS_FONT_STYLE_OBLIQUE}, {2, IDS_SETTINGS_FONT_STYLE_ITALIC},
-	};
+	}};
 
-	std::wstring NamedValue(const XivAlexander::RuntimeConfigRepository& rt, const std::vector<std::pair<int, UINT>>& names, int value) {
+	std::wstring NamedValue(const XivAlexander::RuntimeConfigRepository& rt, std::span<const std::pair<int, UINT>> names, int value) {
 		for (const auto& [v, name] : names) {
 			if (v == value)
 				return std::format(L"{} {}", v, rt.GetStringRes(name));
@@ -451,7 +438,13 @@ namespace {
 		return std::format(L"{}", value);
 	}
 
-	// A press on the tree's empty area below its items moves the window, as the title bar would.
+	std::vector<std::wstring> NamedValues(const XivAlexander::RuntimeConfigRepository& rt, std::span<const std::pair<int, UINT>> names) {
+		std::vector<std::wstring> res;
+		for (const auto& [v, name] : names)
+			res.emplace_back(std::format(L"{} {}", v, rt.GetStringRes(name)));
+		return res;
+	}
+
 	constexpr UINT_PTR TreeSubclassId = 2;
 	LRESULT CALLBACK TreeSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
 		if (uMsg == WM_LBUTTONDOWN || uMsg == WM_LBUTTONDBLCLK) {
@@ -468,7 +461,7 @@ namespace {
 		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
 	}
 
-	// The tree's label edit box takes Enter and Esc, which the dialog would otherwise take first as OK and Cancel.
+	// Keep Enter and Esc from being handled by the dialog loop while renaming a tree node.
 	constexpr UINT_PTR LabelEditSubclassId = 1;
 	LRESULT CALLBACK LabelEditSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
 		if (uMsg == WM_GETDLGCODE)
@@ -478,7 +471,7 @@ namespace {
 		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
 	}
 
-	// Enter commits by leaving the box (EN_KILLFOCUS commits it); Escape empties it first, which cancels.
+	// Enter commits via EN_KILLFOCUS. Escape clears the box first to cancel.
 	constexpr UINT_PTR SessionRenameSubclassId = 2;
 	LRESULT CALLBACK SessionRenameSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
 		switch (uMsg) {
@@ -515,31 +508,140 @@ namespace {
 		return res;
 	}
 
-	std::vector<std::wstring> NamedValues(const XivAlexander::RuntimeConfigRepository& rt, const std::vector<std::pair<int, UINT>>& names) {
-		std::vector<std::wstring> res;
-		for (const auto& [v, name] : names)
-			res.emplace_back(std::format(L"{} {}", v, rt.GetStringRes(name)));
+	std::shared_ptr<XivAlexander::Apps::MainApp::Features::Modding::NestedTtmp> FindTtmpNode(
+		const std::shared_ptr<XivAlexander::Apps::MainApp::Features::Modding::NestedTtmp>& parent,
+		const std::filesystem::path& path) {
+		if (!parent || !parent->Children)
+			return nullptr;
+		for (const auto& child : *parent->Children) {
+			if (child->Path == path)
+				return child;
+			if (child->IsGroup()) {
+				if (auto found = FindTtmpNode(child, path))
+					return found;
+			}
+		}
+		return nullptr;
+	}
+
+	bool LessIgnoreCase(std::wstring_view l, std::wstring_view r) {
+		return CompareStringOrdinal(l.data(), static_cast<int>(l.size()), r.data(), static_cast<int>(r.size()), TRUE) == CSTR_LESS_THAN;
+	}
+
+	std::wstring_view LanguageSubtag(std::wstring_view locale) {
+		return locale.substr(0, locale.find(L'-'));
+	}
+
+	enum class ChineseScriptKind {
+		None,
+		Simplified,
+		Traditional,
+	};
+
+	ChineseScriptKind ChineseScript(std::wstring_view locale) {
+		if (!Utils::EqualsI(LanguageSubtag(locale), L"zh"))
+			return ChineseScriptKind::None;
+		for (size_t pos = locale.find(L'-'); pos != std::wstring_view::npos;) {
+			const auto next = locale.find(L'-', pos + 1);
+			const auto subtag = locale.substr(pos + 1, next == std::wstring_view::npos ? std::wstring_view::npos : next - pos - 1);
+			if (Utils::EqualsI(subtag, L"Hans") || Utils::EqualsI(subtag, L"CN") || Utils::EqualsI(subtag, L"SG"))
+				return ChineseScriptKind::Simplified;
+			if (Utils::EqualsI(subtag, L"Hant") || Utils::EqualsI(subtag, L"TW") || Utils::EqualsI(subtag, L"HK") || Utils::EqualsI(subtag, L"MO"))
+				return ChineseScriptKind::Traditional;
+			pos = next;
+		}
+		return ChineseScriptKind::None;
+	}
+
+	std::wstring GetLocalizedString(IDWriteLocalizedStrings* strings, UINT32 index) {
+		UINT32 length = 0;
+		if (FAILED(strings->GetStringLength(index, &length)))
+			return {};
+		std::wstring res(static_cast<size_t>(length) + 1, L'\0');
+		if (FAILED(strings->GetString(index, res.data(), length + 1)))
+			return {};
+		res.resize(length);
 		return res;
 	}
+
+	template<typename TPreferences>
+	std::wstring GetPreferredLocalizedString(IDWriteLocalizedStrings* strings, const TPreferences& preferences) {
+		const auto count = strings->GetCount();
+		if (!count)
+			return {};
+
+		std::vector<std::wstring> locales(count);
+		for (UINT32 i = 0; i < count; ++i) {
+			UINT32 length = 0;
+			if (FAILED(strings->GetLocaleNameLength(i, &length)))
+				continue;
+			locales[i].resize(static_cast<size_t>(length) + 1);
+			if (FAILED(strings->GetLocaleName(i, locales[i].data(), length + 1)))
+				locales[i].clear();
+			else
+				locales[i].resize(length);
+		}
+
+		const auto pick = [&]() -> UINT32 {
+			for (const std::wstring_view preference : preferences) {
+				UINT32 index = 0;
+				BOOL exists = FALSE;
+				if (SUCCEEDED(strings->FindLocaleName(std::wstring(preference).c_str(), &index, &exists)) && exists)
+					return index;
+
+				const auto language = LanguageSubtag(preference);
+				const auto script = ChineseScript(preference);
+				const auto sameScript = [script](std::wstring_view locale) {
+					const auto other = ChineseScript(locale);
+					return script == ChineseScriptKind::None || other == ChineseScriptKind::None || script == other;
+				};
+				for (UINT32 i = 0; i < count; ++i) {
+					if (Utils::EqualsI(locales[i], language))
+						return i;
+				}
+				for (UINT32 i = 0; i < count; ++i) {
+					if (Utils::EqualsI(LanguageSubtag(locales[i]), language) && sameScript(locales[i]))
+						return i;
+				}
+			}
+			for (UINT32 i = 0; i < count; ++i) {
+				if (Utils::EqualsI(LanguageSubtag(locales[i]), L"en"))
+					return i;
+			}
+			return 0;
+		};
+		return GetLocalizedString(strings, pick());
+	}
+
+	constexpr std::array<std::wstring_view, 1> EnglishLocale{L"en-US"};
 }
+
+// An item without text is a separator.
+struct XivAlexander::Apps::MainApp::Window::SettingsView::PopupMenuItem {
+	std::wstring Text;
+	std::function<void()> Action;
+	bool Enabled = true;
+	bool Default = false;
+	bool Checked = false;
+};
 
 struct XivAlexander::Apps::MainApp::Window::SettingsView::Row {
 	enum class RowType {
-		Unsupported,  // Edited in the runtime configuration editor.
+		Unsupported,
 		Check,
 		Edit,
 		Combo,
-		ComboEdit,  // Choices, or a value typed in.
+		ComboEdit,
 		PathEdit,
 		PathList,
-		Heading,  // Of an inline group; no item.
-		Note,  // Text only; no item.
-		Action,  // Buttons; no item.
-		Value,  // A label and a value shown; no item.
-		Grid,  // A grid of a list; no item.
-		RichText,  // Text that can be selected, with its links followed, shortened unless expanded; no item.
-		Tabs,  // Buttons choosing which of the rows after it are shown; no item.
-		Slider,  // A slider, and the number it sets; no item.
+		Heading,
+		Note,
+		Action,
+		Value,
+		Grid,
+		RichText,
+		Tabs,
+		Slider,
 	};
 
 	ConfigItemBase* Item{};
@@ -554,34 +656,29 @@ struct XivAlexander::Apps::MainApp::Window::SettingsView::Row {
 	HWND Button3{};
 	HWND Button4{};
 	HWND Description{};
-	HWND Secondary{};  // The number of a slider.
-	HWND Help{};  // A "(?)" after the label, drawn as a link; its text is the tooltip's, so that screen readers read it.
-	HWND Status{};  // Of a check row: ItemInfo::Status.
+	HWND Secondary{};  // Slider numeric edit or inline session rename edit.
+	HWND Help{};  // Owner-drawn "(?)" button storing tooltip text for screen readers.
+	HWND Status{};
 	std::function<std::wstring()> GetStatus;
 
 	std::unique_ptr<XivAlexander::Apps::MainApp::Window::GridView> Grid;
-	int Height = 0;  // Of a grid, at 100% zoom.
-	int FlowGroup = 0;  // Of a check row without a description: side by side with the rows before it of the same group.
-	// Edit/combo rows without a description share a line per group: labels fit their text, controls are LineWidth (100% zoom), the last takes the rest.
-	int LineGroup = 0;
-	int LineWidth = 0;
-	bool BesideCheck = false;  // Of an edit row: on the line of the check row before it, its label the unit after it.
-	bool CommitOnChange = false;  // Of an edit row: as it is typed into, rather than when left.
-	bool Bold = false;  // Of a check row that is a group's heading.
-	bool Expanded = false;  // Of a rich text row: all of it shown.
-	bool LinkButton = false;  // Button1 is drawn as a link.
-	std::function<void(POINT ptScreen)> ContextMenu;  // A right click on the control.
+	int Height = 0;  // Grid height at 100% zoom.
+	int FlowGroup = 0;
+	bool BesideCheck = false;
+	bool CommitOnChange = false;
+	bool Bold = false;
+	bool Expanded = false;
+	bool LinkButton = false;
+	std::function<void(POINT ptScreen)> ContextMenu;
 
-	std::vector<HWND> Tabs;  // Of a tabs row: its buttons,
-	int ActiveTab = 0;  // and which is chosen.
-	const Row* TabOwner{};  // Of a row in a tab: the tabs row,
-	int TabIndex = -1;  // and its tab.
+	std::vector<HWND> Tabs;
+	int ActiveTab = 0;
+	const Row* TabOwner{};
+	int TabIndex = -1;
 
 	std::function<void()> Refresh;
 	std::function<void()> Commit;
-	// Of a slider applied when let go: shows where it is being dragged to, instead of applying it.
 	std::function<void()> Preview;
-	// Takes the RowPart clicked.
 	std::function<void(int)> Click;
 };
 
@@ -596,8 +693,6 @@ namespace {
 		row.Click = [&row, item](int part) {
 			if (part == PartControl)
 				*item = Button_GetCheck(row.Control) == BST_CHECKED;
-			else if (part == PartLabel)
-				item->Toggle();
 		};
 		return true;
 	}
@@ -617,7 +712,6 @@ namespace {
 		return true;
 	}
 
-	/// Opcodes: shown in hex as the opcode configuration has them; read in any base wcstoul accepts.
 	template<typename TRow>
 	bool BindHex16(TRow& row) {
 		const auto item = dynamic_cast<XivAlexander::ConfigItem<uint16_t>*>(row.Item);
@@ -642,16 +736,16 @@ namespace {
 		if (!item)
 			return false;
 		row.Type = TRow::RowType::Edit;
-		row.Refresh = [&row, item] { SetWindowTextW(row.Control, xivres::util::unicode::convert<std::wstring>(item->Value()).c_str()); };
+		row.Refresh = [&row, item] { SetWindowTextW(row.Control, Wide(item->Value()).c_str()); };
 		row.Commit = [&row, item] {
-			*item = xivres::util::unicode::convert<std::string>(GetWindowString(row.Control));
+			*item = Utf8(GetWindowString(row.Control));
 			row.Refresh();
 		};
 		return true;
 	}
 
 	template<typename TRow>
-	bool BindPath(TRow& row) {
+	bool BindPath(TRow& row, std::function<xivres::util::on_dtor()> deferRebuild) {
 		const auto item = dynamic_cast<XivAlexander::ConfigItem<std::filesystem::path>*>(row.Item);
 		if (!item)
 			return false;
@@ -661,9 +755,10 @@ namespace {
 			*item = std::filesystem::path(Trim(GetWindowString(row.Control)));
 			row.Refresh();
 		};
-		row.Click = [&row, item](int part) {
+		row.Click = [&row, item, deferRebuild = std::move(deferRebuild)](int part) {
 			if (part != PartButton1)
 				return;
+			const auto defer = deferRebuild();
 			if (const auto path = PickPath(GetAncestor(row.Control, GA_ROOT), item->Value(), PickKind::Folder, std::format("Path.{}", item->Name)))
 				*item = *path;
 		};
@@ -671,7 +766,7 @@ namespace {
 	}
 
 	template<typename TRow>
-	bool BindPathList(TRow& row) {
+	bool BindPathList(TRow& row, std::function<xivres::util::on_dtor()> deferRebuild) {
 		const auto item = dynamic_cast<XivAlexander::ConfigItem<std::vector<std::filesystem::path>>*>(row.Item);
 		if (!item)
 			return false;
@@ -683,14 +778,15 @@ namespace {
 				ListBox_AddString(row.Control, path.c_str());
 			ListBox_SetCurSel(row.Control, std::min(selected, ListBox_GetCount(row.Control) - 1));
 		};
-		row.Click = [&row, item](int part) {
+		row.Click = [&row, item, deferRebuild = std::move(deferRebuild)](int part) {
 			const auto selected = ListBox_GetCurSel(row.Control);
 			const auto hasSelection = selected >= 0 && static_cast<size_t>(selected) < item->Value().size();
 			if (part == PartButton1) {
-				// The chain-loaded DLLs share where they are picked from.
+				// Chain-loaded DLLs share one remembered dialog folder.
 				using FileKind = decltype(row.PickFiles);
 				const auto purpose = row.PickFiles == FileKind::Dll ? std::string("ChainLoadDll") : std::format("PathList.{}", item->Name);
-				const auto kind = row.PickFiles == FileKind::Dll ? PickKind::Dll : row.PickFiles == FileKind::Json ? PickKind::Json : PickKind::Folder;
+				const auto kind = row.PickFiles == FileKind::Dll ? PickKind::Dll : PickKind::Folder;
+				const auto defer = deferRebuild();
 				if (const auto path = PickPath(GetAncestor(row.Control, GA_ROOT), {}, kind, purpose)) {
 					auto paths = item->Value();
 					paths.push_back(*path);
@@ -703,7 +799,6 @@ namespace {
 				paths.erase(paths.begin() + selected);
 				*item = std::move(paths);
 			} else if (part == PartControl) {
-				// Double-clicked.
 				if (hasSelection)
 					OpenInExplorer(GetAncestor(row.Control, GA_ROOT), item->Value()[selected]);
 			}
@@ -737,7 +832,6 @@ namespace {
 			row.Refresh();
 		};
 		row.Click = [&row, item, choices](int part) {
-			// A choice was picked from the list.
 			if (part != PartControl)
 				return;
 			if (const auto selected = ComboBox_GetCurSel(row.Control); selected >= 0 && static_cast<size_t>(selected) < choices->size())
@@ -773,10 +867,8 @@ namespace {
 			res.emplace_back(v, EnumName(v));
 		return res;
 	}
-}
 
-namespace {
-	/// The edit of an editable combo box is its child.
+	// An editable combo box's input is its child edit control.
 	template<typename TRow>
 	bool IsTypingInto(const TRow& row, HWND hFocus) {
 		switch (row.Type) {
@@ -787,6 +879,8 @@ namespace {
 				return hFocus && (hFocus == row.Control || GetParent(hFocus) == row.Control);
 			case TRow::RowType::Slider:
 				return hFocus && hFocus == row.Secondary;
+			case TRow::RowType::Grid:
+				return row.Grid && row.Grid->IsEditing();
 			default:
 				return false;
 		}
@@ -814,20 +908,32 @@ XivAlexander::Apps::MainApp::Window::SettingsView::SettingsView(App& app, HWND h
 		if (!RegisterClassExW(&wcex) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
 			throw Utils::Win32::Error("RegisterClassExW");
 	};
-	registerClass(ContainerClassName, [](HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-		if (const auto self = reinterpret_cast<SettingsView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)))
-			return self->ContainerProc(hwnd, uMsg, wParam, lParam);
-		return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+	registerClass(ContainerClassName, [](HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+		if (const auto self = reinterpret_cast<SettingsView*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
+			const auto res = self->ContainerProc(hWnd, uMsg, wParam, lParam);
+			if (uMsg == WM_NCDESTROY)
+				SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
+			return res;
+		}
+		return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 	});
-	registerClass(PageClassName, [](HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-		if (const auto self = reinterpret_cast<SettingsView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)))
-			return self->PageProc(hwnd, uMsg, wParam, lParam);
-		return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+	registerClass(PageClassName, [](HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+		if (const auto self = reinterpret_cast<SettingsView*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
+			const auto res = self->PageProc(hWnd, uMsg, wParam, lParam);
+			if (uMsg == WM_NCDESTROY)
+				SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
+			return res;
+		}
+		return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 	});
-	registerClass(StatusClassName, [](HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-		if (const auto self = reinterpret_cast<SettingsView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)))
-			return self->StatusProc(hwnd, uMsg, wParam, lParam);
-		return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+	registerClass(StatusClassName, [](HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+		if (const auto self = reinterpret_cast<SettingsView*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
+			const auto res = self->StatusProc(hWnd, uMsg, wParam, lParam);
+			if (uMsg == WM_NCDESTROY)
+				SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
+			return res;
+		}
+		return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 	});
 
 	const auto create = [this](HWND hParent, DWORD exStyle, LPCWSTR className, DWORD style) {
@@ -849,7 +955,6 @@ XivAlexander::Apps::MainApp::Window::SettingsView::SettingsView(App& app, HWND h
 	m_hStatus = create(m_hWnd, 0, StatusClassName, WS_VISIBLE);
 	SetWindowLongPtrW(m_hStatus, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
 
-	// Owned by the page, which it goes with.
 	m_hTooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
 		CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, m_hPage, nullptr, Dll::Module(), nullptr);
 	if (m_hTooltip) {
@@ -858,16 +963,14 @@ XivAlexander::Apps::MainApp::Window::SettingsView::SettingsView(App& app, HWND h
 		SendMessageW(m_hTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
 	}
 
-	// The labels of version-sensitive items are marked while those features are off for this session.
 	m_cleanup += m_config->Runtime.OnVersionSensitiveFeaturesAllowedChange([this] { PostMessageW(m_hWnd, WmRebuildPage, 0, 0); });
 
-	// The latency helper reporting cooldowns comes and goes with its setting; listen again after the app has made or removed it.
+	// Re-subscribe when the timing handler is recreated.
 	m_cleanup += m_config->Runtime.NetworkTiming.Enabled.AddAndCallOnChange([this] { PostMessageW(m_hWnd, WmListenToCooldowns, 0, 0); });
 
-	// So does CrowdFix, whose statuses the page shows: listened to while they are shown (ListenToCrowdFix).
+	// Re-subscribe when CrowdFix is recreated.
 	m_cleanup += m_config->Runtime.CrowdFix.Enabled.OnChange([this] { PostMessageW(m_hWnd, WmListenToCrowdFix, 0, 0); });
 
-	// The ModPacks are loaded on another thread after this, and their folders go in the tree.
 	m_cleanup += m_app.GetResourceOverrider().OnVirtualSqPacksInitialized([this] { PostMessageW(m_hWnd, WmTtmpSetsChanged, 0, 0); });
 	ListenToTtmps();
 
@@ -885,11 +988,72 @@ struct XivAlexander::Apps::MainApp::Window::SettingsView::GameDirectoryDetection
 	};
 
 	std::mutex Mutex;
-	HWND Owner{};  // Cleared when the view goes.
-	std::map<std::filesystem::path, std::optional<Result>> Results;  // Empty while being detected.
+	std::condition_variable Cv;
+	HWND Owner{};
+	bool Stopping = false;
+	std::deque<std::filesystem::path> Pending;
+	std::map<std::filesystem::path, std::optional<Result>> Results;
+	Utils::Win32::Thread Worker;
+
+	~GameDirectoryDetection() {
+		Stop();
+	}
+
+	void Enqueue(const std::filesystem::path& path) {
+		{
+			const auto lock = std::scoped_lock(Mutex);
+			if (Stopping || Results.contains(path))
+				return;
+			Results.emplace(path, std::nullopt);
+			Pending.push_back(path);
+			if (!Worker) {
+				Worker = Utils::Win32::Thread(L"SettingsView::GameDirectoryDetection", [this] {
+					Run();
+				});
+			}
+		}
+		Cv.notify_one();
+	}
+
+	void Stop() {
+		Utils::Win32::Thread worker;
+		{
+			const auto lock = std::scoped_lock(Mutex);
+			Owner = nullptr;
+			Stopping = true;
+			Pending.clear();
+			worker = std::move(Worker);
+		}
+		Cv.notify_all();
+		if (worker) {
+			try {
+				worker.Wait();
+			} catch (...) {
+			}
+		}
+	}
+
+	void Run() {
+		for (;;) {
+			std::filesystem::path path;
+			{
+				auto lock = std::unique_lock(Mutex);
+				Cv.wait(lock, [this] { return Stopping || !Pending.empty(); });
+				if (Stopping)
+					return;
+				path = std::move(Pending.front());
+				Pending.pop_front();
+			}
+			auto result = Detect(path);
+			const auto lock = std::scoped_lock(Mutex);
+			Results[path] = std::move(result);
+			if (Owner && !Stopping)
+				PostMessageW(Owner, WmRefreshRows, 0, 0);
+		}
+	}
 
 	static Result Detect(const std::filesystem::path& gameDir) {
-		// The folder holding sqpack and ffxivgame.ver, as the text merger reads it; GetGameReleaseInfo would also look in its parents.
+		// Require sqpack and ffxivgame.ver in gameDir itself, since GetGameReleaseInfo also walks parents.
 		std::error_code ec;
 		if (!exists(gameDir / L"sqpack" / L"ffxiv" / L"0a0000.win32.index", ec) || !exists(gameDir / L"ffxivgame.ver", ec))
 			return {};
@@ -897,7 +1061,7 @@ struct XivAlexander::Apps::MainApp::Window::SettingsView::GameDirectoryDetection
 			auto info = Misc::GameInstallationDetector::GetGameReleaseInfo(gameDir);
 			if (!equivalent(info.GamePath(), gameDir, ec))
 				return {};
-			return {true, info.Region, std::move(info.CountryCode), xivres::util::trim(info.GameVersion)};
+			return {true, info.Region, std::move(info.CountryCode), Trim(info.GameVersion)};
 		} catch (const std::exception&) {
 			return {};
 		}
@@ -905,23 +1069,31 @@ struct XivAlexander::Apps::MainApp::Window::SettingsView::GameDirectoryDetection
 };
 
 XivAlexander::Apps::MainApp::Window::SettingsView::~SettingsView() {
-	if (m_gameDirectories) {
-		const auto lock = std::scoped_lock(m_gameDirectories->Mutex);
-		m_gameDirectories->Owner = nullptr;
-	}
+	m_alive.reset();
+	m_cooldownListener.clear();
+	m_crowdFixListener.clear();
 	m_rowCleanup.clear();
 	m_cleanup.clear();
+	if (m_gameDirectories)
+		m_gameDirectories->Stop();
+	m_buttonTheme.Clear();
 	if (IsWindow(m_hWnd))
 		DestroyWindow(m_hWnd);
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::CommitTypedText() {
 	const auto hFocus = GetFocus();
-	for (const auto& row : m_rows) {
-		if (row->Grid)
-			row->Grid->CommitEdit();
-		else if (row->Commit && IsTypingInto(*row, hFocus))
-			row->Commit();
+	const std::weak_ptr<bool> alive = m_alive;
+	for (size_t i = 0; i < m_rows.size(); ++i) {
+		if (m_rows[i]->Grid && m_rows[i]->Grid->IsEditing()) {
+			m_rows[i]->Grid->CommitEdit();
+			if (alive.expired())
+				return;
+		} else if (m_rows[i]->Commit && IsTypingInto(*m_rows[i], hFocus)) {
+			const auto commit = m_rows[i]->Commit;
+			commit();
+			return;
+		}
 	}
 }
 
@@ -951,6 +1123,11 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 		auto& info = m_itemInfo[&item];
 		info.LabelId = labelId;
 		info.DescriptionId = descriptionId;
+	};
+	const auto labelTip = [this](const ConfigItemBase& item, UINT labelId, UINT tooltipId) {
+		auto& info = m_itemInfo[&item];
+		info.LabelId = labelId;
+		info.TooltipId = tooltipId;
 	};
 	const auto menu = [this](const ConfigItemBase& item, UINT menuId, UINT commandId) {
 		auto& info = m_itemInfo[&item];
@@ -989,7 +1166,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 	label(rt.FontReplacement.Atlas, IDS_SETTINGS_ATLAS_FORMAT);
 	m_itemInfo[&rt.FontReplacement.Atlas].AfterInlineGroups = true;
 
-	// Items that have a menu command are labelled as it is.
 	menu(rt.Ui.MainWindow.Show, IDR_TRAY_MENU, ID_FILE_SHOWCONTROLWINDOW);
 	menu(rt.Ui.MainWindow.AlwaysOnTop, IDR_TRAY_MENU, ID_VIEW_ALWAYSONTOP);
 	menu(rt.Ui.MainWindow.HideOnMinimize, IDR_TRAY_MENU, ID_VIEW_HIDEONMINIMIZE);
@@ -1029,35 +1205,33 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 	m_itemInfo[&rt.FramerateControl.BackgroundLimit].BesideCheck = true;
 	label(rt.FramerateControl.BackgroundLimitOnlyWithMultipleInstances, IDS_SETTINGS_BACKGROUNDLIMIT_MULTIPLEINSTANCES);
 	label(rt.FramerateControl.Lock.Interval, IDS_SETTINGS_LOCK_INTERVAL);
-	label(rt.FramerateControl.Lock.Automatic, IDS_SETTINGS_LOCK_AUTOMATIC);
 	label(rt.FramerateControl.Lock.TargetFramerateRangeFrom, IDS_SETTINGS_LOCK_RANGEFROM);
 	label(rt.FramerateControl.Lock.TargetFramerateRangeTo, IDS_SETTINGS_LOCK_RANGETO);
 	label(rt.FramerateControl.Lock.MaximumRenderIntervalDeviation, IDS_SETTINGS_LOCK_MAXDEVIATION);
-	label(rt.FramerateControl.Lock.GlobalCooldown, IDS_SETTINGS_LOCK_GCD);
 	label(rt.Modding.Languages.ResourceOverride, IDS_SETTINGS_RESOURCEOVERRIDE, IDS_SETTINGS_RESOURCEOVERRIDE_DESC);
 	label(rt.Modding.Languages.VoiceResourceOverride, IDS_SETTINGS_VOICERESOURCEOVERRIDE, IDS_SETTINGS_VOICERESOURCEOVERRIDE_DESC);
 	label(rt.Modding.Languages.FallbackPriority, IDS_SETTINGS_FALLBACKPRIORITY);
 	label(rt.Modding.Languages.ForcedCharacterLanguages, IDS_SETTINGS_FORCEDCHARACTERLANGUAGES);
-	label(rt.Modding.Languages.TalkLines, IDS_SETTINGS_TALKLINES, IDS_SETTINGS_TALKLINES_DESC);
-	label(rt.Modding.TextTransformationFiles, IDS_SETTINGS_EXCEL_OVERRIDEFILES, IDS_SETTINGS_EXCEL_OVERRIDEFILES_DESC);
+	labelTip(rt.Modding.Languages.TalkLines, IDS_SETTINGS_TALKLINES, IDS_SETTINGS_TALKLINES_DESC);
+	label(rt.Modding.TextTransformationFiles, IDS_SETTINGS_EXCEL_OVERRIDEFILES);
 	label(rt.Modding.Logging.ExcelMerge, IDS_SETTINGS_LOGGING_EXCELMERGE);
 
 	auto& fixes = rt.CrowdFix.Fixes;
 	label(rt.CrowdFix.Enabled, IDS_SETTINGS_CROWDFIX_ENABLED, IDS_SETTINGS_CROWDFIX_ENABLED_DESC);
-	label(fixes.SkipIdleNotifiers, IDS_SETTINGS_CROWDFIX_SKIPIDLENOTIFIERS, IDS_SETTINGS_CROWDFIX_SKIPIDLENOTIFIERS_DESC);
-	label(fixes.ChainWorkerWakeups, IDS_SETTINGS_CROWDFIX_CHAINWORKERWAKEUPS, IDS_SETTINGS_CROWDFIX_CHAINWORKERWAKEUPS_DESC);
-	label(fixes.DedupeSkeletonSyncs, IDS_SETTINGS_CROWDFIX_DEDUPESKELETONSYNCS, IDS_SETTINGS_CROWDFIX_DEDUPESKELETONSYNCS_DESC);
-	label(fixes.TrimCullingClear, IDS_SETTINGS_CROWDFIX_TRIMCULLINGCLEAR, IDS_SETTINGS_CROWDFIX_TRIMCULLINGCLEAR_DESC);
-	label(fixes.ShortenAllocatorLock, IDS_SETTINGS_CROWDFIX_SHORTENALLOCATORLOCK, IDS_SETTINGS_CROWDFIX_SHORTENALLOCATORLOCK_DESC);
-	label(fixes.PoolStagingBlocks, IDS_SETTINGS_CROWDFIX_POOLSTAGINGBLOCKS, IDS_SETTINGS_CROWDFIX_POOLSTAGINGBLOCKS_DESC);
-	label(fixes.FreezeHiddenMinions, IDS_SETTINGS_CROWDFIX_FREEZEHIDDENMINIONS, IDS_SETTINGS_CROWDFIX_FREEZEHIDDENMINIONS_DESC);
-	label(fixes.SkipPrepareWait, IDS_SETTINGS_CROWDFIX_SKIPPREPAREWAIT, IDS_SETTINGS_CROWDFIX_SKIPPREPAREWAIT_DESC);
-	label(fixes.InlineBgPrep, IDS_SETTINGS_CROWDFIX_INLINEBGPREP, IDS_SETTINGS_CROWDFIX_INLINEBGPREP_DESC);
-	label(fixes.SkipHiddenHotbars, IDS_SETTINGS_CROWDFIX_SKIPHIDDENHOTBARS, IDS_SETTINGS_CROWDFIX_SKIPHIDDENHOTBARS_DESC);
-	label(fixes.ParallelAnimTail, IDS_SETTINGS_CROWDFIX_PARALLELANIMTAIL, IDS_SETTINGS_CROWDFIX_PARALLELANIMTAIL_DESC);
-	label(fixes.SplitCharacterCulling, IDS_SETTINGS_CROWDFIX_SPLITCHARACTERCULLING, IDS_SETTINGS_CROWDFIX_SPLITCHARACTERCULLING_DESC);
-	label(fixes.PerItemCullingClaims, IDS_SETTINGS_CROWDFIX_PERITEMCULLINGCLAIMS, IDS_SETTINGS_CROWDFIX_PERITEMCULLINGCLAIMS_DESC);
-	label(fixes.GatherUsedCommands, IDS_SETTINGS_CROWDFIX_GATHERUSEDCOMMANDS, IDS_SETTINGS_CROWDFIX_GATHERUSEDCOMMANDS_DESC);
+	labelTip(fixes.SkipIdleNotifiers, IDS_SETTINGS_CROWDFIX_SKIPIDLENOTIFIERS, IDS_SETTINGS_CROWDFIX_SKIPIDLENOTIFIERS_DESC);
+	labelTip(fixes.ChainWorkerWakeups, IDS_SETTINGS_CROWDFIX_CHAINWORKERWAKEUPS, IDS_SETTINGS_CROWDFIX_CHAINWORKERWAKEUPS_DESC);
+	labelTip(fixes.DedupeSkeletonSyncs, IDS_SETTINGS_CROWDFIX_DEDUPESKELETONSYNCS, IDS_SETTINGS_CROWDFIX_DEDUPESKELETONSYNCS_DESC);
+	labelTip(fixes.TrimCullingClear, IDS_SETTINGS_CROWDFIX_TRIMCULLINGCLEAR, IDS_SETTINGS_CROWDFIX_TRIMCULLINGCLEAR_DESC);
+	labelTip(fixes.ShortenAllocatorLock, IDS_SETTINGS_CROWDFIX_SHORTENALLOCATORLOCK, IDS_SETTINGS_CROWDFIX_SHORTENALLOCATORLOCK_DESC);
+	labelTip(fixes.PoolStagingBlocks, IDS_SETTINGS_CROWDFIX_POOLSTAGINGBLOCKS, IDS_SETTINGS_CROWDFIX_POOLSTAGINGBLOCKS_DESC);
+	labelTip(fixes.FreezeHiddenMinions, IDS_SETTINGS_CROWDFIX_FREEZEHIDDENMINIONS, IDS_SETTINGS_CROWDFIX_FREEZEHIDDENMINIONS_DESC);
+	labelTip(fixes.SkipPrepareWait, IDS_SETTINGS_CROWDFIX_SKIPPREPAREWAIT, IDS_SETTINGS_CROWDFIX_SKIPPREPAREWAIT_DESC);
+	labelTip(fixes.InlineBgPrep, IDS_SETTINGS_CROWDFIX_INLINEBGPREP, IDS_SETTINGS_CROWDFIX_INLINEBGPREP_DESC);
+	labelTip(fixes.SkipHiddenHotbars, IDS_SETTINGS_CROWDFIX_SKIPHIDDENHOTBARS, IDS_SETTINGS_CROWDFIX_SKIPHIDDENHOTBARS_DESC);
+	labelTip(fixes.ParallelAnimTail, IDS_SETTINGS_CROWDFIX_PARALLELANIMTAIL, IDS_SETTINGS_CROWDFIX_PARALLELANIMTAIL_DESC);
+	labelTip(fixes.SplitCharacterCulling, IDS_SETTINGS_CROWDFIX_SPLITCHARACTERCULLING, IDS_SETTINGS_CROWDFIX_SPLITCHARACTERCULLING_DESC);
+	labelTip(fixes.PerItemCullingClaims, IDS_SETTINGS_CROWDFIX_PERITEMCULLINGCLAIMS, IDS_SETTINGS_CROWDFIX_PERITEMCULLINGCLAIMS_DESC);
+	labelTip(fixes.GatherUsedCommands, IDS_SETTINGS_CROWDFIX_GATHERUSEDCOMMANDS, IDS_SETTINGS_CROWDFIX_GATHERUSEDCOMMANDS_DESC);
 	{
 		using Features::CrowdFix;
 		const auto statusText = [this](const std::function<CrowdFix::FixStatus(const CrowdFix&)>& get) -> std::wstring {
@@ -1080,14 +1254,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 		}
 	}
 
-	// What most need is shown below an item; details, behind its "(?)".
 	const auto describe = [this](const ConfigItemBase& item, UINT descriptionId) { m_itemInfo[&item].DescriptionId = descriptionId; };
 	const auto tip = [this](const ConfigItemBase& item, UINT tooltipId) { m_itemInfo[&item].TooltipId = tooltipId; };
-	for (const auto item : fixes.Items()) {
-		auto& info = m_itemInfo[item];
-		info.TooltipId = std::exchange(info.DescriptionId, 0);
-	}
-	tip(rt.Modding.Languages.TalkLines, std::exchange(m_itemInfo[&rt.Modding.Languages.TalkLines].DescriptionId, 0));
 	tip(rt.Modding.Languages.VoiceResourceOverride, IDS_SETTINGS_VOICELIPSYNC_TIP);
 
 	label(rt.Ui.Language, IDS_SETTINGS_UI_LANGUAGE);
@@ -1154,12 +1322,10 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 	tip(rt.FontReplacement.Enabled, IDS_SETTINGS_FONT_ENABLED_TIP);
 	label(rt.FontReplacement.Fonts.SystemFallback, IDS_SETTINGS_FONT_SYSTEMFALLBACK);
 	tip(rt.FontReplacement.Fonts.SystemFallback, IDS_SETTINGS_FONT_SYSTEMFALLBACK_TIP);
-	label(rt.FontReplacement.Subpixel, IDS_SETTINGS_SUBPIXEL);
 	label(rt.FontReplacement.VerticalSubpixel, IDS_SETTINGS_SUBPIXEL_VERTICAL);
 	label(rt.FontReplacement.NamePlates, IDS_SETTINGS_NAMEPLATES);
 	tip(rt.FontReplacement.NamePlates, IDS_SETTINGS_NAMEPLATES_TIP);
 
-	// Named as the files they stand in for, in every language.
 	m_itemInfo[&rt.ChainLoad.D3d11].FixedLabel = L"d3d11.dll";
 	m_itemInfo[&rt.ChainLoad.Dxgi].FixedLabel = L"dxgi.dll";
 	m_itemInfo[&rt.ChainLoad.Dinput8].FixedLabel = L"dinput8.dll";
@@ -1210,7 +1376,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 	})
 		m_itemInfo[item].PickFiles = ItemInfo::FileKind::Dll;
 
-	// Worked out by the repository, set by the version prompt, or shown on their own page; animation lock durations are left to editing the file.
+	// Managed automatically, shown on dedicated pages, or edited directly in the config file.
 	for (const ConfigItemBase* item : {
 		static_cast<ConfigItemBase*>(&rt.Launch.RememberedLanguage),
 		static_cast<ConfigItemBase*>(&rt.Launch.RememberedRegion),
@@ -1228,9 +1394,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 		m_itemInfo[item].Hidden = true;
 
 	for (const ConfigItemBase* item : {
-		static_cast<ConfigItemBase*>(&rt.Launch.UseLoginSessionSwitching),
 		static_cast<ConfigItemBase*>(&rt.Modding.Enabled),
-		static_cast<ConfigItemBase*>(&rt.Opcodes.EnabledPatchCodes),
 		static_cast<ConfigItemBase*>(&rt.Modding.UseAltCodecMusicSupport),
 		static_cast<ConfigItemBase*>(&rt.GameWindow.UseImeModeIndicator),
 		static_cast<ConfigItemBase*>(&rt.Modding.Languages.ResourceOverride),
@@ -1253,7 +1417,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 	for (const auto& family : m_fontFamilies)
 		fontFamilyNodes.push_back({.Kind = TreeNode::NodeKind::FontFamily, .Family = family});
 
-	// Positions of the top-level menus in the menu resource: 1 Restart, 2 Network, 4 Configure, 6 Help.
 	using Kind = TreeNode::NodeKind;
 	const auto commands = [this](std::vector<UINT> commandIds) {
 		std::vector<std::pair<std::wstring, std::function<void()>>> buttons;
@@ -1263,10 +1426,10 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 	};
 	m_tree = {
 		{.Kind = Kind::Status, .LabelId = IDS_SETTINGS_PAGE_STATUS},
-		{.Kind = Kind::Restart, .MenuPosition = 1, .Groups = {&rt.Launch}},
-		// The network, the modding, and the framerate first; the rest by their English names, in every language.
+		{.Kind = Kind::Restart, .MenuPosition = MenuPosRestart, .Groups = {&rt.Launch}},
+		// Network, modding, and framerate first, then the remaining sections alphabetically in English.
 		{.LabelId = IDS_SETTINGS_PAGE_GAMEBEHAVIOR, .Children = {
-			{.MenuPosition = 2, .Groups = {&rt.NetworkTiming, &rt.Socket}, .Headings = true, .Children = {
+			{.MenuPosition = MenuPosNetwork, .Groups = {&rt.NetworkTiming, &rt.Socket}, .Headings = true, .Children = {
 				{.Groups = {&rt.Opcodes}},
 			}, .AddFirst = [this, commands] {
 				commands({ID_NETWORK_RESETALLCONNECTIONS});
@@ -1292,9 +1455,9 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::InitializeItemInfo() {
 			CreateHeadingRow(rt.GetStringRes(IDS_SETTINGS_UPDATES));
 			commands({ID_FILE_CHECKFORUPDATES, ID_CONFIGURE_CHECKFORUPDATEDOPCODES});
 			CreateRow(rt.Opcodes.CheckForUpdatesOnStartup);
-			CreateHeadingRow(GetTopLevelMenuText(4));
+			CreateHeadingRow(GetTopLevelMenuText(MenuPosConfigure));
 			commands({ID_CONFIGURE_EDITRUNTIMECONFIGURATION, ID_CONFIGURE_OPENCONFIGURATIONDIRECTORY, ID_CONFIGURE_RELOAD});
-			CreateHeadingRow(GetTopLevelMenuText(6));
+			CreateHeadingRow(GetTopLevelMenuText(MenuPosHelp));
 			commands({ID_HELP_OPENHELPWEBPAGE, ID_HELP_OPENHOMEPAGE});
 		}},
 	};
@@ -1326,7 +1489,7 @@ std::wstring XivAlexander::Apps::MainApp::Window::SettingsView::GetItemLabel(con
 			label = GetMenuText(info->MenuId, info->MenuCommand);
 	}
 	if (label.empty())
-		label = xivres::util::unicode::convert<std::wstring>(item.Name);
+		label = Wide(item.Name);
 	return label;
 }
 
@@ -1372,7 +1535,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ExpandTree(std::vector<T
 
 std::wstring XivAlexander::Apps::MainApp::Window::SettingsView::GetNodeLabel(const TreeNode& node) const {
 	if (node.Kind == TreeNode::NodeKind::FontFamily)
-		return xivres::util::unicode::convert<std::wstring>(node.Family);
+		return Wide(node.Family);
 	if (node.Kind == TreeNode::NodeKind::TtmpFolder && node.TtmpPath.empty())
 		return GetItemLabel(m_config->Runtime.Modding.Ttmp);
 	if (node.Kind == TreeNode::NodeKind::TtmpFolder || node.Kind == TreeNode::NodeKind::TtmpPack)
@@ -1387,7 +1550,6 @@ std::wstring XivAlexander::Apps::MainApp::Window::SettingsView::GetNodeLabel(con
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::PopulateTree() {
-	// An item's lParam is its node.
 	const auto selected = reinterpret_cast<LPARAM>(m_pNode);
 	HTREEITEM hSelected{};
 
@@ -1416,7 +1578,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::PopulateTree() {
 		add(node, TVI_ROOT);
 	m_populatingTree = false;
 
-	// Selecting shows the page, labelled anew.
 	TreeView_SelectItem(m_hTree, hSelected ? hSelected : TreeView_GetRoot(m_hTree));
 }
 
@@ -1434,7 +1595,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::TruncateRows(size_t coun
 		const auto& row = m_rows[i];
 		if (row->Help) {
 			if (row->Help == m_trackedHelp)
-				ShowHelp(nullptr, false);
+				HideHelp();
 			TTTOOLINFOW ti{.cbSize = sizeof ti, .hwnd = m_hPage, .uId = reinterpret_cast<UINT_PTR>(row->Help)};
 			SendMessageW(m_hTooltip, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
 		}
@@ -1466,8 +1627,49 @@ xivres::util::on_dtor XivAlexander::Apps::MainApp::Window::SettingsView::FreezeP
 	});
 }
 
+xivres::util::on_dtor XivAlexander::Apps::MainApp::Window::SettingsView::DeferPageRebuild() {
+	++m_modalDepth;
+	return xivres::util::on_dtor([this, alive = std::weak_ptr<bool>(m_alive)] {
+		if (alive.expired() || --m_modalDepth != 0 || !m_hWnd || !IsWindow(m_hWnd))
+			return;
+		if (std::exchange(m_pendingPopulateTree, false)) {
+			m_pendingTtmpSetsChanged = false;
+			m_pendingRebuildPage = false;
+			PostMessageW(m_hWnd, WmPopulateTree, 0, 0);
+		} else if (std::exchange(m_pendingTtmpSetsChanged, false)) {
+			m_pendingRebuildPage = false;
+			PostMessageW(m_hWnd, WmTtmpSetsChanged, 0, 0);
+		} else if (std::exchange(m_pendingRebuildPage, false)) {
+			PostMessageW(m_hWnd, WmRebuildPage, 0, 0);
+		}
+	});
+}
+
+void XivAlexander::Apps::MainApp::Window::SettingsView::ShowPopupMenu(POINT ptScreen, const std::vector<PopupMenuItem>& items, UINT flags) {
+	const auto defer = DeferPageRebuild();
+	const std::weak_ptr<bool> alive = m_alive;
+	const auto hMenu = CreatePopupMenu();
+	const auto destroyMenu = xivres::util::on_dtor([hMenu] { DestroyMenu(hMenu); });
+	for (size_t i = 0; i < items.size(); ++i) {
+		if (items[i].Text.empty()) {
+			AppendMenuW(hMenu, MF_SEPARATOR, 0, nullptr);
+			continue;
+		}
+		AppendMenuW(hMenu, MF_STRING | (items[i].Enabled ? 0 : MF_GRAYED) | (items[i].Checked ? MF_CHECKED : 0), i + 1, items[i].Text.c_str());
+		if (items[i].Default)
+			SetMenuDefaultItem(hMenu, static_cast<UINT>(i + 1), FALSE);
+	}
+	const auto chosen = TrackPopupMenu(hMenu, TPM_RETURNCMD | flags, ptScreen.x, ptScreen.y, 0, m_hWnd, nullptr);
+	if (alive.expired())
+		return;
+	if (chosen > 0 && static_cast<size_t>(chosen) <= items.size() && items[chosen - 1].Action) {
+		const auto action = items[chosen - 1].Action;
+		action();
+	}
+}
+
 void XivAlexander::Apps::MainApp::Window::SettingsView::ShowPage(const TreeNode* pNode) {
-	// A node without a page of its own shows its first child's; it stays selected, so that the arrow keys go past it.
+	// Keep container nodes selected for keyboard navigation while showing their first child's page.
 	auto pShown = pNode;
 	while (pShown && pShown->Kind == TreeNode::NodeKind::Groups && pShown->Groups.empty() && !pShown->Children.empty())
 		pShown = &pShown->Children.front();
@@ -1477,7 +1679,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ShowPage(const TreeNode*
 	ShowWindow(m_hPage, status ? SW_HIDE : SW_SHOW);
 	ShowWindow(m_hStatus, status ? SW_SHOW : SW_HIDE);
 
-	// Drawn once, when built and laid out.
 	xivres::util::on_dtor freeze;
 	if (!status)
 		freeze = FreezePage();
@@ -1511,7 +1712,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ShowPage(const TreeNode*
 				break;
 
 			case TreeNode::NodeKind::Restart:
-				// The launch group's items are placed among the restart's.
 				AddRestartRows();
 				break;
 
@@ -1558,7 +1758,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddGroupSection(const Co
 	if (info && info->DescriptionId)
 		CreateNoteRow(m_config->Runtime.GetStringRes(info->DescriptionId));
 
-	// Two buttons per row.
 	if (info) {
 		for (size_t i = 0; i < info->Actions.size(); i += 2) {
 			ActionButtons buttons;
@@ -1583,22 +1782,22 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddGroupSection(const Co
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddGroupRows(const ConfigNode& node) {
-	// Check boxes go side by side only with those of the same group, identified by its address.
 	const auto nodeGroup = dynamic_cast<const ConfigGroup*>(&node);
 	const auto nodeInfo = nodeGroup ? FindItemInfo(*nodeGroup) : nullptr;
 	const auto flowGroup = nodeInfo && nodeInfo->Flow ? static_cast<int>(reinterpret_cast<uintptr_t>(&node) & 0x7FFFFFFF) : 0;
 	for (const auto item : node.Items()) {
 		if (dynamic_cast<const ConfigGroup*>(item))
 			continue;
-		if (const auto info = FindItemInfo(*item); info && info->Hidden)
+		const auto info = FindItemInfo(*item);
+		if (info && info->Hidden)
 			continue;
 		if (nodeInfo && nodeInfo->HeadingItem == item)
 			continue;
-		if (const auto info = FindItemInfo(*item); info && info->Tabbed) {
+		if (info && info->Tabbed) {
 			m_deferredTabbed.push_back(item);
 			continue;
 		}
-		if (const auto info = FindItemInfo(*item); info && info->AfterInlineGroups)
+		if (info && info->AfterInlineGroups)
 			continue;
 		CreateRow(*item);
 		if (flowGroup && !m_rows.empty() && m_rows.back()->Item == item && m_rows.back()->Type == Row::RowType::Check && !m_rows.back()->Description)
@@ -1622,7 +1821,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddPatchCodeRows() {
 	auto& enabled = rt.Opcodes.EnabledPatchCodes;
 	const auto entries = m_config->PatchCode.GetEntries();
 
-	// A fix is enabled by the digest of its contents, so renaming its file keeps it enabled.
 	const auto mark = rt.AreVersionSensitiveFeaturesDisabledTemporarily() ? L"(!) " : L"";
 	if (*mark)
 		CreateNoteRow(rt.GetStringRes(IDS_SETTINGS_VERSIONSENSITIVE_TIP));
@@ -1632,20 +1830,33 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddPatchCodeRows() {
 		{.Title = rt.GetStringRes(IDS_SETTINGS_GRID_FILENAME), .Width = 200},
 	}, {
 		.GetRowCount = [entries] { return entries->size(); },
-		.GetText = [entries, mark](size_t row, size_t column) {
+		.GetText = [entries, mark](size_t row, size_t column) -> std::wstring {
+			if (row >= entries->size())
+				return {};
 			const auto& entry = (*entries)[row];
 			return column == 1 ? std::format(L"{}{}", mark, Wide(entry.Patch.Name)) : entry.Path.filename().wstring();
 		},
-		.GetEditText = [entries](size_t row, size_t column) {
+		.GetEditText = [entries](size_t row, size_t column) -> std::wstring {
+			if (row >= entries->size())
+				return {};
 			const auto& entry = (*entries)[row];
 			return column == 1 ? Wide(entry.Patch.Name) : entry.Path.filename().wstring();
 		},
-		.GetChecked = [entries, &enabled](size_t row, size_t) { const auto digests = enabled.Snapshot(); return std::ranges::find(*digests, (*entries)[row].Digest) != digests->end(); },
+		.GetChecked = [entries, &enabled](size_t row, size_t) {
+			if (row >= entries->size())
+				return false;
+			const auto digests = enabled.Snapshot();
+			return std::ranges::find(*digests, (*entries)[row].Digest) != digests->end();
+		},
 		.SetText = [this, entries](size_t row, size_t column, const std::wstring& text) {
+			if (row >= entries->size())
+				return false;
 			const auto& entry = (*entries)[row];
 			return column == 1 ? RenamePatchCodeName(entry.Path, entry.Digest, text) : RenamePatchCode(entry.Path, text);
 		},
 		.SetChecked = [entries, &enabled](size_t row, size_t, bool checked) {
+			if (row >= entries->size())
+				return;
 			auto digests = enabled.Value();
 			const auto& digest = (*entries)[row].Digest;
 			const auto it = std::ranges::find(digests, digest);
@@ -1656,17 +1867,22 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddPatchCodeRows() {
 			enabled = std::move(digests);
 		},
 		.Activate = [this, entries](size_t row) {
+			if (row >= entries->size())
+				return;
 			const auto& entry = (*entries)[row];
 			OpenPatchCodeEditor(entry.Path.filename().wstring(), entry.Path);
 		},
 		.ShowContextMenu = [this, entries](size_t row, POINT ptScreen) {
-			const auto& entry = (*entries)[row];
+			if (row >= entries->size())
+				return;
+			const auto path = (*entries)[row].Path;
+			const auto digest = (*entries)[row].Digest;
 			const auto& rt = m_config->Runtime;
-			ShowPopupMenu(m_hWnd, ptScreen, {
-				{rt.GetStringRes(IDS_SETTINGS_PATCHCODE_EDIT), [&] { OpenPatchCodeEditor(entry.Path.filename().wstring(), entry.Path); }, true, true},
-				{rt.GetStringRes(IDS_SETTINGS_PATCHCODE_DELETE), [&] { DeletePatchCode(entry.Digest, entry.Path); }},
+			ShowPopupMenu(ptScreen, {
+				{rt.GetStringRes(IDS_SETTINGS_PATCHCODE_EDIT), [this, path] { OpenPatchCodeEditor(path.filename().wstring(), path); }, true, true},
+				{rt.GetStringRes(IDS_SETTINGS_PATCHCODE_DELETE), [this, digest, path] { DeletePatchCode(digest, path); }},
 				{},
-				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [&] { OpenInExplorer(m_hWndOwner, entry.Path); }},
+				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [this, path] { OpenInExplorer(m_hWndOwner, path); }},
 			});
 		},
 	});
@@ -1685,7 +1901,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddPatchCodeRows() {
 				DeletePatchCode(entry->Digest, entry->Path);
 		}},
 		{GetMenuText(IDR_TRAY_MENU, ID_CONFIGURE_GAMEFIX_OPENDIRECTORY), [this, selected] {
-			// With the selected one's file selected.
 			if (const auto entry = selected())
 				OpenInExplorer(m_hWndOwner, entry->Path);
 			else
@@ -1701,7 +1916,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddPatchCodeRows() {
 }
 
 bool XivAlexander::Apps::MainApp::Window::SettingsView::RenamePatchCode(const std::filesystem::path& path, const std::wstring& text) {
-	auto name = std::wstring(xivres::util::trim(text));
+	auto name = Trim(text);
 	if (name.empty() || name.find_first_of(L"\\/:*?\"<>|") != std::wstring::npos)
 		return false;
 	if (_wcsicmp(std::filesystem::path(name).extension().c_str(), L".json") != 0)
@@ -1715,6 +1930,7 @@ bool XivAlexander::Apps::MainApp::Window::SettingsView::RenamePatchCode(const st
 		return false;
 	std::filesystem::rename(path, target, ec);
 	if (ec) {
+		const auto defer = DeferPageRebuild();
 		Dll::MessageBoxF(m_hWndOwner, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, ec.message());
 		return false;
 	}
@@ -1733,7 +1949,7 @@ bool XivAlexander::Apps::MainApp::Window::SettingsView::RenamePatchCodeName(cons
 			return true;
 		json["Name"] = name;
 
-		// The key too, in case loading it would have made one.
+		// Save the HMAC key too, in case loading generated one.
 		const auto patch = json.get<PatchInstruction>();
 		json["HmacKey"] = patch.HmacKey;
 		Utils::SaveJsonToFile(path, json);
@@ -1746,6 +1962,7 @@ bool XivAlexander::Apps::MainApp::Window::SettingsView::RenamePatchCodeName(cons
 			enabled = std::move(digests);
 		}
 	} catch (const std::exception& e) {
+		const auto defer = DeferPageRebuild();
 		Dll::MessageBoxF(m_hWndOwner, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 		return false;
 	}
@@ -1754,6 +1971,7 @@ bool XivAlexander::Apps::MainApp::Window::SettingsView::RenamePatchCodeName(cons
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::DeletePatchCode(const std::string& digest, const std::filesystem::path& path) {
+	const auto defer = DeferPageRebuild();
 	if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_PATCHCODE_CONFIRMDELETE, path.filename().wstring())) != IDYES)
 		return;
 
@@ -1773,41 +1991,37 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::DeletePatchCode(const st
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddRestartRows() {
 	auto& rt = m_config->Runtime;
 	const auto title = [&rt](UINT stringId) {
-		// The first line of a task dialog button's text.
 		std::wstring text = rt.GetStringRes(stringId);
 		return CleanMenuText(text.substr(0, text.find(L'\n')));
 	};
 
-	// As the menu does: asks whether to restart or to launch another.
 	CreateActionRow({
 		{std::format(L"{} / {}...", title(IDS_RESTART_GAME_RESTART), title(IDS_RESTART_GAME_NEWINSTANCE)), [this] { PostMessageW(m_hWndOwner, WM_COMMAND, ID_RESTART_RESTART, 0); }},
 		{GetMenuText(IDR_TRAY_MENU, ID_RESTART_COPYLAUNCHCOMMANDLINE), [this] { PostMessageW(m_hWndOwner, WM_COMMAND, ID_RESTART_COPYLAUNCHCOMMANDLINE, 0); }},
 	});
 
-	// What the next restart uses, as the menu had them, each kind on its own lines; unlike the menu, choosing one doesn't restart.
-	const auto choice = [this](UINT commandId, bool checkBox, int flowGroup) {
-		CreateChoiceRow(GetMenuText(IDR_TRAY_MENU, commandId), m_restartChoices.GetState(commandId).second,
-			[this, commandId] { return m_restartChoices.GetState(commandId).first; },
+	const auto choice = [this](UINT commandId, ChoiceKind kind, int flowGroup) {
+		CreateChoiceRow(GetMenuText(IDR_TRAY_MENU, commandId), m_restartChoices.GetState(commandId).Enabled,
+			[this, commandId] { return m_restartChoices.GetState(commandId).Checked; },
 			[this, commandId] { m_restartChoices.Choose(commandId); },
-			checkBox, flowGroup);
+			kind, flowGroup);
 	};
 	for (const auto commandId : {ID_RESTART_USEXIVALEXANDER, ID_RESTART_USEPARAMETEROBFUSCATION, ID_RESTART_USEELEVATION}) {
-		choice(commandId, true, 1);
+		choice(commandId, ChoiceKind::Check, 1);
 		if (commandId == ID_RESTART_USEPARAMETEROBFUSCATION)
 			AddHelp(m_rows.size() - 1, IDS_SETTINGS_RESTART_OBFUSCATION_TIP);
 	}
 
-	// Languages and regions that can't be chosen (other publishers', or disallowed by the installation) are hidden; so is Remember if none can be.
 	const auto choices = [this, &rt, &choice](const std::wstring& heading, std::initializer_list<UINT> commandIds, UINT rememberId, int flowGroup) {
-		if (std::ranges::none_of(commandIds, [this](UINT commandId) { return m_restartChoices.GetState(commandId).second; }))
+		if (std::ranges::none_of(commandIds, [this](UINT commandId) { return m_restartChoices.GetState(commandId).Enabled; }))
 			return;
-		CreateHeadingRow(heading, rt.GetStringRes(IDS_SETTINGS_REMEMBER), m_restartChoices.GetState(rememberId).second,
-			[this, rememberId] { return m_restartChoices.GetState(rememberId).first; },
+		CreateHeadingRow(heading, rt.GetStringRes(IDS_SETTINGS_REMEMBER), m_restartChoices.GetState(rememberId).Enabled,
+			[this, rememberId] { return m_restartChoices.GetState(rememberId).Checked; },
 			[this, rememberId] { m_restartChoices.Choose(rememberId); });
 		AddHelp(m_rows.size() - 1, IDS_SETTINGS_REMEMBER_TIP);
 		for (const auto commandId : commandIds) {
-			if (m_restartChoices.GetState(commandId).second)
-				choice(commandId, false, flowGroup);
+			if (m_restartChoices.GetState(commandId).Enabled)
+				choice(commandId, ChoiceKind::Radio, flowGroup);
 		}
 	};
 	choices(rt.GetStringRes(IDS_SETTINGS_GRID_LANGUAGE), {
@@ -1816,19 +2030,15 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddRestartRows() {
 	}, ID_RESTART_LANGUAGE_REMEMBER, 2);
 	choices(rt.GetStringRes(IDS_SETTINGS_RESTART_REGION), {ID_RESTART_REGION_JAPAN, ID_RESTART_REGION_NORTH_AMERICA, ID_RESTART_REGION_EUROPE}, ID_RESTART_REGION_REMEMBER, 4);
 
-	// Forgetting the stored sessions is by the heading, asked first; the launch arguments' session isn't stored.
-	auto anyStored = false;
-	if (const auto loginSessions = m_app.GetLoginSessions()) {
-		PostOnChange(*loginSessions, WmRebuildPage);
-		anyStored = std::ranges::any_of(loginSessions->GetSessions(), [](const auto& session) { return !session.Alias.empty(); });
-	}
 	// Switching sessions in the running game is a separate setting, turned on only by editing the configuration file.
-	if (m_app.GetLoginSessions()) {
+	if (const auto loginSessions = m_app.GetLoginSessions()) {
+		const auto anyStored = std::ranges::any_of(loginSessions->GetSessions(), [](const auto& session) { return !session.Alias.empty(); });
 		const auto switchingHeld = rt.Launch.UseLoginSessionSwitching && rt.AreVersionSensitiveFeaturesDisabledTemporarily();
 		CreateHeadingRow(std::format(L"{}{}", switchingHeld ? L"(!) " : L"", CleanMenuText(rt.GetStringRes(IDS_MENU_LOGINSESSION))),
 			std::wstring(), false, {}, {},
 			anyStored ? std::wstring(rt.GetStringRes(IDS_SETTINGS_SESSIONS_FORGET)) : std::wstring(),
 			anyStored ? std::function<void()>([this] {
+				const auto defer = DeferPageRebuild();
 				if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_FORGET_CONFIRM)) != IDYES)
 					return;
 				if (const auto sessions = m_app.GetLoginSessions())
@@ -1847,7 +2057,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSessionRows() {
 	auto& rt = m_config->Runtime;
 	PostOnChange(rt.Launch.UseLoginSessionSwitching, WmRebuildPage);
 
-	// By name, the unnamed launch session first.
 	const auto loginSessions = m_app.GetLoginSessions();
 	if (!loginSessions)
 		return;
@@ -1857,7 +2066,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSessionRows() {
 
 	std::vector<std::pair<std::wstring, size_t>> order;
 	for (size_t k = 0; k < sessions.size(); k++)
-		order.emplace_back(xivres::util::unicode::convert<std::wstring>(sessions[k].Alias), k);
+		order.emplace_back(Wide(sessions[k].Alias), k);
 	std::ranges::sort(order, [](const auto& l, const auto& r) {
 		return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | SORT_DIGITSASNUMBERS, l.first.c_str(), -1, r.first.c_str(), -1, nullptr, nullptr, 0) == CSTR_LESS_THAN;
 	});
@@ -1875,31 +2084,42 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSessionRows() {
 				if (const auto loginSessions = m_app.GetLoginSessions())
 					loginSessions->Select(index);
 			},
-			false, 1);
-		m_rows.back()->ContextMenu = [this, &row = *m_rows.back(), expired = sessions[k].Expired, alias = xivres::util::unicode::convert<std::string>(alias), label](POINT ptScreen) {
+			ChoiceKind::Radio, 1);
+		const auto hControl = m_rows.back()->Control;
+		m_rows.back()->ContextMenu = [this, hControl, expired = sessions[k].Expired, alias = Utf8(alias), label](POINT ptScreen) {
 			std::vector<PopupMenuItem> items{
-				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_RESTARTAS), [this, alias, label] { LaunchSession(alias, true, label); }, !expired},
-				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_LAUNCHAS), [this, alias, label] { LaunchSession(alias, false, label); }, !expired},
+				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_RESTARTAS), [this, alias, label] { LaunchSession(alias, LaunchMode::Restart, label); }, !expired},
+				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_LAUNCHAS), [this, alias, label] { LaunchSession(alias, LaunchMode::NewInstance, label); }, !expired},
 				{},
-				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_RENAME), [&] { BeginSessionRename(row, alias); }},
+				{m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_RENAME), [this, hControl, alias] {
+					for (const auto& row : m_rows) {
+						if (row->Control == hControl) {
+							BeginSessionRename(*row, alias);
+							break;
+						}
+					}
+				}},
 			};
-			// The launch arguments' session isn't stored.
 			if (!alias.empty()) {
 				items.push_back({m_config->Runtime.GetStringRes(IDS_SETTINGS_SESSIONS_FORGETONE), [this, alias, label] {
+					const auto defer = DeferPageRebuild();
 					if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_SESSIONS_FORGETONE_CONFIRM, label)) != IDYES)
 						return;
 					if (const auto loginSessions = m_app.GetLoginSessions())
 						loginSessions->ForgetStoredSession(alias);
 				}});
 			}
-			ShowPopupMenu(m_hWnd, ptScreen, items);
+			ShowPopupMenu(ptScreen, items);
 		};
 	}
 }
 
-void XivAlexander::Apps::MainApp::Window::SettingsView::LaunchSession(const std::string& alias, bool restart, const std::wstring& label) {
-	if (restart && Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_SESSIONS_RESTARTAS_CONFIRM, label)) != IDYES)
-		return;
+void XivAlexander::Apps::MainApp::Window::SettingsView::LaunchSession(const std::string& alias, LaunchMode mode, const std::wstring& label) {
+	if (mode == LaunchMode::Restart) {
+		const auto defer = DeferPageRebuild();
+		if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_SESSIONS_RESTARTAS_CONFIRM, label)) != IDYES)
+			return;
+	}
 
 	const auto loginSessions = m_app.GetLoginSessions();
 	if (!loginSessions)
@@ -1909,7 +2129,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LaunchSession(const std:
 	if (it == sessions.end() || it->Expired)
 		return;
 	loginSessions->Select(static_cast<size_t>(it - sessions.begin()));
-	m_restartChoices.Launch(restart);
+	m_restartChoices.Launch(mode);
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::BeginSessionRename(Row& row, const std::string& alias) {
@@ -1918,9 +2138,9 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::BeginSessionRename(Row& 
 		return;
 	}
 
-	// A box in place of the button, as a slider's number is: PartSecondary commits it on EN_KILLFOCUS, and the row destroys it.
+	// Reuse PartSecondary so EN_KILLFOCUS commits and row teardown destroys the edit.
 	const auto index = static_cast<size_t>(std::ranges::find(m_rows, &row, &std::unique_ptr<Row>::get) - m_rows.begin());
-	row.Secondary = CreateRowControl(PartSecondary, WS_EX_CLIENTEDGE, WC_EDITW, xivres::util::unicode::convert<std::wstring>(alias), WS_TABSTOP | ES_AUTOHSCROLL, index);
+	row.Secondary = CreateRowControl(PartSecondary, WS_EX_CLIENTEDGE, WC_EDITW, Wide(alias), WS_TABSTOP | ES_AUTOHSCROLL, index);
 	SetWindowSubclass(row.Secondary, SessionRenameSubclassProc, SessionRenameSubclassId, 0);
 	SendMessageW(row.Secondary, EM_SETLIMITTEXT, 64, 0);
 	ShowWindow(row.Control, SW_HIDE);
@@ -1929,7 +2149,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::BeginSessionRename(Row& 
 		if (std::exchange(*done, true))
 			return;
 		const auto newAlias = Utf8(Trim(GetWindowString(row.Secondary)));
-		// The page is built anew either way; a message box may let that happen before it returns, so nothing of the row is used after.
+		// Defer rebuilds across message boxes and capture values before posting.
+		const auto defer = DeferPageRebuild();
 		const auto self = this;
 		const auto oldAlias = alias;
 		PostMessageW(m_hWnd, WmRebuildPage, 0, 0);
@@ -1946,7 +2167,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::BeginSessionRename(Row& 
 					Dll::MessageBoxF(self->m_hWndOwner, MB_OK | MB_ICONWARNING, IDS_SETTINGS_SESSIONS_RENAME_INVALID);
 					break;
 				case Features::LoginSessions::RenameResult::AlreadyExists:
-					Dll::MessageBoxF(self->m_hWndOwner, MB_OK | MB_ICONWARNING, self->m_config->Runtime.FormatStringRes(IDS_SETTINGS_SESSIONS_RENAME_EXISTS, xivres::util::unicode::convert<std::wstring>(newAlias)));
+					Dll::MessageBoxF(self->m_hWndOwner, MB_OK | MB_ICONWARNING, self->m_config->Runtime.FormatStringRes(IDS_SETTINGS_SESSIONS_RENAME_EXISTS, Wide(newAlias)));
 					break;
 				default:
 					break;
@@ -1965,11 +2186,14 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFramerateLockingRows(
 	auto& rt = m_config->Runtime;
 	auto& lock = rt.FramerateControl.Lock;
 
-	// Disabled, a fixed framerate, or a framerate chosen from the cooldown as it is measured.
-	const auto getMode = [&lock] { return lock.Automatic ? 2 : lock.Interval ? 1 : 0; };
+	enum class LockMode : int {
+		Off = 0,
+		Fixed = 1,
+		Automatic = 2,
+	};
+	const auto getMode = [&lock] { return lock.Automatic ? LockMode::Automatic : lock.Interval ? LockMode::Fixed : LockMode::Off; };
 	const auto mode = getMode();
 
-	// The global cooldown the game last reported, or UINT64_MAX.
 	const auto measuredCooldownUs = [this] {
 		if (const auto handler = m_app.GetNetworkTimingHandler())
 			return handler->GetCooldownGroup(Features::NetworkTimingHandler::CooldownGroup::Id_Gcd).DurationUs;
@@ -1990,18 +2214,19 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFramerateLockingRows(
 
 	CreateComboRow(rt.GetStringRes(IDS_SETTINGS_LOCK_MODE),
 		{rt.GetStringRes(IDS_SETTINGS_LOCK_MODE_OFF), rt.GetStringRes(IDS_SETTINGS_LOCK_MODE_FIXED), rt.GetStringRes(IDS_SETTINGS_LOCK_MODE_AUTOMATIC)},
-		getMode,
-		[&lock, bestIntervalUs](int newMode) {
+		[getMode] { return static_cast<int>(getMode()); },
+		[&lock, bestIntervalUs](int newModeIndex) {
+			const auto newMode = static_cast<LockMode>(newModeIndex);
 			const auto batch = lock.Batch();
-			lock.Automatic = newMode == 2;
-			if (newMode == 0)
+			lock.Automatic = newMode == LockMode::Automatic;
+			if (newMode == LockMode::Off)
 				lock.Interval = 0;
-			else if (newMode == 1 && !lock.Interval)
+			else if (newMode == LockMode::Fixed && !lock.Interval)
 				lock.Interval = bestIntervalUs(lock.GlobalCooldown * 10000);
 		});
 	AddDescription(m_rows.size() - 1, IDS_SETTINGS_LOCK_MODE_DESC);
 
-	if (mode == 1) {
+	if (mode == LockMode::Fixed) {
 		CreateNumberRow(rt.GetStringRes(IDS_SETTINGS_LOCK_FRAMERATE),
 			[&lock] { return lock.Interval ? std::format(L"{:g}", 1000000. / lock.Interval) : std::wstring(L"0"); },
 			[&lock](const std::wstring& text) {
@@ -2016,7 +2241,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFramerateLockingRows(
 					lock.GlobalCooldown = static_cast<uint64_t>(std::round(*seconds * 100));
 			});
 		CreateValueRow(rt.GetStringRes(IDS_SETTINGS_LOCK_ESTIMATEDGCD), [&lock, estimate] { return estimate(lock.GlobalCooldown * 10000, lock.Interval); });
-	} else if (mode == 2) {
+	} else if (mode == LockMode::Automatic) {
 		CreateValueRow(rt.GetStringRes(IDS_SETTINGS_LOCK_MEASUREDGCD), [measuredCooldownUs] {
 			const auto cooldownUs = measuredCooldownUs();
 			return cooldownUs == UINT64_MAX ? std::wstring(L"-") : std::format(L"{:.2f}", cooldownUs / 1000000.);
@@ -2031,13 +2256,12 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFramerateLockingRows(
 		});
 	}
 
-	// What the interval is chosen within: automatically, or with the button for a fixed one.
-	if (mode != 0) {
+	if (mode != LockMode::Off) {
 		CreateRow(lock.TargetFramerateRangeFrom);
 		CreateRow(lock.TargetFramerateRangeTo);
 		CreateRow(lock.MaximumRenderIntervalDeviation);
 	}
-	if (mode == 1) {
+	if (mode == LockMode::Fixed) {
 		CreateActionRow({{rt.GetStringRes(IDS_SETTINGS_LOCK_MINIMIZECLIPPING), [&lock, bestIntervalUs] {
 			lock.Interval = bestIntervalUs(lock.GlobalCooldown * 10000);
 		}}});
@@ -2045,7 +2269,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFramerateLockingRows(
 
 	CreateListRow(rt.GetStringRes(IDS_SETTINGS_LOCK_LATESTGCDS), rt.GetStringRes(IDS_SETTINGS_LOCK_RESET),
 		[this] {
-			// As the dialog lists them.
 			std::vector<std::wstring> items;
 			for (const auto& [durationUs, driftUs] : m_cooldownHistory)
 				items.emplace_back(std::format(L"{}.{:02}s {:+07}us", durationUs / 1000000, durationUs % 1000000 / 10000, driftUs));
@@ -2056,7 +2279,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFramerateLockingRows(
 			RefreshRows();
 		});
 
-	// A change of mode changes what is shown; others, the values.
 	m_rowCleanup += lock.OnChange([this, mode, getMode] { PostMessageW(m_hWnd, getMode() != mode ? WmRebuildPage : WmRefreshRows, 0, 0); });
 }
 
@@ -2177,7 +2399,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateSliderRow(const st
 		row.Refresh();
 	};
 	row.Click = [&row, setValue, minimum, step](int part) {
-		// The slider moved.
 		if (part == PartControl)
 			setValue(minimum + step * static_cast<double>(SendMessageW(row.Control, TBM_GETPOS, 0, 0)));
 	};
@@ -2245,7 +2466,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddPathFilterRows() {
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddDirectoryListRows(ConfigItem<std::vector<ToggledPath>>& item, std::vector<ToggledPath> defaults, UINT descriptionId) {
 	auto& rt = m_config->Runtime;
 
-	// An empty list shows a row of its own that lists the defaults again, if there are any.
 	const auto pDefaults = std::make_shared<const std::vector<ToggledPath>>(std::move(defaults));
 	const auto isPlaceholder = [&item, pDefaults] { return item.Value().empty() && !pDefaults->empty(); };
 	const auto resolve = [this, &item](size_t row) { return m_config->TranslateDirectoryPath(item.Value()[row].Path); };
@@ -2279,7 +2499,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddDirectoryListRows(Con
 				openRow(row);
 		},
 	});
-	CreateActionRow(ToggledPathButtons(rt, m_hWndOwner, item, grid, IDS_SETTINGS_DIRS_ADD, PickKind::Folder, std::format("DirectoryList.{}", item.Name), openRow));
+	CreateActionRow(ToggledPathButtons(rt, m_hWndOwner, item, grid, IDS_SETTINGS_DIRS_ADD, PickKind::Folder, std::format("DirectoryList.{}", item.Name), openRow, [this] { return DeferPageRebuild(); }));
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddSqpackRootRows() {
@@ -2290,24 +2510,10 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSqpackRootRows() {
 		m_gameDirectories->Owner = m_hWnd;
 	}
 
-	// Started for paths not seen yet, as the list is built or changed; reading the executables' signatures takes a while.
+	// Run detection off the UI thread because reading executable signatures is slow.
 	const auto detect = [state = m_gameDirectories, &item] {
-		for (const auto& dir : ToggledPath::EnabledOf(item.Value())) {
-			auto path = Config::TranslatePath(dir);
-			{
-				const auto lock = std::scoped_lock(state->Mutex);
-				if (state->Results.contains(path))
-					continue;
-				state->Results.emplace(path, std::nullopt);
-			}
-			std::thread([state, path = std::move(path)] {
-				auto result = GameDirectoryDetection::Detect(path);
-				const auto lock = std::scoped_lock(state->Mutex);
-				state->Results[path] = std::move(result);
-				if (state->Owner)
-					PostMessageW(state->Owner, WmRefreshRows, 0, 0);
-			}).detach();
-		}
+		for (const auto& dir : ToggledPath::EnabledOf(item.Value()))
+			state->Enqueue(Config::TranslatePath(dir));
 	};
 	detect();
 
@@ -2362,8 +2568,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSqpackRootRows() {
 		.MoveRow = MoveIn(item),
 		.Activate = openRow,
 	});
-	CreateActionRow(ToggledPathButtons(rt, m_hWndOwner, item, grid, IDS_SETTINGS_DIRS_ADD, PickKind::Folder, std::format("DirectoryList.{}", item.Name), openRow));
-	// Besides the refresh CreateListGridRow sets up, paths added to the list are detected.
+	CreateActionRow(ToggledPathButtons(rt, m_hWndOwner, item, grid, IDS_SETTINGS_DIRS_ADD, PickKind::Folder, std::format("DirectoryList.{}", item.Name), openRow, [this] { return DeferPageRebuild(); }));
 	m_rowCleanup += item.OnChange(detect);
 }
 
@@ -2371,7 +2576,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTextTransformationRow
 	auto& rt = m_config->Runtime;
 	auto& item = rt.Modding.TextTransformationFiles;
 
-	// Read again each time the page is built, so that edits to the files show.
 	m_textTransformationInfo.clear();
 	const auto info = [this, &item](size_t row) -> const TextTransformationInfo& {
 		const auto path = Config::TranslatePath(item.Value()[row].Path);
@@ -2420,20 +2624,20 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTextTransformationRow
 				return;
 			const auto path = Config::TranslatePath(item.Value()[row].Path);
 			const auto& rt = m_config->Runtime;
-			ShowPopupMenu(m_hWnd, ptScreen, {
-				{rt.GetStringRes(IDS_SETTINGS_EDITFILE), [&] { EditFile(m_hWndOwner, path); }},
-				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [&] { openRow(row); }, true, true},
+			ShowPopupMenu(ptScreen, {
+				{rt.GetStringRes(IDS_SETTINGS_EDITFILE), [this, path] { EditFile(m_hWndOwner, path); }},
+				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [openRow, row] { openRow(row); }, true, true},
 			});
 		},
 	});
-	CreateActionRow(ToggledPathButtons(rt, m_hWndOwner, item, grid, IDS_SETTINGS_EXCEL_ADDFILE, PickKind::Json, std::format("PathList.{}", item.Name), openRow));
+	CreateActionRow(ToggledPathButtons(rt, m_hWndOwner, item, grid, IDS_SETTINGS_EXCEL_ADDFILE, PickKind::Json, std::format("PathList.{}", item.Name), openRow, [this] { return DeferPageRebuild(); }));
 	CreateNoteRow(rt.GetStringRes(IDS_SETTINGS_EXCEL_ORDER_DESC));
 }
 
 struct XivAlexander::Apps::MainApp::Window::SettingsView::TtmpPage {
 	std::shared_ptr<Features::Modding::NestedTtmp> Folder;
-	std::vector<std::shared_ptr<Features::Modding::NestedTtmp>> Items;  // The folders and packs in the folder, in its order.
-	std::vector<size_t> Shown;  // Of the items, those matching the filter.
+	std::vector<std::shared_ptr<Features::Modding::NestedTtmp>> Items;
+	std::vector<size_t> Shown;
 	GridView* Grid{};
 };
 
@@ -2441,14 +2645,12 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ListenToTtmps() {
 	if (m_listeningToTtmps)
 		return;
 	if (auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks()) {
-		// Told on whichever thread changed them, after every change, including an option chosen here.
 		m_cleanup += sqpacks->OnTtmpSetsChanged([this] { PostMessageW(m_hWnd, WmTtmpSetsChanged, 0, 0); });
 		m_listeningToTtmps = true;
 	}
 }
 
 bool XivAlexander::Apps::MainApp::Window::SettingsView::AttachTtmpNodes(bool force) {
-	// Under the TexTools ModPacks node (the page of those in no folder): the nested folders and packs, in the library's order.
 	TreeNode* pGroupNode{};
 	const std::function<void(std::vector<TreeNode>&)> findGroupNode = [&](std::vector<TreeNode>& nodes) {
 		for (auto& node : nodes) {
@@ -2485,7 +2687,6 @@ bool XivAlexander::Apps::MainApp::Window::SettingsView::AttachTtmpNodes(bool for
 		addChildren(*sqpacks->GetTtmps(), nodes, nodes);
 	}
 
-	// Struck through in the tree.
 	if (disabled != m_ttmpDisabled) {
 		m_ttmpDisabled = std::move(disabled);
 		if (m_hTree)
@@ -2523,7 +2724,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::OnTtmpSetsChanged() {
 	const auto shownPath = m_pNode ? m_pNode->TtmpPath : std::filesystem::path();
 	const auto showingTtmp = shownKind == Kind::TtmpFolder || shownKind == Kind::TtmpPack;
 	if (AttachTtmpNodes(false)) {
-		// Where a rename or move here put it; else what was shown, if still there; else a ModPack's folder; else the packs in no folder.
 		if (!m_ttmpToReselect.empty()) {
 			const std::function<const TreeNode*(const std::vector<TreeNode>&)> find = [&](const std::vector<TreeNode>& nodes) -> const TreeNode* {
 				for (const auto& node : nodes) {
@@ -2574,7 +2774,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::OnTtmpSetsChanged() {
 	if (shownKind != Kind::TtmpFolder)
 		return;
 
-	// The same folders and packs in the same order: refresh what they show; else build the page anew, keeping the filter.
 	std::vector<std::filesystem::path> packs;
 	if (const auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks(); sqpacks && m_ttmpPage && m_ttmpPage->Folder) {
 		const auto lock = sqpacks->LockTtmps();
@@ -2608,18 +2807,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpFolderRows(const 
 		const auto lock = sqpacks->LockTtmps();
 		if (folder.empty()) {
 			page->Folder = sqpacks->GetTtmps();
-		} else {
-			const std::function<void(const std::shared_ptr<NestedTtmp>&)> find = [&](const std::shared_ptr<NestedTtmp>& parent) {
-				for (const auto& child : *parent->Children) {
-					if (!child->IsGroup())
-						continue;
-					if (child->Path == folder)
-						page->Folder = child;
-					else
-						find(child);
-				}
-			};
-			find(sqpacks->GetTtmps());
+		} else if (auto found = FindTtmpNode(sqpacks->GetTtmps(), folder); found && found->IsGroup()) {
+			page->Folder = std::move(found);
 		}
 		if (page->Folder) {
 			for (const auto& child : *page->Folder->Children) {
@@ -2636,18 +2825,43 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpFolderRows(const 
 	}
 	m_ttmpPage = page;
 
-	// The top level has neither an enable switch nor a name.
 	const auto pFolder = page->Folder;
 	if (folder.empty()) {
 		CreateActionRow(importAndRefresh);
 	} else {
 		CreateEnabledRow(
-			[pFolder] { return pFolder->Enabled; },
-			[this, pFolder] { SetTtmpEnabled(*pFolder, !pFolder->Enabled); },
+			[this, pFolder] {
+				const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+				if (!currentSqpacks)
+					return false;
+				const auto lock = currentSqpacks->LockTtmps();
+				return pFolder->Enabled;
+			},
+			[this, pFolder] {
+				bool nextEnabled;
+				{
+					const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+					if (!currentSqpacks)
+						return;
+					const auto lock = currentSqpacks->LockTtmps();
+					nextEnabled = !pFolder->Enabled;
+				}
+				SetTtmpEnabled(*pFolder, nextEnabled);
+			},
 			{
 				{rt.GetStringRes(IDS_SETTINGS_TTMP_RENAME), [this] { RenameShownTtmp(); }},
 				{rt.GetStringRes(IDS_SETTINGS_TTMP_MOVETO), [this, pFolder] { ShowTtmpMoveMenu({pFolder}); }},
-				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [this, pFolder] { OpenInExplorer(m_hWndOwner, pFolder->Path); }},
+				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [this, pFolder] {
+					std::filesystem::path targetPath;
+					{
+						const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+						if (!currentSqpacks)
+							return;
+						const auto lock = currentSqpacks->LockTtmps();
+						targetPath = pFolder->Path;
+					}
+					OpenInExplorer(m_hWndOwner, targetPath);
+				}},
 				{{}, {}},
 				importAndRefresh[0],
 				importAndRefresh[1],
@@ -2666,7 +2880,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpFolderRows(const 
 		m_ttmpFilter = GetWindowString(filterRow.Control);
 		FilterTtmps();
 	};
-	// Before CommitOnChange: setting the text notifies a change at once.
+	// Set text before enabling CommitOnChange so initialization does not trigger filtering.
 	SetWindowTextW(filterRow.Control, m_ttmpFilter.c_str());
 	filterRow.CommitOnChange = true;
 
@@ -2691,7 +2905,11 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpFolderRows(const 
 		{.Title = rt.GetStringRes(IDS_SETTINGS_TTMP_STATUS), .Kind = GridView::CellKind::ReadOnly, .Width = 120},
 	}, {
 		.GetRowCount = [page] { return page->Shown.size(); },
-		.GetText = [packAt, requiresRestart, folderStatus](size_t row, size_t column) -> std::wstring {
+		.GetText = [this, page, packAt, requiresRestart, folderStatus](size_t row, size_t column) -> std::wstring {
+			const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+			if (!currentSqpacks || row >= page->Shown.size())
+				return {};
+			const auto lock = currentSqpacks->LockTtmps();
 			const auto& item = packAt(row);
 			if (!item.Ttmp)
 				return column == 1 ? item.Path.filename().wstring() : column == 4 ? folderStatus : std::wstring();
@@ -2704,23 +2922,39 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpFolderRows(const 
 				default: return {};
 			}
 		},
-		.GetChecked = [packAt](size_t row, size_t) { return packAt(row).Enabled; },
-		.SetChecked = [this, packAt](size_t row, size_t, bool checked) { SetTtmpEnabled(packAt(row), checked); },
+		.GetChecked = [this, page, packAt](size_t row, size_t) {
+			const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+			if (!currentSqpacks || row >= page->Shown.size())
+				return false;
+			const auto lock = currentSqpacks->LockTtmps();
+			return packAt(row).Enabled;
+		},
+		.SetChecked = [this, page, packAt](size_t row, size_t, bool checked) {
+			if (row < page->Shown.size())
+				SetTtmpEnabled(packAt(row), checked);
+		},
 		.MoveRow = [this, page](size_t from, size_t to) {
-			// Unfiltered only: a filtered order doesn't tell where they go among the rest.
+			// Disallow reordering while filtered because the full-folder target index is ambiguous.
 			if (!Trim(m_ttmpFilter).empty()) {
 				MessageBeep(MB_ICONWARNING);
 				return;
 			}
-			// Every child of the folder is listed, so the list in its new order is the folder's.
 			auto children = page->Items;
 			MoveWithin(children, from, to);
-			auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
-			RunTtmpOperation([&] { sqpacks->SetTtmpOrder(page->Folder, children); });
+			auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+			if (!currentSqpacks)
+				return;
+			RunTtmpOperation([&] { currentSqpacks->SetTtmpOrder(page->Folder, children); });
 		},
-		.Activate = [this, packAt](size_t row) {
+		.Activate = [this, page, packAt](size_t row) {
 			// Posted, so the grid is done with the click before the page it is on goes.
-			m_ttmpPackToSelect = packAt(row).Path;
+			const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+			if (!currentSqpacks || row >= page->Shown.size())
+				return;
+			{
+				const auto lock = currentSqpacks->LockTtmps();
+				m_ttmpPackToSelect = packAt(row).Path;
+			}
 			PostMessageW(m_hWnd, WmSelectTtmpPack, 0, 0);
 		},
 		.ShowContextMenu = [this, selected](size_t, POINT ptScreen) {
@@ -2728,50 +2962,74 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpFolderRows(const 
 			if (packs.empty())
 				return;
 			const auto single = packs.size() == 1;
-			const auto onlyPacks = std::ranges::all_of(packs, [](const auto& item) { return item->Ttmp.has_value(); });
+			bool onlyPacks = false;
+			std::filesystem::path firstPath;
+			{
+				const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+				if (!currentSqpacks)
+					return;
+				const auto lock = currentSqpacks->LockTtmps();
+				onlyPacks = std::ranges::all_of(packs, [](const auto& item) { return item->Ttmp.has_value(); });
+				firstPath = packs.front()->Path;
+			}
 			const auto& rt = m_config->Runtime;
-			ShowPopupMenu(m_hWnd, ptScreen, {
-				{rt.GetStringRes(IDS_SETTINGS_TTMP_RENAME), [&] { RenameTtmpInTree(packs.front()->Path); }, single},
-				{rt.GetStringRes(IDS_SETTINGS_TTMP_MOVETO), [&] { ShowTtmpMoveMenu(packs); }},
-				{rt.GetStringRes(IDS_SETTINGS_TTMP_MOVETONEWFOLDER), [&] { MoveTtmpToNewFolder(packs); }},
+			ShowPopupMenu(ptScreen, {
+				{rt.GetStringRes(IDS_SETTINGS_TTMP_RENAME), [this, firstPath] { RenameTtmpInTree(firstPath); }, single},
+				{rt.GetStringRes(IDS_SETTINGS_TTMP_MOVETO), [this, packs] { ShowTtmpMoveMenu(packs); }},
+				{rt.GetStringRes(IDS_SETTINGS_TTMP_MOVETONEWFOLDER), [this, packs] { MoveTtmpToNewFolder(packs); }},
 				{},
-				{rt.GetStringRes(IDS_SETTINGS_PATCHCODE_DELETE), [&] { DeleteTtmps(packs); }, onlyPacks},
-				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [&] { OpenInExplorer(m_hWndOwner, packs.front()->Path); }, single},
+				{rt.GetStringRes(IDS_SETTINGS_PATCHCODE_DELETE), [this, packs] { DeleteTtmps(packs); }, onlyPacks},
+				{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [this, firstPath] { OpenInExplorer(m_hWndOwner, firstPath); }, single},
 			});
 		},
 		.MultiSelect = true,
 		.SetCheckedRows = [this, page](const std::vector<size_t>& rows, size_t, bool checked) {
-			// Saved each, and applied to the game once.
-			auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
-			if (!sqpacks || rows.empty())
+			auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+			if (!currentSqpacks || rows.empty())
 				return;
 			try {
 				std::vector<std::shared_ptr<NestedTtmp>> packs;
 				{
-					const auto lock = sqpacks->LockTtmps();
+					const auto lock = currentSqpacks->LockTtmps();
 					for (const auto row : rows) {
+						if (row >= page->Shown.size())
+							continue;
 						packs.push_back(page->Items[page->Shown[row]]);
 						packs.back()->Enabled = checked;
 					}
 				}
 				for (size_t i = 0; i < packs.size(); ++i)
-					sqpacks->ApplyTtmpChanges(*packs[i], i + 1 == packs.size());
+					currentSqpacks->ApplyTtmpChanges(*packs[i], i + 1 == packs.size());
 			} catch (const std::exception& e) {
+				const auto defer = DeferPageRebuild();
 				Dll::MessageBoxF(m_hWndOwner, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 			}
 		},
 		.KeyDown = [this, selected](UINT vk) {
 			if (vk == VK_DELETE) {
-				// Packs only: a folder is deleted by deleting what is in it.
-				if (const auto items = selected(); std::ranges::all_of(items, [](const auto& item) { return item->Ttmp.has_value(); }))
+				// Only packs can be deleted directly.
+				const auto items = selected();
+				bool onlyPacks = false;
+				if (const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks()) {
+					const auto lock = currentSqpacks->LockTtmps();
+					onlyPacks = std::ranges::all_of(items, [](const auto& item) { return item->Ttmp.has_value(); });
+				}
+				if (onlyPacks)
 					DeleteTtmps(items);
 				else
 					MessageBeep(MB_ICONWARNING);
 				return true;
 			}
 			if (vk == VK_F2) {
-				if (const auto packs = selected(); packs.size() == 1)
-					RenameTtmpInTree(packs.front()->Path);
+				if (const auto packs = selected(); packs.size() == 1) {
+					std::filesystem::path firstPath;
+					if (const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks()) {
+						const auto lock = currentSqpacks->LockTtmps();
+						firstPath = packs.front()->Path;
+					}
+					if (!firstPath.empty())
+						RenameTtmpInTree(firstPath);
+				}
 				return true;
 			}
 			return false;
@@ -2794,19 +3052,21 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::FilterTtmps() {
 	};
 	const auto needle = lower(Trim(m_ttmpFilter));
 	page->Shown.clear();
-	for (size_t i = 0; i < page->Items.size(); ++i) {
-		const auto& item = *page->Items[i];
-		const auto name = item.Ttmp ? Wide(item.Ttmp->DisplayName()) : item.Path.filename().wstring();
-		const auto author = item.Ttmp ? Wide(item.Ttmp->List.Author) : std::wstring();
-		if (needle.empty() || lower(name).find(needle) != std::wstring::npos || lower(author).find(needle) != std::wstring::npos)
-			page->Shown.push_back(i);
+	if (const auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks()) {
+		const auto lock = sqpacks->LockTtmps();
+		for (size_t i = 0; i < page->Items.size(); ++i) {
+			const auto& item = *page->Items[i];
+			const auto name = item.Ttmp ? Wide(item.Ttmp->DisplayName()) : item.Path.filename().wstring();
+			const auto author = item.Ttmp ? Wide(item.Ttmp->List.Author) : std::wstring();
+			if (needle.empty() || lower(name).find(needle) != std::wstring::npos || lower(author).find(needle) != std::wstring::npos)
+				page->Shown.push_back(i);
+		}
 	}
 	page->Grid->ClearSelection();
 	page->Grid->Refresh();
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpProfileRow() {
-	// Selected as the library picks it: the active one, or else the first; shown only with more than one.
 	auto& item = m_config->Runtime.Modding.Ttmp.ChoicesFiles;
 	const auto profiles = item.Value();
 	PostOnChange(item, WmRebuildPage);
@@ -2845,15 +3105,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpPackRows(const st
 	std::shared_ptr<NestedTtmp> pack;
 	{
 		const auto lock = sqpacks->LockTtmps();
-		const std::function<void(const std::shared_ptr<NestedTtmp>&)> find = [&](const std::shared_ptr<NestedTtmp>& parent) {
-			for (const auto& child : *parent->Children) {
-				if (child->IsGroup())
-					find(child);
-				else if (child->Ttmp && child->Path == path)
-					pack = child;
-			}
-		};
-		find(sqpacks->GetTtmps());
+		if (auto found = FindTtmpNode(sqpacks->GetTtmps(), path); found && found->Ttmp)
+			pack = std::move(found);
 	}
 	if (!pack) {
 		CreateNoteRow(GetMenuText(IDR_TRAY_MENU, ID_MODDING_TTMP_NOENTRY));
@@ -2861,37 +3114,52 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpPackRows(const st
 	}
 
 	CreateEnabledRow(
-		[pack] { return pack->Enabled; },
-		[this, pack] { SetTtmpEnabled(*pack, !pack->Enabled); },
+		[this, pack] {
+			const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+			if (!currentSqpacks)
+				return false;
+			const auto lock = currentSqpacks->LockTtmps();
+			return pack->Enabled;
+		},
+		[this, pack] {
+			bool nextEnabled;
+			{
+				const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+				if (!currentSqpacks)
+					return;
+				const auto lock = currentSqpacks->LockTtmps();
+				nextEnabled = !pack->Enabled;
+			}
+			SetTtmpEnabled(*pack, nextEnabled);
+		},
 		{
 			{rt.GetStringRes(IDS_SETTINGS_TTMP_RENAME), [this] { RenameShownTtmp(); }},
 			{rt.GetStringRes(IDS_SETTINGS_TTMP_MOVETO), [this, pack] { ShowTtmpMoveMenu({pack}); }},
 			{rt.GetStringRes(IDS_SETTINGS_TTMP_MOVETONEWFOLDER), [this, pack] { MoveTtmpToNewFolder({pack}); }},
 			{{}, {}},
 			{rt.GetStringRes(IDS_SETTINGS_PATCHCODE_DELETE), [this, pack] { DeleteTtmps({pack}); }},
-			{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [this, pack] { OpenInExplorer(m_hWndOwner, pack->Path); }},
+			{rt.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [this, pack] {
+				std::filesystem::path targetPath;
+				{
+					const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+					if (!currentSqpacks)
+						return;
+					const auto lock = currentSqpacks->LockTtmps();
+					targetPath = pack->Path;
+				}
+				OpenInExplorer(m_hWndOwner, targetPath);
+			}},
 		});
 	AddTtmpDetailRows(pack);
 }
 
 std::shared_ptr<XivAlexander::Apps::MainApp::Features::Modding::NestedTtmp> XivAlexander::Apps::MainApp::Window::SettingsView::FindTtmp(const std::filesystem::path& path) const {
-	using Features::Modding::NestedTtmp;
 	const auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
 	if (!sqpacks || path.empty())
 		return nullptr;
 
 	const auto lock = sqpacks->LockTtmps();
-	std::shared_ptr<NestedTtmp> found;
-	const std::function<void(const std::shared_ptr<NestedTtmp>&)> find = [&](const std::shared_ptr<NestedTtmp>& parent) {
-		for (const auto& child : *parent->Children) {
-			if (child->Path == path)
-				found = child;
-			else if (child->IsGroup())
-				find(child);
-		}
-	};
-	find(sqpacks->GetTtmps());
-	return found;
+	return FindTtmpNode(sqpacks->GetTtmps(), path);
 }
 
 bool XivAlexander::Apps::MainApp::Window::SettingsView::RunTtmpOperation(const std::function<void()>& operation, std::filesystem::path reselect) {
@@ -2906,13 +3174,13 @@ bool XivAlexander::Apps::MainApp::Window::SettingsView::RunTtmpOperation(const s
 		SetCursor(hPrevCursor);
 		m_ttmpToReselect.clear();
 		m_ttmpRenameAfterReselect = false;
+		const auto defer = DeferPageRebuild();
 		Dll::MessageBoxF(m_hWndOwner, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 		return false;
 	}
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::RenameShownTtmp() {
-	// In the tree, where the shown one is selected.
 	if (!m_pNode || m_pNode->TtmpPath.empty() || (m_pNode->Kind != TreeNode::NodeKind::TtmpFolder && m_pNode->Kind != TreeNode::NodeKind::TtmpPack))
 		return;
 	SetFocus(m_hTree);
@@ -2925,12 +3193,21 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ShowTtmpMoveMenu(std::ve
 	if (!sqpacks || items.empty())
 		return;
 
-	// Each searched directory's top level, then the nested folders; where a single item already is, is grayed.
 	std::vector<PopupMenuItem> menu;
-	const auto parent = items.front()->Path.parent_path();
+	std::filesystem::path parent;
+	std::filesystem::path singleFilename;
+	{
+		const auto lock = sqpacks->LockTtmps();
+		parent = items.front()->Path.parent_path();
+		if (items.size() == 1)
+			singleFilename = items.front()->Path.filename();
+	}
 	const auto add = [&](const std::filesystem::path& dir, const std::wstring& label) {
-		menu.push_back({label, [this, &sqpacks, &items, dir] {
-			RunTtmpOperation([&] { sqpacks->MoveTtmps(items, dir); }, items.size() == 1 ? dir / items.front()->Path.filename() : std::filesystem::path());
+		menu.push_back({label, [this, items, dir, singleFilename] {
+			auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+			if (!currentSqpacks)
+				return;
+			RunTtmpOperation([&] { currentSqpacks->MoveTtmps(items, dir); }, singleFilename.empty() ? std::filesystem::path() : dir / singleFilename);
 		}, items.size() != 1 || dir != parent});
 	};
 	for (const auto& dir : sqpacks->GetTtmpSearchDirectories())
@@ -2952,7 +3229,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ShowTtmpMoveMenu(std::ve
 
 	POINT pt{};
 	GetCursorPos(&pt);
-	ShowPopupMenu(m_hWnd, pt, menu);
+	ShowPopupMenu(pt, menu);
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::MoveTtmpToNewFolder(const std::vector<std::shared_ptr<Features::Modding::NestedTtmp>>& items) {
@@ -2960,17 +3237,19 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::MoveTtmpToNewFolder(cons
 	if (!sqpacks || items.empty())
 		return;
 
-	// Next to the first, under a name not taken, to be named in the tree.
-	const auto parent = items.front()->Path.parent_path();
+	std::filesystem::path parent;
+	{
+		const auto lock = sqpacks->LockTtmps();
+		parent = items.front()->Path.parent_path();
+	}
 	const std::wstring baseName = m_config->Runtime.GetStringRes(IDS_SETTINGS_TTMP_NEWFOLDER);
 	auto name = baseName;
 	std::error_code ec;
 	for (auto i = 2; exists(parent / name, ec); ++i)
 		name = std::format(L"{} ({})", baseName, i);
 
-	std::filesystem::path created;
 	m_ttmpRenameAfterReselect = true;
-	RunTtmpOperation([&] { created = sqpacks->CreateTtmpFolder(parent, name, items); }, parent / name);
+	RunTtmpOperation([&] { sqpacks->CreateTtmpFolder(parent, name, items); }, parent / name);
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::RenameTtmpInTree(const std::filesystem::path& path) {
@@ -2981,65 +3260,119 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::RenameTtmpInTree(const s
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddTtmpDetailRows(const std::shared_ptr<Features::Modding::NestedTtmp>& pack) {
-	const auto& set = *pack->Ttmp;
-	const auto& list = set.List;
-	auto heading = Wide(set.DisplayName());
-	if (!list.Author.empty() && !list.Version.empty())
-		heading += std::format(L" - {}, {}", Wide(list.Author), Wide(list.Version));
-	else if (!list.Author.empty() || !list.Version.empty())
-		heading += std::format(L" - {}", Wide(list.Author.empty() ? list.Version : list.Author));
+	struct OptionSnapshot {
+		std::wstring Label;
+		size_t OptionIndex = 0;
+	};
+	struct GroupSnapshot {
+		std::wstring Heading;
+		SelectionMode Mode = SelectionMode::Single;
+		size_t PageIndex = 0;
+		size_t GroupIndex = 0;
+		std::vector<OptionSnapshot> Options;
+		std::wstring Descriptions;
+	};
+
+	std::wstring heading;
+	std::wstring description;
+	std::wstring url;
+	bool allocated = false;
+	std::vector<GroupSnapshot> groupSnapshots;
+	{
+		const auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+		if (!sqpacks)
+			return;
+		const auto lock = sqpacks->LockTtmps();
+		if (!pack->Ttmp)
+			return;
+		const auto& set = *pack->Ttmp;
+		const auto& list = set.List;
+		heading = Wide(set.DisplayName());
+		if (!list.Author.empty() && !list.Version.empty())
+			heading += std::format(L" - {}, {}", Wide(list.Author), Wide(list.Version));
+		else if (!list.Author.empty() || !list.Version.empty())
+			heading += std::format(L" - {}", Wide(list.Author.empty() ? list.Version : list.Author));
+		if (!list.Description.empty())
+			description = Wide(list.Description);
+		allocated = set.Allocated;
+		if (!list.Url.empty())
+			url = Wide(list.Url);
+
+		for (size_t pageIndex = 0; pageIndex < list.ModPackPages.size(); ++pageIndex) {
+			const auto& groups = list.ModPackPages[pageIndex].ModGroups;
+			for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
+				const auto& group = groups[groupIndex];
+				if (group.OptionList.empty())
+					continue;
+				GroupSnapshot snapshot{
+					.Heading = Wide(group.GroupName),
+					.Mode = group.SelectionType == "Multi" ? SelectionMode::Multi : SelectionMode::Single,
+					.PageIndex = pageIndex,
+					.GroupIndex = groupIndex,
+				};
+				std::string descriptions;
+				for (size_t optionIndex = 0; optionIndex < group.OptionList.size(); ++optionIndex) {
+					const auto& option = group.OptionList[optionIndex];
+					auto label = option.Name.empty() ? std::string("-") : option.Name;
+					if (!option.GroupName.empty() && option.GroupName != group.GroupName)
+						label += std::format(" ({})", option.GroupName);
+					snapshot.Options.push_back({Wide(label), optionIndex});
+					if (!option.Description.empty())
+						descriptions += std::format("{}* {}: {}", descriptions.empty() ? "" : "\n", option.Name.empty() ? "-" : option.Name, option.Description);
+				}
+				if (!descriptions.empty())
+					snapshot.Descriptions = Wide(descriptions);
+				groupSnapshots.push_back(std::move(snapshot));
+			}
+		}
+	}
+
 	CreateHeadingRow(heading);
-	if (!list.Description.empty())
-		CreateRichTextRow(Wide(list.Description));
-	if (!set.Allocated)
+	if (!description.empty())
+		CreateRichTextRow(description);
+	if (!allocated)
 		CreateNoteRow(GetMenuText(IDR_TRAY_MENU, ID_MODDING_TTMP_ENTRY_REQUIRESRESTART));
-	if (!list.Url.empty()) {
-		CreateActionRow({{GetMenuText(IDR_TRAY_MENU, ID_HELP_OPENHOMEPAGE), [this, url = Wide(list.Url)] {
+	if (!url.empty()) {
+		CreateActionRow({{GetMenuText(IDR_TRAY_MENU, ID_HELP_OPENHOMEPAGE), [this, url] {
 			try {
 				Utils::Win32::ShellExecutePathOrThrow(url, m_hWndOwner);
 			} catch (const std::exception& e) {
+				const auto defer = DeferPageRebuild();
 				Dll::MessageBoxF(m_hWndOwner, MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 			}
 		}}});
 	}
 
 	auto flowGroup = 0;
-	for (size_t pageIndex = 0; pageIndex < list.ModPackPages.size(); ++pageIndex) {
-		const auto& groups = list.ModPackPages[pageIndex].ModGroups;
-		for (size_t groupIndex = 0; groupIndex < groups.size(); ++groupIndex) {
-			const auto& group = groups[groupIndex];
-			if (group.OptionList.empty())
-				continue;
-
-			const auto multiple = group.SelectionType == "Multi";
-			CreateHeadingRow(Wide(group.GroupName));
-			++flowGroup;
-			std::string descriptions;
-			for (size_t optionIndex = 0; optionIndex < group.OptionList.size(); ++optionIndex) {
-				const auto& option = group.OptionList[optionIndex];
-				auto label = option.Name.empty() ? std::string("-") : option.Name;
-				if (!option.GroupName.empty() && option.GroupName != group.GroupName)
-					label += std::format(" ({})", option.GroupName);
-				CreateChoiceRow(Wide(label), true,
-					[pack, pageIndex, groupIndex, optionIndex] {
-						try {
-							for (const auto& chosen : pack->Ttmp->Choices.at(pageIndex).at(groupIndex)) {
-								if (chosen.get<size_t>() == optionIndex)
-									return true;
-							}
-						} catch (...) {
-							// Not chosen, if the choices can't be read.
-						}
+	for (const auto& group : groupSnapshots) {
+		CreateHeadingRow(group.Heading);
+		++flowGroup;
+		const auto choiceKind = group.Mode == SelectionMode::Multi ? ChoiceKind::Check : ChoiceKind::Radio;
+		for (const auto& option : group.Options) {
+			CreateChoiceRow(option.Label, true,
+				[this, pack, pageIndex = group.PageIndex, groupIndex = group.GroupIndex, optionIndex = option.OptionIndex] {
+					const auto& currentSqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
+					if (!currentSqpacks)
 						return false;
-					},
-					[this, pack, pageIndex, groupIndex, optionIndex, multiple] { ChooseTtmpOption(pack, pageIndex, groupIndex, optionIndex, multiple); },
-					multiple, flowGroup);
-				if (!option.Description.empty())
-					descriptions += std::format("{}* {}: {}", descriptions.empty() ? "" : "\n", option.Name.empty() ? "-" : option.Name, option.Description);
-			}
-			if (!descriptions.empty())
-				CreateNoteRow(Wide(descriptions));
+					const auto lock = currentSqpacks->LockTtmps();
+					if (!pack->Ttmp)
+						return false;
+					try {
+						for (const auto& chosen : pack->Ttmp->Choices.at(pageIndex).at(groupIndex)) {
+							if (chosen.get<size_t>() == optionIndex)
+								return true;
+						}
+					} catch (...) {
+					}
+					return false;
+				},
+				[this, pack, pageIndex = group.PageIndex, groupIndex = group.GroupIndex, optionIndex = option.OptionIndex, mode = group.Mode] {
+					ChooseTtmpOption(pack, pageIndex, groupIndex, optionIndex, mode);
+				},
+				choiceKind, flowGroup);
 		}
+		if (!group.Descriptions.empty())
+			CreateNoteRow(group.Descriptions);
 	}
 }
 
@@ -3054,19 +3387,22 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::SetTtmpEnabled(Features:
 		}
 		sqpacks->ApplyTtmpChanges(nestedTtmp);
 	} catch (const std::exception& e) {
+		const auto defer = DeferPageRebuild();
 		Dll::MessageBoxF(m_hWndOwner, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 	}
 }
 
-void XivAlexander::Apps::MainApp::Window::SettingsView::ChooseTtmpOption(const std::shared_ptr<Features::Modding::NestedTtmp>& pack, size_t pageIndex, size_t groupIndex, size_t optionIndex, bool multiple) {
+void XivAlexander::Apps::MainApp::Window::SettingsView::ChooseTtmpOption(const std::shared_ptr<Features::Modding::NestedTtmp>& pack, size_t pageIndex, size_t groupIndex, size_t optionIndex, SelectionMode selectionMode) {
 	auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
 	if (!sqpacks)
 		return;
 	try {
 		{
 			const auto lock = sqpacks->LockTtmps();
+			if (!pack->Ttmp)
+				return;
 			auto& page = pack->Ttmp->Choices.at(pageIndex);
-			if (multiple) {
+			if (selectionMode == SelectionMode::Multi) {
 				auto chosen = page.at(groupIndex).get<std::set<size_t>>();
 				if (!chosen.erase(optionIndex))
 					chosen.insert(optionIndex);
@@ -3077,22 +3413,34 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ChooseTtmpOption(const s
 		}
 		sqpacks->ApplyTtmpChanges(*pack);
 	} catch (const std::exception& e) {
+		const auto defer = DeferPageRebuild();
 		Dll::MessageBoxF(m_hWndOwner, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 	}
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::DeleteTtmps(const std::vector<std::shared_ptr<Features::Modding::NestedTtmp>>& packs) {
 	auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
-	std::vector<std::filesystem::path> lists;
-	for (const auto& pack : packs) {
-		if (pack->Ttmp)
-			lists.push_back(pack->Ttmp->ListPath);
-	}
-	if (!sqpacks || lists.empty())
+	if (!sqpacks)
 		return;
 
+	std::vector<std::filesystem::path> lists;
+	std::string firstName;
+	{
+		const auto lock = sqpacks->LockTtmps();
+		for (const auto& pack : packs) {
+			if (pack->Ttmp) {
+				if (lists.empty())
+					firstName = pack->Ttmp->DisplayName();
+				lists.push_back(pack->Ttmp->ListPath);
+			}
+		}
+	}
+	if (lists.empty())
+		return;
+
+	const auto defer = DeferPageRebuild();
 	const auto message = lists.size() == 1
-		? m_config->Runtime.FormatStringRes(IDS_SETTINGS_TTMP_CONFIRMDELETE, Wide(packs.front()->Ttmp->DisplayName()), lists.front().wstring())
+		? m_config->Runtime.FormatStringRes(IDS_SETTINGS_TTMP_CONFIRMDELETE, Wide(firstName), lists.front().wstring())
 		: m_config->Runtime.FormatStringRes(IDS_SETTINGS_TTMP_CONFIRMDELETEMANY, lists.size());
 	if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, message) != IDYES)
 		return;
@@ -3105,7 +3453,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::DeleteTtmps(const std::v
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddFallbackPriorityRows() {
-	// Every language in the order used: those not listed come after the listed, so moving one lists them all.
 	auto& rt = m_config->Runtime;
 	auto& item = rt.Modding.Languages.FallbackPriority;
 	CreateListGridRow(item, IDS_SETTINGS_FALLBACK_DESC, 190, {
@@ -3128,7 +3475,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddForcedLanguageRows() 
 		{.Title = rt.GetStringRes(IDS_SETTINGS_GRID_ENABLED), .Kind = GridView::CellKind::Check, .Width = 60},
 		{.Title = rt.GetStringRes(IDS_SETTINGS_GRID_NAME), .Width = 220},
 		{.Title = rt.GetStringRes(IDS_SETTINGS_GRID_LANGUAGE), .Kind = GridView::CellKind::ComboEdit, .Width = 100, .GetChoices = [](size_t) {
-			// The voice files' suffixes.
 			std::vector<std::wstring> codes;
 			for (auto i = 1; i <= static_cast<int>(xivres::game_language::TraditionalChinese); ++i) {
 				if (const auto code = Wide(xivres::game_language_code(static_cast<xivres::game_language>(i))); std::ranges::find(codes, code) == codes.end())
@@ -3147,7 +3493,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddForcedLanguageRows() 
 		.GetEditText = [&item](size_t row, size_t column) { const auto entry = item.Value()[row]; return Wide(column == 1 ? entry.Name : entry.Language); },
 		.GetChecked = [&item](size_t row, size_t) { return item.Value()[row].Enabled; },
 		.SetText = [&item](size_t row, size_t column, const std::wstring& text) {
-			EditAt(item, row, [&](ForcedCharacterLanguage& entry) { (column == 1 ? entry.Name : entry.Language) = Utf8(xivres::util::trim(text)); });
+			EditAt(item, row, [&](ForcedCharacterLanguage& entry) { (column == 1 ? entry.Name : entry.Language) = Utf8(Trim(text)); });
 			return true;
 		},
 		.SetChecked = [&item](size_t row, size_t, bool checked) {
@@ -3176,7 +3522,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddChoicesFileRows() {
 		.GetEditText = [&item](size_t row, size_t column) { const auto profile = item.Value()[row]; return Wide(column == 1 ? profile.Name : profile.FileName); },
 		.GetChecked = [&item](size_t row, size_t) { return item.Value()[row].Active; },
 		.SetText = [&item](size_t row, size_t column, const std::wstring& text) {
-			const auto value = Utf8(xivres::util::trim(text));
+			const auto value = Utf8(Trim(text));
 			if (column == 2 && value.find_first_of("\\/:*?\"<>|") != std::string::npos)
 				return false;
 			EditAt(item, row, [&](ChoicesProfile& profile) { (column == 1 ? profile.Name : profile.FileName) = value; });
@@ -3200,7 +3546,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddEdgeRows() {
 		auto config = edge.Value();
 		config.Enabled = !config.Enabled;
 		edge = config;
-	}, true);
+	}, ChoiceKind::Check);
 	m_rows.back()->Bold = true;
 	SendMessageW(m_rows.back()->Control, WM_SETFONT, reinterpret_cast<WPARAM>(*m_boldFont), FALSE);
 	const auto firstSlider = m_rows.size();
@@ -3219,7 +3565,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddEdgeRows() {
 	CreateSliderRow(rt.GetStringRes(IDS_SETTINGS_EDGE_SOFTNESS), 0, 8, 0.05, [&edge] { return static_cast<double>(edge.Value().Softness); }, setter(&FontReplacementEdgeConfig::Softness));
 	AddHelp(m_rows.size() - 1, IDS_SETTINGS_EDGE_SOFTNESS_DESC);
 
-	// Set while customized; the game's own edge is drawn otherwise.
 	for (auto i = firstSlider; i < m_rows.size(); i++) {
 		auto& row = *m_rows[i];
 		row.Refresh = [&row, &edge, refresh = std::move(row.Refresh)] {
@@ -3238,7 +3583,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSubpixelRows() {
 	auto& mode = rt.FontReplacement.Subpixel;
 	auto& vertical = rt.FontReplacement.VerticalSubpixel;
 
-	// System takes every value from Windows, which are shown then; the stripe orders take the ones set here.
 	const auto own = [&mode] { return mode.Value() != FontReplacementSubpixelMode::Off && mode.Value() != FontReplacementSubpixelMode::System; };
 	const auto isVertical = [&mode] { return mode.Value() == FontReplacementSubpixelMode::VerticalRgb || mode.Value() == FontReplacementSubpixelMode::VerticalBgr; };
 	const auto windows = [this] {
@@ -3249,11 +3593,11 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSubpixelRows() {
 
 	CreateChoiceRow(GetItemLabel(clearType), true, [&mode] { return mode.Value() != FontReplacementSubpixelMode::Off; }, [&mode] {
 		mode = mode.Value() == FontReplacementSubpixelMode::Off ? FontReplacementSubpixelMode::System : FontReplacementSubpixelMode::Off;
-	}, true);
+	}, ChoiceKind::Check);
 	m_rows.back()->Bold = true;
 	SendMessageW(m_rows.back()->Control, WM_SETFONT, reinterpret_cast<WPARAM>(*m_boldFont), FALSE);
 
-	static constexpr std::array layouts{
+	static constexpr std::array Layouts{
 		FontReplacementSubpixelMode::System,
 		FontReplacementSubpixelMode::Rgb,
 		FontReplacementSubpixelMode::Bgr,
@@ -3267,26 +3611,26 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSubpixelRows() {
 		rt.GetStringRes(IDS_SETTINGS_SUBPIXEL_VRGB),
 		rt.GetStringRes(IDS_SETTINGS_SUBPIXEL_VBGR),
 	}, [&mode] {
-		const auto it = std::ranges::find(layouts, mode.Value());
-		return it == layouts.end() ? 0 : static_cast<int>(it - layouts.begin());
+		const auto it = std::ranges::find(Layouts, mode.Value());
+		return it == Layouts.end() ? 0 : static_cast<int>(it - Layouts.begin());
 	}, [&mode, &clearType, windows](int choice) {
 		// The first choice of a stripe order starts from Windows' values.
-		if (layouts[choice] != FontReplacementSubpixelMode::System && clearType.Value() == FontReplacementClearTypeConfig{})
+		if (Layouts[choice] != FontReplacementSubpixelMode::System && clearType.Value() == FontReplacementClearTypeConfig{})
 			clearType = windows();
-		mode = layouts[choice];
+		mode = Layouts[choice];
 	});
 	AddHelp(m_rows.size() - 1, IDS_SETTINGS_SUBPIXEL_DESC);
 	const auto firstRow = m_rows.size() - 1;
 
-	static constexpr std::array renderers{FontReplacementVerticalSubpixelRenderer::FreeType, FontReplacementVerticalSubpixelRenderer::DirectWrite};
+	static constexpr std::array Renderers{FontReplacementVerticalSubpixelRenderer::FreeType, FontReplacementVerticalSubpixelRenderer::DirectWrite};
 	CreateComboRow(GetItemLabel(vertical), {
 		rt.GetStringRes(IDS_SETTINGS_SUBPIXEL_VERTICAL_FREETYPE),
 		rt.GetStringRes(IDS_SETTINGS_SUBPIXEL_VERTICAL_DIRECTWRITE),
 	}, [&vertical] {
-		const auto it = std::ranges::find(renderers, vertical.Value());
-		return it == renderers.end() ? 0 : static_cast<int>(it - renderers.begin());
+		const auto it = std::ranges::find(Renderers, vertical.Value());
+		return it == Renderers.end() ? 0 : static_cast<int>(it - Renderers.begin());
 	}, [&vertical](int choice) {
-		vertical = renderers[choice];
+		vertical = Renderers[choice];
 	});
 	AddHelp(m_rows.size() - 1, IDS_SETTINGS_SUBPIXEL_VERTICAL_TIP);
 	const auto rendererRow = m_rows.size() - 1;
@@ -3308,8 +3652,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddSubpixelRows() {
 	CreateSliderRow(rt.GetStringRes(IDS_SETTINGS_CLEARTYPE_GRAYSCALE_CONTRAST), 0, 4, 0.05, [shown] { return static_cast<double>(shown().GrayscaleContrast); }, setter(&FontReplacementClearTypeConfig::GrayscaleContrast));
 	AddHelp(m_rows.size() - 1, IDS_SETTINGS_CLEARTYPE_GRAYSCALE_CONTRAST_TIP);
 
-	// The layout can be chosen while subpixel rendering is on, what draws vertical stripes with one of them, and the values set with
-	// a stripe order; refreshed in place, as rebuilding the page would scroll it to the top.
+	// Refresh in place instead of rebuilding the page to preserve scroll position.
 	for (auto i = firstRow; i < m_rows.size(); i++) {
 		auto& row = *m_rows[i];
 		row.Refresh = [&row, &mode, own, isVertical, refresh = std::move(row.Refresh), layout = i == firstRow, renderer = i == rendererRow] {
@@ -3329,16 +3672,16 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddAtlasRows() {
 	auto& rt = m_config->Runtime;
 	auto& atlas = rt.FontReplacement.Atlas;
 
-	static constexpr std::array formats{FontReplacementAtlasTextureFormat::Bgra8888, FontReplacementAtlasTextureFormat::Bgra4444};
+	static constexpr std::array Formats{FontReplacementAtlasTextureFormat::Bgra8888, FontReplacementAtlasTextureFormat::Bgra4444};
 	CreateComboRow(GetItemLabel(atlas), {
 		rt.GetStringRes(IDS_SETTINGS_ATLAS_FORMAT_8888),
 		rt.GetStringRes(IDS_SETTINGS_ATLAS_FORMAT_4444),
 	}, [&atlas] {
-		const auto it = std::ranges::find(formats, atlas.Value().Format);
-		return it == formats.end() ? 0 : static_cast<int>(it - formats.begin());
+		const auto it = std::ranges::find(Formats, atlas.Value().Format);
+		return it == Formats.end() ? 0 : static_cast<int>(it - Formats.begin());
 	}, [&atlas](int choice) {
 		auto config = atlas.Value();
-		config.Format = formats[choice];
+		config.Format = Formats[choice];
 		atlas = config;
 	});
 	AddHelp(m_rows.size() - 1, IDS_SETTINGS_ATLAS_FORMAT_TIP);
@@ -3352,7 +3695,7 @@ const std::filesystem::path& XivAlexander::Apps::MainApp::Window::SettingsView::
 }
 
 std::vector<std::wstring> XivAlexander::Apps::MainApp::Window::SettingsView::ListPresets() {
-	// Relative to the presets folder, as the sources keep them; skips the font.json of glyph image folders imported with presets.
+	// Paths relative to the presets folder, excluding glyph-image metadata files.
 	std::vector<std::wstring> res;
 	const auto& folder = GetFontPresetFolder();
 	std::error_code ec;
@@ -3369,96 +3712,7 @@ std::vector<std::wstring> XivAlexander::Apps::MainApp::Window::SettingsView::Lis
 	return res;
 }
 
-namespace {
-	bool LessIgnoreCase(std::wstring_view l, std::wstring_view r) {
-		return CompareStringOrdinal(l.data(), static_cast<int>(l.size()), r.data(), static_cast<int>(r.size()), TRUE) == CSTR_LESS_THAN;
-	}
-
-	std::wstring_view LanguageSubtag(std::wstring_view locale) {
-		return locale.substr(0, locale.find(L'-'));
-	}
-
-	// For Chinese: 0 in the simplified script, 1 in the traditional; -1 if neither is told, or not Chinese.
-	int ChineseScript(std::wstring_view locale) {
-		if (!Utils::EqualsI(LanguageSubtag(locale), L"zh"))
-			return -1;
-		for (size_t pos = locale.find(L'-'); pos != std::wstring_view::npos;) {
-			const auto next = locale.find(L'-', pos + 1);
-			const auto subtag = locale.substr(pos + 1, next == std::wstring_view::npos ? std::wstring_view::npos : next - pos - 1);
-			if (Utils::EqualsI(subtag, L"Hans") || Utils::EqualsI(subtag, L"CN") || Utils::EqualsI(subtag, L"SG"))
-				return 0;
-			if (Utils::EqualsI(subtag, L"Hant") || Utils::EqualsI(subtag, L"TW") || Utils::EqualsI(subtag, L"HK") || Utils::EqualsI(subtag, L"MO"))
-				return 1;
-			pos = next;
-		}
-		return -1;
-	}
-
-	std::wstring GetLocalizedString(IDWriteLocalizedStrings* strings, UINT32 index) {
-		UINT32 length = 0;
-		if (FAILED(strings->GetStringLength(index, &length)))
-			return {};
-		std::wstring res(static_cast<size_t>(length) + 1, L'\0');
-		if (FAILED(strings->GetString(index, res.data(), length + 1)))
-			return {};
-		res.resize(length);
-		return res;
-	}
-
-	// Of the first preference it has: exactly, else the neutral language, else the same language (never across the Chinese scripts); else English; else the first.
-	std::wstring GetPreferredLocalizedString(IDWriteLocalizedStrings* strings, std::span<const std::wstring> preferences) {
-		const auto count = strings->GetCount();
-		if (!count)
-			return {};
-
-		std::vector<std::wstring> locales(count);
-		for (UINT32 i = 0; i < count; ++i) {
-			UINT32 length = 0;
-			if (FAILED(strings->GetLocaleNameLength(i, &length)))
-				continue;
-			locales[i].resize(static_cast<size_t>(length) + 1);
-			if (FAILED(strings->GetLocaleName(i, locales[i].data(), length + 1)))
-				locales[i].clear();
-			else
-				locales[i].resize(length);
-		}
-
-		const auto pick = [&]() -> UINT32 {
-			for (const auto& preference : preferences) {
-				UINT32 index = 0;
-				BOOL exists = FALSE;
-				if (SUCCEEDED(strings->FindLocaleName(preference.c_str(), &index, &exists)) && exists)
-					return index;
-
-				const auto language = LanguageSubtag(preference);
-				const auto script = ChineseScript(preference);
-				const auto sameScript = [script](std::wstring_view locale) {
-					const auto other = ChineseScript(locale);
-					return script < 0 || other < 0 || script == other;
-				};
-				for (UINT32 i = 0; i < count; ++i) {
-					if (Utils::EqualsI(locales[i], language))
-						return i;
-				}
-				for (UINT32 i = 0; i < count; ++i) {
-					if (Utils::EqualsI(LanguageSubtag(locales[i]), language) && sameScript(locales[i]))
-						return i;
-				}
-			}
-			for (UINT32 i = 0; i < count; ++i) {
-				if (Utils::EqualsI(LanguageSubtag(locales[i]), L"en"))
-					return i;
-			}
-			return 0;
-		};
-		return GetLocalizedString(strings, pick());
-	}
-
-	const std::wstring EnglishLocale[]{L"en-US"};
-}
-
 const std::vector<XivAlexander::Apps::MainApp::Window::SettingsView::SystemFontFamily>& XivAlexander::Apps::MainApp::Window::SettingsView::ListSystemFontFamilies() {
-	// Read again only when the UI's language changes.
 	const auto language = static_cast<int>(m_config->Runtime.Ui.Language.Value());
 	if (language == m_systemFontFamiliesLanguage)
 		return m_systemFontFamilies;
@@ -3491,7 +3745,6 @@ const std::vector<XivAlexander::Apps::MainApp::Window::SettingsView::SystemFontF
 	const auto [eraseFrom, eraseTo] = std::ranges::unique(families, [](const auto& l, const auto& r) { return Utils::EqualsI(l.Key, r.Key); });
 	families.erase(eraseFrom, eraseTo);
 
-	// A name shown for more than one gets its key, except where it is the key.
 	std::ranges::stable_sort(families, [](const auto& l, const auto& r) { return LessIgnoreCase(l.Display, r.Display); });
 	for (size_t i = 0; i < families.size();) {
 		auto j = i + 1;
@@ -3506,7 +3759,6 @@ const std::vector<XivAlexander::Apps::MainApp::Window::SettingsView::SystemFontF
 		i = j;
 	}
 
-	// As the UI's language sorts them.
 	const auto sortLocale = preferences.empty() ? LOCALE_NAME_USER_DEFAULT : preferences.front().c_str();
 	std::ranges::sort(families, [sortLocale](const SystemFontFamily& l, const SystemFontFamily& r) {
 		const auto order = CompareStringEx(sortLocale, LINGUISTIC_IGNORECASE | SORT_DIGITSASNUMBERS,
@@ -3538,7 +3790,6 @@ std::wstring XivAlexander::Apps::MainApp::Window::SettingsView::SystemFontKey(co
 	if (const auto it = std::ranges::find_if(families, [&](const auto& f) { return Utils::EqualsI(f.Key, name); }); it != families.end())
 		return it->Key;
 
-	// By any of its names, such as one in another language.
 	IDWriteFactoryPtr factory;
 	IDWriteFontCollectionPtr collection;
 	UINT32 index = 0;
@@ -3557,6 +3808,7 @@ std::wstring XivAlexander::Apps::MainApp::Window::SettingsView::SystemFontKey(co
 }
 
 std::optional<XivAlexander::FontReplacementFamilyFont> XivAlexander::Apps::MainApp::Window::SettingsView::ChooseSystemFont(const FontReplacementFamilyFont& current) {
+	const auto defer = DeferPageRebuild();
 	IDWriteFactoryPtr factory;
 	IDWriteGdiInteropPtr interop;
 	IDWriteFontCollectionPtr collection;
@@ -3607,6 +3859,7 @@ std::optional<XivAlexander::FontReplacementFamilyFont> XivAlexander::Apps::MainA
 }
 
 std::optional<std::string> XivAlexander::Apps::MainApp::Window::SettingsView::ChooseFontPreset() {
+	const auto defer = DeferPageRebuild();
 	auto& rt = m_config->Runtime;
 	const auto& folder = GetFontPresetFolder();
 	const auto picked = PickPath(m_hWndOwner, folder, PickKind::Preset, "FontPreset");
@@ -3624,7 +3877,6 @@ std::optional<std::string> XivAlexander::Apps::MainApp::Window::SettingsView::Ch
 	if (const auto relative = canonicalPicked.lexically_relative(canonicalFolder); !relative.empty() && *relative.begin() != L"..")
 		return Utf8(relative.wstring());
 
-	// Glyph image folders it reads are copied along only if under its folder; if any isn't, it can only be used where it is.
 	std::vector<std::filesystem::path> glyphFolders;
 	try {
 		glyphFolders = FontReplacement::Presets::RelativeGlyphImageFolders(*picked);
@@ -3678,7 +3930,7 @@ std::optional<std::string> XivAlexander::Apps::MainApp::Window::SettingsView::Ch
 			}
 
 		case IdInPlace:
-			// As it was picked, not canonical: that may be through another drive's path (a mapped drive's share).
+			// Keep the user-picked path rather than canonicalizing mapped drives.
 			return Utf8(picked->lexically_normal().wstring());
 
 		default:
@@ -3690,7 +3942,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 	auto& rt = m_config->Runtime;
 	auto& item = rt.FontReplacement.Fonts.Families;
 
-	// A family as the defaults have it (on, without sources) is left out.
 	const auto getFamily = [&item, family]() -> FontReplacementFamily {
 		const auto all = item.Snapshot();
 		const auto it = all->find(family);
@@ -3704,7 +3955,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 			all[family] = std::move(settings);
 		item = std::move(all);
 	};
-	// Later sources take priority; the rows list them from the top priority.
+	// Stored lowest-to-highest priority, displayed top-to-bottom.
 	const auto get = [getFamily] {
 		auto sources = getFamily().Sources;
 		std::ranges::reverse(sources);
@@ -3769,6 +4020,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 			{rt.GetStringRes(IDS_SETTINGS_FONT_REMOVEALL), [this, family, get, set, pGrid] {
 				if (get().empty())
 					return;
+				const auto defer = DeferPageRebuild();
 				if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_FONT_CONFIRMREMOVEALL, Wide(family))) != IDYES)
 					return;
 				set({});
@@ -3776,9 +4028,9 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 			}},
 			{{}, {}},
 			{rt.GetStringRes(IDS_SETTINGS_FONT_COPYTOOTHERS), [this, &item, family, getFamily] {
+				const auto defer = DeferPageRebuild();
 				if (Dll::MessageBoxF(m_hWndOwner, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2, m_config->Runtime.FormatStringRes(IDS_SETTINGS_FONT_CONFIRMCOPY, Wide(family))) != IDYES)
 					return;
-				// Only the sources, with their digits; whether the others are on stays as it is.
 				auto all = item.Value();
 				const auto sources = getFamily().Sources;
 				for (const auto& other : m_fontFamilies) {
@@ -3795,7 +4047,11 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 			{rt.GetStringRes(IDS_SETTINGS_FONT_OPENPRESETFOLDER), [this] { OpenInExplorer(m_hWndOwner, GetFontPresetFolder()); }},
 		});
 
-	const auto cellText = [this, &rt, get](size_t row, size_t column, bool editing) -> std::wstring {
+	enum class CellTextMode {
+		Display,
+		Edit,
+	};
+	const auto cellText = [this, &rt, get](size_t row, size_t column, CellTextMode mode) -> std::wstring {
 		const auto sources = get();
 		const auto& source = sources[row];
 		switch (column) {
@@ -3803,7 +4059,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 				return rt.GetStringRes(source.IsPreset() ? IDS_SETTINGS_FONT_SOURCE_PRESET : IDS_SETTINGS_FONT_SOURCE_FONT);
 			case 2:
 				if (source.IsPreset())
-					return editing ? Wide(source.Preset) : std::filesystem::path(Wide(source.Preset)).filename().wstring();
+					return mode == CellTextMode::Edit ? Wide(source.Preset) : std::filesystem::path(Wide(source.Preset)).filename().wstring();
 				return SystemFontDisplayName(source.Font.FamilyName);
 			case 3:
 				return source.IsPreset() ? std::wstring() : NamedValue(rt, FontWeights, source.Font.Weight);
@@ -3832,18 +4088,18 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 		{.Title = rt.GetStringRes(IDS_SETTINGS_FONT_STYLE), .Kind = GridView::CellKind::ComboChoice, .Width = 90, .GetChoices = [&rt](size_t) { return NamedValues(rt, FontStyles); }},
 	}, {
 		.GetRowCount = [get] { return get().size(); },
-		.GetText = [cellText](size_t row, size_t column) { return cellText(row, column, false); },
-		.GetEditText = [cellText](size_t row, size_t column) { return cellText(row, column, true); },
+		.GetText = [cellText](size_t row, size_t column) { return cellText(row, column, CellTextMode::Display); },
+		.GetEditText = [cellText](size_t row, size_t column) { return cellText(row, column, CellTextMode::Edit); },
 		.GetChecked = [get](size_t row, size_t) { return get()[row].Enabled; },
 		.IsEditable = [get](size_t row, size_t column) { return column <= 2 || !get()[row].IsPreset(); },
 		.SetText = [this, edit, parseNumber](size_t row, size_t column, const std::wstring& text) {
-			const auto value = xivres::util::trim(text);
+			const auto value = Trim(text);
 			if (column == 2 && value.empty())
 				return false;
 			edit(row, [&](FontReplacementFamilySource& source) {
 				switch (column) {
 					case 2:
-						// A font is kept by its English name; one shown unchanged is left as saved.
+						// Store English family names and leave unchanged entries untouched.
 						if (source.IsPreset())
 							source.Preset = Utf8(value);
 						else if (value != SystemFontDisplayName(source.Font.FamilyName))
@@ -3870,7 +4126,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 			MoveWithin(sources, from, to);
 			set(std::move(sources));
 		},
-		// The name is picked from a dialog; the other ways to edit it still type it in.
 		.DoubleClick = [this, get, edit](size_t row, size_t column) {
 			if (column != 2 || row >= get().size())
 				return false;
@@ -3882,21 +4137,20 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 			}
 			return true;
 		},
-		.ShowContextMenu = [this, get, edit, remove](size_t row, POINT ptScreen) {
+		.ShowContextMenu = [this, get, remove](size_t row, POINT ptScreen) {
 			if (row >= get().size())
 				return;
 			const auto source = get()[row];
-			const auto& preset = source.Preset;
+			const auto preset = source.Preset;
 			std::vector<PopupMenuItem> items{
 				{m_config->Runtime.GetStringRes(IDS_SETTINGS_REMOVE), remove},
 			};
-			// A system font's options are in the rows below the grid.
 			if (source.IsPreset()) {
 				items.push_back({});
-				items.push_back({m_config->Runtime.GetStringRes(IDS_SETTINGS_EDITFILE), [&] { EditFile(m_hWndOwner, FontReplacement::Presets::Resolve(GetFontPresetFolder(), preset)); }, !preset.empty()});
-				items.push_back({m_config->Runtime.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [&] { OpenInExplorer(m_hWndOwner, FontReplacement::Presets::Resolve(GetFontPresetFolder(), preset)); }, !preset.empty()});
+				items.push_back({m_config->Runtime.GetStringRes(IDS_SETTINGS_EDITFILE), [this, preset] { EditFile(m_hWndOwner, FontReplacement::Presets::Resolve(GetFontPresetFolder(), preset)); }, !preset.empty()});
+				items.push_back({m_config->Runtime.GetStringRes(IDS_SETTINGS_SHOWINEXPLORER), [this, preset] { OpenInExplorer(m_hWndOwner, FontReplacement::Presets::Resolve(GetFontPresetFolder(), preset)); }, !preset.empty()});
 			}
-			ShowPopupMenu(m_hWnd, ptScreen, items);
+			ShowPopupMenu(ptScreen, items);
 		},
 		.SelectionChanged = [this](std::optional<size_t>) { RefreshRows(); },
 		.KeyDown = [remove](UINT vk) {
@@ -3909,7 +4163,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 	*pGrid = &grid;
 	PostOnChange(item, WmRefreshRows);
 
-	// Below the grid, the options of the system font selected in it, which adjust the fonts made from it; disabled if none is.
 	const auto selectedFont = [get, pGrid]() -> std::optional<size_t> {
 		const auto row = (*pGrid)->GetSelectedRow();
 		if (const auto sources = get(); !row || *row >= sources.size() || sources[*row].IsPreset())
@@ -3929,23 +4182,23 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 	CreateHeadingRow(rt.GetStringRes(IDS_SETTINGS_FONT_ADJUSTMENTS));
 	CreateNoteRow(rt.GetStringRes(IDS_SETTINGS_FONT_USEFOR));
 	for (const auto& [labelId, flag] : std::initializer_list<std::pair<UINT, uint32_t>>{
-			{IDS_SETTINGS_FONT_USEFOR_NONCJK, 1},
-			{IDS_SETTINGS_FONT_USEFOR_HAN, 2},
-			{IDS_SETTINGS_FONT_USEFOR_KANA, 4},
-			{IDS_SETTINGS_FONT_USEFOR_HANGUL, 8},
-			{IDS_SETTINGS_FONT_USEFOR_GAMESYMBOLS, 16},
+			{IDS_SETTINGS_FONT_USEFOR_NONCJK, ScriptNonCjk},
+			{IDS_SETTINGS_FONT_USEFOR_HAN, ScriptHan},
+			{IDS_SETTINGS_FONT_USEFOR_KANA, ScriptKana},
+			{IDS_SETTINGS_FONT_USEFOR_HANGUL, ScriptHangul},
+			{IDS_SETTINGS_FONT_USEFOR_GAMESYMBOLS, ScriptGameSymbols},
 		}) {
 		CreateChoiceRow(rt.GetStringRes(labelId), true,
 			[getSelected, flag] { return (getSelected().Adjustments.Scripts & flag) != 0; },
 			[editSelected, flag] { editSelected([flag](FontReplacementFamilySource& s) { s.Adjustments.Scripts ^= flag; }); },
-			true, 1);
+			ChoiceKind::Check, 1);
 	}
 	CreateChoiceRow(rt.GetStringRes(IDS_SETTINGS_FONT_MONOSPACEDDIGITS), true,
 		[getSelected] { return getSelected().MonospacedDigits; },
 		[editSelected] { editSelected([](FontReplacementFamilySource& s) { s.MonospacedDigits = !s.MonospacedDigits; }); },
-		true, 2);
+		ChoiceKind::Check, 2);
 
-	// In percent: the sliders move by whole ones, and a value typed in may have decimals.
+	// Sliders step by whole percents while typed values may include decimals.
 	const auto percentRow = [this, &rt, getSelected, editSelected](UINT labelId, double limit, float FontReplacementAdjustments::* field) {
 		CreateSliderRow(rt.GetStringRes(labelId), -limit, limit, 1,
 			[getSelected, field] { return std::round(getSelected().Adjustments.*field * 10000.) / 100.; },
@@ -3984,12 +4237,12 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddFontFamilyRows(const 
 	}
 }
 
-void XivAlexander::Apps::MainApp::Window::SettingsView::CreateChoiceRow(const std::wstring& label, bool enabled, std::function<bool()> isChosen, std::function<void()> choose, bool checkBox, int flowGroup) {
+void XivAlexander::Apps::MainApp::Window::SettingsView::CreateChoiceRow(const std::wstring& label, bool enabled, std::function<bool()> isChosen, std::function<void()> choose, ChoiceKind kind, int flowGroup) {
 	auto pRow = std::make_unique<Row>();
 	auto& row = *pRow;
 	row.Type = Row::RowType::Check;
 	row.FlowGroup = flowGroup;
-	row.Control = CreateRowControl(PartControl, 0, WC_BUTTONW, EscapeMnemonics(label), WS_TABSTOP | (checkBox ? BS_CHECKBOX : BS_RADIOBUTTON) | BS_MULTILINE | BS_TOP | BS_NOTIFY);
+	row.Control = CreateRowControl(PartControl, 0, WC_BUTTONW, EscapeMnemonics(label), WS_TABSTOP | (kind == ChoiceKind::Check ? BS_CHECKBOX : BS_RADIOBUTTON) | BS_MULTILINE | BS_TOP | BS_NOTIFY);
 	EnableWindow(row.Control, enabled);
 	row.Refresh = [&row, isChosen = std::move(isChosen)] { Button_SetCheck(row.Control, isChosen() ? BST_CHECKED : BST_UNCHECKED); };
 	row.Click = [this, choose = std::move(choose)](int) {
@@ -4028,6 +4281,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreatePatchCode() {
 
 		OpenPatchCodeEditor(path.filename().wstring(), path);
 	} catch (const std::exception& e) {
+		const auto defer = DeferPageRebuild();
 		Dll::MessageBoxF(m_hWndOwner, MB_OK | MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 	}
 }
@@ -4050,8 +4304,9 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateHeadingRow(const s
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRichTextRow(const std::wstring& text) {
-	static const auto hRichEdit = LoadLibraryW(L"Msftedit.dll");
-	if (!hRichEdit) {
+	if (!m_richEditModule)
+		m_richEditModule = Utils::Win32::LoadedModule(L"Msftedit.dll", 0, false);
+	if (!m_richEditModule) {
 		CreateNoteRow(text);
 		return;
 	}
@@ -4063,7 +4318,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRichTextRow(const 
 	row.Description = CreateRowControl(PartDescription, 0, MSFTEDIT_CLASS, L"", ES_MULTILINE | ES_READONLY | ES_NOHIDESEL);
 	row.Button1 = CreateRowControl(PartButton1, 0, WC_BUTTONW, rt.GetStringRes(IDS_SETTINGS_SHOWMORE), WS_TABSTOP | BS_PUSHBUTTON | BS_NOTIFY);
 
-	// CRLF paragraphs, as the control takes them; links are notified to the page.
+	// RichEdit expects CRLF line breaks.
 	std::wstring normalized;
 	for (size_t i = 0; i < text.size(); ++i) {
 		if (text[i] == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n')
@@ -4106,26 +4361,25 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateEnabledRow(std::fu
 	if (!actions.empty())
 		row.Button1 = CreateRowControl(PartButton1, 0, WC_BUTTONW, rt.GetStringRes(IDS_SETTINGS_EDITMENU), WS_TABSTOP | BS_PUSHBUTTON | BS_NOTIFY);
 	row.Refresh = [&row, isChecked = std::move(isChecked)] { Button_SetCheck(row.Control, isChecked() ? BST_CHECKED : BST_UNCHECKED); };
-	row.Click = [this, &row, toggle = std::move(toggle), actions = std::move(actions)](int part) {
+	const auto hButton1 = row.Button1;
+	row.Click = [this, hButton1, toggle = std::move(toggle), actions = std::move(actions)](int part) {
 		if (part != PartButton1) {
 			toggle();
 			RefreshRows();
 			return;
 		}
 
-		// Below the button, at its right edge, as a drop-down's list; an action without a label is a separator.
 		RECT rc{};
-		GetWindowRect(row.Button1, &rc);
+		GetWindowRect(hButton1, &rc);
 		std::vector<PopupMenuItem> items;
 		for (const auto& [text, action] : actions)
 			items.push_back({text, action});
-		ShowPopupMenu(m_hWnd, {rc.right, rc.bottom}, items, TPM_RIGHTALIGN | TPM_TOPALIGN);
+		ShowPopupMenu({rc.right, rc.bottom}, items, TPM_RIGHTALIGN | TPM_TOPALIGN);
 	};
 	m_rows.emplace_back(std::move(pRow));
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::AddTabbedRows() {
-	// The tab chosen last for these lists is chosen again.
 	if (m_deferredTabbed.empty())
 		return;
 	const auto items = std::exchange(m_deferredTabbed, {});
@@ -4155,7 +4409,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddTabbedRows() {
 	const auto pOwner = pRow.get();
 	m_rows.emplace_back(std::move(pRow));
 
-	// A list in a tab goes without its label, which is the tab's.
 	for (size_t i = 0; i < items.size(); ++i) {
 		const auto first = m_rows.size();
 		CreateRow(*items[i]);
@@ -4182,7 +4435,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateHeadingRow(const s
 		EnableWindow(row.Control, enabled);
 	}
 	if (link) {
-		// At the line's end, drawn as a link (WM_DRAWITEM) for an action lighter than a button's.
 		row.Button1 = CreateRowControl(PartButton1, 0, WC_BUTTONW, linkLabel, WS_TABSTOP | BS_OWNERDRAW | BS_NOTIFY);
 		row.LinkButton = true;
 	}
@@ -4227,7 +4479,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddHelp(size_t rowIndex,
 		return;
 	auto& row = *m_rows[rowIndex];
 	if (row.Help) {
-		// A second text goes after the first, as the version-sensitive mark's does.
 		const auto combined = GetWindowString(row.Help) + L"\n\n" + text;
 		SetWindowTextW(row.Help, combined.c_str());
 		TTTOOLINFOW ti{.cbSize = sizeof ti, .hwnd = m_hPage, .uId = reinterpret_cast<UINT_PTR>(row.Help), .lpszText = const_cast<LPWSTR>(combined.c_str())};
@@ -4235,12 +4486,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddHelp(size_t rowIndex,
 		return;
 	}
 
-	// Drawn as a link (WM_DRAWITEM); after the label in the tab order, whenever the row was made.
-	const auto id = FirstRowControlId + static_cast<int>(rowIndex) * ControlsPerRow + PartHelp;
-	row.Help = CreateWindowExW(0, WC_BUTTONW, text.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | BS_NOTIFY,
-		0, 0, 0, 0, m_hPage, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), Dll::Module(), nullptr);
-	SendMessageW(row.Help, WM_SETFONT, reinterpret_cast<WPARAM>(*m_font), FALSE);
-	ApplyThemeToControl(row.Help);
+	row.Help = CreateRowControl(PartHelp, 0, WC_BUTTONW, text, WS_TABSTOP | BS_OWNERDRAW | BS_NOTIFY, rowIndex);
 	if (const auto hBefore = row.Label ? row.Label : row.Control)
 		SetWindowPos(row.Help, hBefore, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
@@ -4248,16 +4494,12 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::AddHelp(size_t rowIndex,
 	SendMessageW(m_hTooltip, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&ti));
 }
 
-void XivAlexander::Apps::MainApp::Window::SettingsView::ShowHelp(HWND hHelp, bool show) {
-	TTTOOLINFOW ti{.cbSize = sizeof ti, .hwnd = m_hPage, .uId = TrackedHelpToolId};
-	if (!show || !hHelp) {
-		if (m_trackedHelp)
-			SendMessageW(m_hTooltip, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
-		m_trackedHelp = nullptr;
+void XivAlexander::Apps::MainApp::Window::SettingsView::ShowHelp(HWND hHelp) {
+	if (!hHelp) {
+		HideHelp();
 		return;
 	}
-
-	// Below the button, as a hover would show it.
+	TTTOOLINFOW ti{.cbSize = sizeof ti, .hwnd = m_hPage, .uId = TrackedHelpToolId};
 	auto text = GetWindowString(hHelp);
 	ti.lpszText = text.data();
 	SendMessageW(m_hTooltip, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&ti));
@@ -4266,6 +4508,14 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ShowHelp(HWND hHelp, boo
 	SendMessageW(m_hTooltip, TTM_TRACKPOSITION, 0, MAKELPARAM(rc.left, rc.bottom + 2));
 	SendMessageW(m_hTooltip, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&ti));
 	m_trackedHelp = hHelp;
+}
+
+void XivAlexander::Apps::MainApp::Window::SettingsView::HideHelp() {
+	if (m_trackedHelp) {
+		TTTOOLINFOW ti{.cbSize = sizeof ti, .hwnd = m_hPage, .uId = TrackedHelpToolId};
+		SendMessageW(m_hTooltip, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&ti));
+	}
+	m_trackedHelp = nullptr;
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::CreateActionRow(std::vector<std::pair<std::wstring, std::function<void()>>> buttons) {
@@ -4324,7 +4574,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 	const auto gameLanguageChoice = [&rt](xivres::game_language language) {
 		return std::pair{language, language == xivres::game_language::Unspecified
 			? rt.GetLanguageNameLocalized(language)
-			: std::format(L"{} ({})", rt.GetLanguageNameLocalized(language), xivres::util::unicode::convert<std::wstring>(xivres::game_language_code(language)))};
+			: std::format(L"{} ({})", rt.GetLanguageNameLocalized(language), Wide(xivres::game_language_code(language)))};
 	};
 
 	const auto itemInfo = FindItemInfo(item);
@@ -4343,7 +4593,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 	}
 
 	if (&item == &rt.Modding.Languages.ResourceOverride || &item == &rt.Modding.Languages.VoiceResourceOverride) {
-		// Unspecified leaves the game's own language.
 		BindEnum<xivres::game_language>(row, [&rt, &gameLanguageChoice] {
 			std::vector<std::pair<xivres::game_language, std::wstring>> res{{xivres::game_language::Unspecified, rt.GetStringRes(IDS_SETTINGS_LANGUAGEOVERRIDE_DISABLE)}};
 			for (auto i = static_cast<int>(xivres::game_language::Japanese); i <= static_cast<int>(xivres::game_language::TraditionalChinese); ++i)
@@ -4353,7 +4602,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 	}
 
 	if (&item == &rt.Audio.OutputSamplingRate) {
-		// As the menu offers them.
 		BindNumberCombo<uint32_t>(row, [&rt] {
 			using Features::AudioResampler;
 			std::vector<std::pair<uint32_t, std::wstring>> res;
@@ -4371,6 +4619,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 		});
 	}
 
+	const auto deferRebuild = [this] { return DeferPageRebuild(); };
 	void(row.Type != Row::RowType::Unsupported
 		|| BindBool(row)
 		|| BindNumber<int>(row)
@@ -4380,8 +4629,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 		|| BindNumber<double>(row)
 		|| BindHex16(row)
 		|| BindString(row)
-		|| BindPath(row)
-		|| BindPathList(row)
+		|| BindPath(row, deferRebuild)
+		|| BindPathList(row, deferRebuild)
 		|| BindEnum<Language>(row, [&] {
 			return std::vector<std::pair<Language, std::wstring>>{
 				{Language::SystemDefault, menuText(ID_CONFIGURE_LANGUAGE_SYSTEMDEFAULT)},
@@ -4464,9 +4713,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 	if (row.Type != Row::RowType::Check)
 		row.Label = CreateRowControl(PartLabel, 0, WC_STATICW, label, SS_LEFT | SS_NOPREFIX);
 
-	UINT descriptionId = 0;
-	if (const auto info = FindItemInfo(item))
-		descriptionId = info->DescriptionId;
+	auto descriptionId = itemInfo ? itemInfo->DescriptionId : 0U;
 	if (row.Type == Row::RowType::Unsupported)
 		descriptionId = IDS_SETTINGS_EDITINCONFIGEDITOR;
 	if (descriptionId)
@@ -4518,7 +4765,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 			break;
 	}
 
-	// Changes from anywhere, the menus included, show here.
 	PostOnChange(item, WmRefreshRows);
 	m_rows.emplace_back(std::move(pRow));
 	if (versionMarked)
@@ -4530,7 +4776,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::CreateRow(ConfigItemBase
 void XivAlexander::Apps::MainApp::Window::SettingsView::RefreshRows() {
 	const auto hFocus = GetFocus();
 	for (const auto& row : m_rows) {
-		// Not over what is being typed.
 		if (row->Refresh && !IsTypingInto(*row, hFocus))
 			row->Refresh();
 	}
@@ -4576,14 +4821,13 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 			placements.emplace_back(hWnd, x, y, width, height);
 	};
 
-	// A "(?)" goes after its row's label, which is narrowed by its width when it has one; labels fit their text then, so as not to cover it.
-	const auto textWidth = [hdc](HWND hWnd) {
+	const auto measureSingleLine = [hdc](HWND hWnd, bool noPrefix = false) -> SIZE {
 		if (!hWnd)
-			return 0;
+			return {};
 		const auto text = GetWindowString(hWnd);
 		RECT rc{};
-		DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &rc, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-		return static_cast<int>(rc.right);
+		DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &rc, DT_CALCRECT | DT_SINGLELINE | (noPrefix ? DT_NOPREFIX : 0));
+		return {rc.right, rc.bottom};
 	};
 	const auto helpWidth = [&] {
 		RECT rc{};
@@ -4591,7 +4835,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 		return static_cast<int>(rc.right) + scale(6);
 	}();
 	const auto helpSpace = helpWidth + scale(4);
-	// Places a label of up to width, wrapped, with its "(?)" after it; returns its height.
 	const auto placeLabel = [&](const Row& row, int x, int y, int width) {
 		if (!row.Help) {
 			const auto height = measure(row.Label, width);
@@ -4600,11 +4843,22 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 		}
 		const auto box = std::max(1, width - helpSpace);
 		const auto height = measure(row.Label, box);
-		const auto shown = height > lineHeight ? box : std::min(box, textWidth(row.Label) + scale(2));
+		const auto shown = height > lineHeight ? box : std::min(box, static_cast<int>(measureSingleLine(row.Label, true).cx) + scale(2));
 		place(row.Label, x, y, shown, height);
 		place(row.Help, row.Label ? x + shown + scale(4) : x, y, helpWidth, lineHeight);
 		return std::max(height, lineHeight);
 	};
+
+	const auto isShown = [](const auto& row) { return !row->TabOwner || row->TabIndex == row->TabOwner->ActiveTab; };
+	for (const auto& row : m_rows) {
+		if (!row->TabOwner)
+			continue;
+		const auto shown = isShown(row);
+		for (const auto hWnd : {row->Label, row->Control, row->Button1, row->Button2, row->Button3, row->Button4, row->Description, row->Secondary, row->Help, row->Status}) {
+			if (hWnd)
+				ShowWindow(hWnd, shown ? SW_SHOWNA : SW_HIDE);
+		}
+	}
 
 	// Laid out with the grids at their own heights, then again with what the page has left shared among them alike.
 	const auto layoutRows = [&](int gridExtra) {
@@ -4612,28 +4866,17 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 		auto y = pad;
 		auto flowGroup = 0;
 		auto flowX = pad;
-		auto lineGroup = 0;
-		auto lineX = pad;
-		auto besideX = -1;  // Where a number beside the check box just placed starts.
+		auto besideX = -1;
 		auto lastRowY = 0;
 		auto lastRowHeight = 0;
 		for (const auto& row : m_rows) {
-			if (row->TabOwner) {
-				const auto shown = row->TabIndex == row->TabOwner->ActiveTab;
-				for (const auto hWnd : {row->Label, row->Control, row->Button1, row->Button2, row->Button3, row->Button4, row->Description, row->Secondary, row->Help, row->Status}) {
-					if (hWnd)
-						ShowWindow(hWnd, shown ? SW_SHOWNA : SW_HIDE);
-				}
-				if (!shown)
-					continue;
-			}
+			if (!isShown(row))
+				continue;
 			const auto previousFlowGroup = std::exchange(flowGroup, 0);
-			const auto previousLineGroup = std::exchange(lineGroup, 0);
 			const auto previousBesideX = std::exchange(besideX, -1);
 			SelectObject(hdc, *m_font);
 			int rowHeight;
 			if (row->BesideCheck && row->Type == Row::RowType::Edit && previousBesideX >= 0) {
-				// On the check box's line, the box taller than the line, centered on it; the label after it is the unit.
 				const auto numberWidth = scale(72);
 				const auto editY = lastRowY + (lastRowHeight - controlHeight) / 2;
 				const auto labelX = previousBesideX + numberWidth + scale(6);
@@ -4642,42 +4885,13 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 				y = std::max(y, editY + controlHeight + rowGap);
 				continue;
 			}
-			if (row->LineGroup) {
-				// On the previous row's line if the label and a little of the control fit; the group's (or line's) last takes the rest.
-				const auto next = &row + 1 != m_rows.data() + m_rows.size() ? (&row)[1].get() : nullptr;
-				const auto labelText = GetWindowString(row->Label);
-				RECT rcLabel{};
-				DrawTextW(hdc, labelText.c_str(), static_cast<int>(labelText.size()), &rcLabel, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-				const auto labelWidth = static_cast<int>(rcLabel.right);
-				const auto labelSpan = labelWidth + (row->Help ? helpSpace : 0);
-				const auto wanted = scale(row->LineWidth ? row->LineWidth : 120);
-				if (previousLineGroup == row->LineGroup && lineX + labelSpan + gap + wanted <= pad + inner)
-					y -= controlHeight + rowGap;
-				else
-					lineX = pad;
-				place(row->Label, lineX, y + std::max(0, (controlHeight - lineHeight) / 2), labelWidth, lineHeight);
-				place(row->Help, lineX + labelWidth + scale(4), y + std::max(0, (controlHeight - lineHeight) / 2), helpWidth, lineHeight);
-				const auto controlX = lineX + labelSpan + gap;
-				const auto rest = std::max(0, pad + inner - controlX);
-				const auto last = !next || next->LineGroup != row->LineGroup || controlX + wanted + gap * 2 + scale(120) > pad + inner;
-				const auto controlWidth = last ? rest : std::min(rest, wanted);
-				// The height of a drop-down list is that of its list.
-				place(row->Control, controlX, y, controlWidth, row->Type == Row::RowType::Edit ? controlHeight : scale(300));
-				lineX = controlX + controlWidth + gap * 2;
-				lineGroup = row->LineGroup;
-				y += controlHeight + rowGap;
-				continue;
-			}
 			switch (row->Type) {
 				case Row::RowType::Heading: {
 					y += scale(8);
 					if (!row->Control) {
 						auto labelWidth = inner;
 						if (row->Button1) {
-							RECT rcLink{};
-							const auto link = GetWindowString(row->Button1);
-							DrawTextW(hdc, link.c_str(), static_cast<int>(link.size()), &rcLink, DT_CALCRECT | DT_SINGLELINE);
-							const auto linkWidth = static_cast<int>(rcLink.right) + scale(6);
+							const auto linkWidth = static_cast<int>(measureSingleLine(row->Button1).cx) + scale(6);
 							labelWidth = std::max(0, inner - linkWidth - gap);
 							place(row->Button1, pad + inner - linkWidth, y, linkWidth, lineHeight);
 						}
@@ -4688,27 +4902,20 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 					}
 
 					SelectObject(hdc, *m_boldFont);
-					RECT rcHeading{};
-					const auto heading = GetWindowString(row->Label);
-					DrawTextW(hdc, heading.c_str(), static_cast<int>(heading.size()), &rcHeading, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+					const auto headingSize = measureSingleLine(row->Label, true);
 					SelectObject(hdc, *m_font);
-					RECT rcCheck{};
-					const auto check = GetWindowString(row->Control);
-					DrawTextW(hdc, check.c_str(), static_cast<int>(check.size()), &rcCheck, DT_CALCRECT | DT_SINGLELINE);
-					const auto headingWidth = std::min(inner, static_cast<int>(rcHeading.right) + scale(2));
+					const auto checkTextWidth = static_cast<int>(measureSingleLine(row->Control).cx);
+					const auto headingWidth = std::min(inner, static_cast<int>(headingSize.cx) + scale(2));
 					const auto checkX = pad + headingWidth + scale(16);
-					const auto checkWidth2 = std::max(0, std::min(pad + inner - checkX, checkWidth + scale(4) + static_cast<int>(rcCheck.right) + scale(6)));
-					rowHeight = std::max(lineHeight, static_cast<int>(rcHeading.bottom)) + 2;
+					const auto headingCheckWidth = std::max(0, std::min(pad + inner - checkX, checkWidth + scale(4) + checkTextWidth + scale(6)));
+					rowHeight = std::max(lineHeight, static_cast<int>(headingSize.cy)) + 2;
 					place(row->Label, pad, y + 1, headingWidth, rowHeight - 2);
-					place(row->Control, checkX, y, checkWidth2, rowHeight);
-					const auto helpX = checkX + checkWidth2 + scale(4);
+					place(row->Control, checkX, y, headingCheckWidth, rowHeight);
+					const auto helpX = checkX + headingCheckWidth + scale(4);
 					place(row->Help, helpX, y + 1, helpWidth, lineHeight);
 					if (row->Button1) {
-						RECT rcLink{};
-						const auto link = GetWindowString(row->Button1);
-						DrawTextW(hdc, link.c_str(), static_cast<int>(link.size()), &rcLink, DT_CALCRECT | DT_SINGLELINE);
-						const auto linkWidth = static_cast<int>(rcLink.right) + scale(6);
-						place(row->Button1, std::max((row->Help ? helpX + helpWidth : checkX + checkWidth2) + gap, pad + inner - linkWidth), y, linkWidth, rowHeight);
+						const auto linkWidth = static_cast<int>(measureSingleLine(row->Button1).cx) + scale(6);
+						place(row->Button1, std::max((row->Help ? helpX + helpWidth : checkX + headingCheckWidth) + gap, pad + inner - linkWidth), y, linkWidth, rowHeight);
 					}
 					break;
 				}
@@ -4723,10 +4930,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 					auto x = pad;
 					auto lineY = y;
 					for (const auto hButton : row->Tabs) {
-						RECT rcText{};
-						const auto text = GetWindowString(hButton);
-						DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &rcText, DT_CALCRECT | DT_SINGLELINE);
-						auto width = static_cast<int>(rcText.right) + scale(24);
+						auto width = static_cast<int>(measureSingleLine(hButton).cx) + scale(24);
 						if (x > pad && x + width > pad + inner) {
 							x = pad;
 							lineY += controlHeight;
@@ -4740,7 +4944,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 				}
 
 				case Row::RowType::RichText: {
-					// Three lines, with a button for the rest if there is more; the control has a margin of its own.
+					// Collapse to three lines with an expand button when longer.
 					const auto full = measure(row->Description, std::max(1, inner - scale(8))) + scale(4);
 					const auto collapsed = lineHeight * 3 + scale(4);
 					const auto shortened = full > collapsed;
@@ -4748,10 +4952,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 					place(row->Description, pad, y, inner, textHeight);
 					rowHeight = textHeight;
 					if (shortened) {
-						RECT rcButton{};
-						const auto buttonText = GetWindowString(row->Button1);
-						DrawTextW(hdc, buttonText.c_str(), static_cast<int>(buttonText.size()), &rcButton, DT_CALCRECT | DT_SINGLELINE);
-						place(row->Button1, pad, y + textHeight + scale(4), std::max(buttonWidth, static_cast<int>(rcButton.right) + scale(24)), controlHeight);
+						place(row->Button1, pad, y + textHeight + scale(4), std::max(buttonWidth, static_cast<int>(measureSingleLine(row->Button1).cx) + scale(24)), controlHeight);
 						rowHeight += scale(4) + controlHeight;
 					} else {
 						place(row->Button1, 0, 0, 0, 0);
@@ -4765,10 +4966,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 					for (const auto hButton : {row->Button1, row->Button2, row->Button3, row->Button4}) {
 						if (!hButton)
 							continue;
-						RECT rcText{};
-						const auto text = GetWindowString(hButton);
-						DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &rcText, DT_CALCRECT | DT_SINGLELINE);
-						auto width = std::max(buttonWidth, static_cast<int>(rcText.right) + scale(24));
+						auto width = std::max(buttonWidth, static_cast<int>(measureSingleLine(hButton).cx) + scale(24));
 						if (x > pad && x + width > pad + inner) {
 							x = pad;
 							lineY += controlHeight + gap;
@@ -4797,28 +4995,26 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 				}
 
 				case Row::RowType::Check: {
-					// Being renamed (BeginSessionRename): the box on a line of its own, so as not to cover the buttons beside it.
+					// Place inline session rename edit on its own line so it does not overlap adjacent buttons.
 					if (row->Secondary) {
 						place(row->Secondary, pad, y, std::min(inner, scale(320)), controlHeight);
 						place(row->Status, 0, 0, 0, 0);
 						rowHeight = controlHeight;
 						break;
 					}
-					// The button holds its label, wrapped at the page's width, with a pixel above and below for the focus; a group's heading is spaced as one.
+					// Leave 1px above and below for the focus rectangle.
 					if (row->Bold) {
 						y += scale(8);
 						SelectObject(hdc, *m_boldFont);
 					}
 					const auto text = GetWindowString(row->Control);
-					// Where the button draws its label, to line the description up: glyph plus a third of it, as the theme and CustomDrawDarkButton do.
+					// Align descriptions with checkbox text (glyph width plus a third, matching CustomDrawDarkButton).
 					const auto textX = [&] {
-						if (const auto hTheme = OpenThemeData(row->Control, L"Button")) {
+						if (m_buttonTheme) {
 							const auto type = GetWindowLongPtrW(row->Control, GWL_STYLE) & BS_TYPEMASK;
 							const auto part = type == BS_RADIOBUTTON || type == BS_AUTORADIOBUTTON ? BP_RADIOBUTTON : BP_CHECKBOX;
 							SIZE glyph{};
-							const auto measured = SUCCEEDED(GetThemePartSize(hTheme, hdc, part, 1, nullptr, TS_DRAW, &glyph));
-							CloseThemeData(hTheme);
-							if (measured && glyph.cx > 0)
+							if (SUCCEEDED(GetThemePartSize(*m_buttonTheme, hdc, part, 1, nullptr, TS_DRAW, &glyph)) && glyph.cx > 0)
 								return static_cast<int>(glyph.cx + glyph.cx / 3);
 						}
 						return checkWidth + scale(4);
@@ -4850,16 +5046,12 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 					const auto labelWidth = inner - textX;
 					const auto descriptionHeight = measure(row->Description, labelWidth);
 
-					// A menu button at the line's right end, the check box beside it in the line's middle.
 					auto controlWidth = std::min(inner - rowHelpSpace, singleWidth);
 					auto controlY = y;
 					auto lineHeightUsed = textHeight;
 					auto lineEnd = pad + inner;
 					if (row->Button1) {
-						RECT rcButton{};
-						const auto buttonText = GetWindowString(row->Button1);
-						DrawTextW(hdc, buttonText.c_str(), static_cast<int>(buttonText.size()), &rcButton, DT_CALCRECT | DT_SINGLELINE);
-						const auto menuWidth = std::max(scale(72), static_cast<int>(rcButton.right) + scale(24));
+						const auto menuWidth = std::max(scale(72), static_cast<int>(measureSingleLine(row->Button1).cx) + scale(24));
 						place(row->Button1, pad + inner - menuWidth, y, menuWidth, controlHeight);
 						controlWidth = std::min(controlWidth, std::max(0, inner - menuWidth - gap - rowHelpSpace));
 						controlY = y + std::max(0, (controlHeight - textHeight) / 2);
@@ -4871,9 +5063,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 						besideX = pad + controlWidth + rowHelpSpace + gap;
 					place(row->Help, pad + controlWidth + scale(4), controlY + 1, helpWidth, lineHeight);
 
-					// At the end of the check box's line if that is a single one with room for it, or else on lines of its own under it.
 					auto belowY = y + lineHeightUsed + scale(2);
-					if (const auto statusWidth = textWidth(row->Status); !statusWidth) {
+					if (const auto statusWidth = static_cast<int>(measureSingleLine(row->Status, true).cx); !statusWidth) {
 						place(row->Status, 0, 0, 0, 0);
 					} else if (textHeight <= lineHeight + 2 && pad + controlWidth + rowHelpSpace + gap + statusWidth <= lineEnd) {
 						place(row->Status, lineEnd - statusWidth, controlY + 1, statusWidth, lineHeight);
@@ -4927,7 +5118,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 						}
 						case Row::RowType::Combo:
 						case Row::RowType::ComboEdit:
-							// The height of a drop-down list is that of its list.
+							// Combo box height includes its drop-down list.
 							place(row->Control, controlX, y, controlWidth, scale(300));
 							break;
 						case Row::RowType::PathEdit:
@@ -4952,7 +5143,6 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::LayoutPage() {
 		}
 		return y;
 	};
-	const auto isShown = [](const auto& row) { return !row->TabOwner || row->TabIndex == row->TabOwner->ActiveTab; };
 	auto y = layoutRows(0);
 	if (const auto spare = static_cast<int>(rcPage.bottom) - (y - rowGap + pad); spare > 0) {
 		if (const auto grids = static_cast<int>(std::ranges::count_if(m_rows, [&isShown](const auto& row) { return row->Type == Row::RowType::Grid && isShown(row); })))
@@ -4991,7 +5181,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ScrollPageTo(int y) {
 	if (y == m_scrollY)
 		return;
 	m_scrollY = y;
-	ShowHelp(nullptr, false);
+	HideHelp();
 	LayoutPage();
 }
 
@@ -5007,11 +5197,15 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::ScrollIntoView(HWND hCon
 		ScrollPageTo(m_scrollY + rcControl.bottom - rcPage.bottom + margin);
 }
 
-LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	switch (uMsg) {
 		case WM_COMMAND:
 			OnPageCommand(LOWORD(wParam), HIWORD(wParam));
 			return 0;
+
+		case WM_THEMECHANGED:
+			m_buttonTheme = Theme(OpenThemeData(hWnd, L"Button"), true);
+			break;
 
 		case WM_DRAWITEM: {
 			const auto& dis = *reinterpret_cast<LPDRAWITEMSTRUCT>(lParam);
@@ -5020,11 +5214,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 			if (!isLink)
 				break;
 			FillRect(dis.hDC, &dis.rcItem, *m_backgroundBrush);
-			LOGFONTW logFont{};
-			GetObjectW(*m_font, sizeof logFont, &logFont);
-			logFont.lfUnderline = TRUE;
-			const auto hUnderline = CreateFontIndirectW(&logFont);
-			const auto hPrevFont = SelectObject(dis.hDC, hUnderline);
+			const auto hPrevFont = m_underlineFont ? SelectObject(dis.hDC, *m_underlineFont) : nullptr;
 			SetBkMode(dis.hDC, TRANSPARENT);
 			SetTextColor(dis.hDC, (dis.itemState & ODS_DISABLED) ? GetThemeColors(IsDarkModeEnabled()).ForegroundWeak : IsDarkModeEnabled() ? RGB(0x66, 0xB3, 0xFF) : RGB(0x00, 0x66, 0xCC));
 			const auto text = isHelp ? std::wstring(HelpMark) : GetWindowString(dis.hwndItem);
@@ -5032,7 +5222,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 			DrawTextW(dis.hDC, text.c_str(), static_cast<int>(text.size()), &rc, DT_SINGLELINE | (isHelp ? DT_TOP : DT_VCENTER) | DT_CENTER | DT_NOPREFIX);
 			if ((dis.itemState & ODS_FOCUS) && !(dis.itemState & ODS_NOFOCUSRECT))
 				DrawFocusRect(dis.hDC, &dis.rcItem);
-			DeleteObject(SelectObject(dis.hDC, hPrevFont));
+			if (hPrevFont)
+				SelectObject(dis.hDC, hPrevFont);
 			return TRUE;
 		}
 
@@ -5044,24 +5235,24 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 			break;
 
 		case WM_CONTEXTMENU: {
-			// A disabled control's right click comes from the page; ChildWindowFromPointEx finds disabled ones too.
+			// Right-clicks on disabled controls arrive on the page, so resolve the child under the cursor.
 			auto target = reinterpret_cast<HWND>(wParam);
-			if (target == hwnd && (GET_X_LPARAM(lParam) != -1 || GET_Y_LPARAM(lParam) != -1)) {
+			if (target == hWnd && (GET_X_LPARAM(lParam) != -1 || GET_Y_LPARAM(lParam) != -1)) {
 				POINT ptClient{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-				ScreenToClient(hwnd, &ptClient);
-				if (const auto hChild = ChildWindowFromPointEx(hwnd, ptClient, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT))
+				ScreenToClient(hWnd, &ptClient);
+				if (const auto hChild = ChildWindowFromPointEx(hWnd, ptClient, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT))
 					target = hChild;
 			}
 			for (const auto& row : m_rows) {
 				if (row->ContextMenu && (row->Control == target || row->Label == target)) {
 					POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 					if (pt.x == -1 && pt.y == -1) {
-						// From the keyboard: below the control.
 						RECT rc{};
 						GetWindowRect(row->Control, &rc);
 						pt = {rc.left, rc.bottom};
 					}
-					row->ContextMenu(pt);
+					const auto contextMenu = row->ContextMenu;
+					contextMenu(pt);
 					return 0;
 				}
 			}
@@ -5079,11 +5270,11 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 				try {
 					Utils::Win32::ShellExecutePathOrThrow(url, m_hWndOwner);
 				} catch (const std::exception& e) {
+					const auto defer = DeferPageRebuild();
 					Dll::MessageBoxF(m_hWndOwner, MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 				}
 				return 1;
 			}
-			// The dark theme draws the text of radio buttons as if they were disabled; these draw it themselves.
 			if (IsDarkModeEnabled() && reinterpret_cast<LPNMHDR>(lParam)->code == NM_CUSTOMDRAW) {
 				if (const auto result = CustomDrawDarkButton(*reinterpret_cast<LPNMCUSTOMDRAW>(lParam)))
 					return *result;
@@ -5100,7 +5291,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 
 		case WM_ERASEBKGND: {
 			RECT rc;
-			GetClientRect(hwnd, &rc);
+			GetClientRect(hWnd, &rc);
 			FillRect(reinterpret_cast<HDC>(wParam), &rc, *m_backgroundBrush);
 			return 1;
 		}
@@ -5110,8 +5301,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 			return 0;
 
 		case WM_LBUTTONDOWN:
-			// The background takes the focus so a click on it ends any edit; dragging it moves the window as its title bar would.
-			SetFocus(hwnd);
+			// Focusing the page commits any active edit before starting a window drag.
+			SetFocus(hWnd);
 			DragWindow();
 			return 0;
 
@@ -5119,16 +5310,20 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 			for (const auto& row : m_rows) {
 				if (row->Type != Row::RowType::Slider || row->Control != reinterpret_cast<HWND>(lParam))
 					continue;
-				if (row->Preview && LOWORD(wParam) == TB_THUMBTRACK)
-					row->Preview();
-				else if (row->Click)
-					row->Click(PartControl);
+				if (row->Preview && LOWORD(wParam) == TB_THUMBTRACK) {
+					const auto preview = row->Preview;
+					preview();
+				} else if (row->Click) {
+					const auto click = row->Click;
+					click(PartControl);
+				}
+				break;
 			}
 			return 0;
 
 		case WM_VSCROLL: {
 			SCROLLINFO si{.cbSize = sizeof(SCROLLINFO), .fMask = SIF_ALL};
-			GetScrollInfo(hwnd, SB_VERT, &si);
+			GetScrollInfo(hWnd, SB_VERT, &si);
 			const auto line = static_cast<int>(24 * GetZoom());
 			auto y = m_scrollY;
 			switch (LOWORD(wParam)) {
@@ -5149,7 +5344,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::PageProc(HWND hwnd, U
 			ScrollPageTo(m_scrollY - GET_WHEEL_DELTA_WPARAM(wParam) * static_cast<int>(72 * GetZoom()) / WHEEL_DELTA);
 			return 0;
 	}
-	return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+	return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::OnPageCommand(int controlId, int notification) {
@@ -5157,8 +5352,11 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::OnPageCommand(int contro
 		if (notification != BN_CLICKED)
 			return;
 		for (const auto& row : m_rows) {
-			if (row->Type == Row::RowType::Tabs && row->Click && static_cast<size_t>(controlId - FirstTabControlId) < row->Tabs.size())
-				row->Click(controlId - FirstTabControlId);
+			if (row->Type == Row::RowType::Tabs && row->Click && static_cast<size_t>(controlId - FirstTabControlId) < row->Tabs.size()) {
+				const auto click = row->Click;
+				click(controlId - FirstTabControlId);
+				return;
+			}
 		}
 		return;
 	}
@@ -5171,28 +5369,29 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::OnPageCommand(int contro
 
 	auto& row = *m_rows[index];
 	const auto click = [&row](int clickedPart) {
-		if (row.Click)
-			row.Click(clickedPart);
+		if (const auto fn = row.Click)
+			fn(clickedPart);
+	};
+	const auto commit = [&row] {
+		if (const auto fn = row.Commit)
+			fn();
 	};
 
 	// The notification codes of different kinds of controls overlap, so they are told apart by what was notified.
 	if (part == PartHelp) {
-		// Focused by a click, which then toggles it; focused from the keyboard, shown at once.
+		// Clicking toggles the tooltip, while keyboard focus shows it immediately.
 		if (notification == BN_CLICKED) {
-			ShowHelp(row.Help, m_trackedHelp != row.Help);
+			if (m_trackedHelp == row.Help)
+				HideHelp();
+			else
+				ShowHelp(row.Help);
 		} else if (notification == BN_SETFOCUS) {
 			ScrollIntoView(row.Help);
 			if (GetKeyState(VK_LBUTTON) >= 0)
-				ShowHelp(row.Help, true);
+				ShowHelp(row.Help);
 		} else if (notification == BN_KILLFOCUS && m_trackedHelp == row.Help) {
-			ShowHelp(nullptr, false);
+			HideHelp();
 		}
-		return;
-	}
-
-	if (part == PartLabel) {
-		if (notification == STN_CLICKED && row.Type == Row::RowType::Check)
-			click(PartLabel);
 		return;
 	}
 
@@ -5205,8 +5404,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::OnPageCommand(int contro
 	}
 
 	if (part == PartSecondary) {
-		if (notification == EN_KILLFOCUS && row.Commit)
-			row.Commit();
+		if (notification == EN_KILLFOCUS)
+			commit();
 		else if (notification == EN_SETFOCUS)
 			ScrollIntoView(row.Secondary);
 		return;
@@ -5226,15 +5425,15 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::OnPageCommand(int contro
 
 		case Row::RowType::Edit:
 		case Row::RowType::PathEdit:
-			if ((notification == EN_KILLFOCUS || (notification == EN_CHANGE && row.CommitOnChange)) && row.Commit)
-				row.Commit();
+			if (notification == EN_KILLFOCUS || (notification == EN_CHANGE && row.CommitOnChange))
+				commit();
 			else if (notification == EN_SETFOCUS)
 				ScrollIntoView(row.Control);
 			break;
 
 		case Row::RowType::Combo:
-			if (notification == CBN_SELCHANGE && row.Commit)
-				row.Commit();
+			if (notification == CBN_SELCHANGE)
+				commit();
 			else if (notification == CBN_SETFOCUS)
 				ScrollIntoView(row.Control);
 			break;
@@ -5242,8 +5441,8 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::OnPageCommand(int contro
 		case Row::RowType::ComboEdit:
 			if (notification == CBN_SELCHANGE)
 				click(PartControl);
-			else if ((notification == CBN_KILLFOCUS || (notification == CBN_EDITCHANGE && row.CommitOnChange)) && row.Commit)
-				row.Commit();
+			else if (notification == CBN_KILLFOCUS || (notification == CBN_EDITCHANGE && row.CommitOnChange))
+				commit();
 			else if (notification == CBN_SETFOCUS)
 				ScrollIntoView(row.Control);
 			break;
@@ -5286,17 +5485,16 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::SettingsView::OnCont
 	return std::nullopt;
 }
 
-LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	switch (uMsg) {
 		case WM_ERASEBKGND: {
-			// The divider; the tree and the page or the status cover the rest.
 			RECT rc;
-			GetClientRect(hwnd, &rc);
+			GetClientRect(hWnd, &rc);
 			FillRect(reinterpret_cast<HDC>(wParam), &rc, *m_backgroundBrush);
 			const auto rcGrab = GetDividerRect();
 			const auto lineX = (rcGrab.left + rcGrab.right - DividerSize) / 2;
 			RECT rcDivider{lineX, rc.top, lineX + DividerSize, rc.bottom};
-			FillRect(reinterpret_cast<HDC>(wParam), &rcDivider, *GetThemeColors(IsDarkModeEnabled()).CreateBackgroundWeakBrush());
+			FillRect(reinterpret_cast<HDC>(wParam), &rcDivider, *m_backgroundWeakBrush);
 			return 1;
 		}
 
@@ -5305,8 +5503,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 			return 0;
 
 		case WM_SETCURSOR:
-			// Only the divider is of this window itself; the tree and the page cover the rest.
-			if (reinterpret_cast<HWND>(wParam) == hwnd && LOWORD(lParam) == HTCLIENT) {
+			// Only the divider exposes the container's own client area.
+			if (reinterpret_cast<HWND>(wParam) == hWnd && LOWORD(lParam) == HTCLIENT) {
 				SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
 				return TRUE;
 			}
@@ -5314,14 +5512,14 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 
 		case WM_LBUTTONDOWN:
 			m_dividerDragOffset = GET_X_LPARAM(lParam) - GetDividerRect().left;
-			SetCapture(hwnd);
+			SetCapture(hWnd);
 			return 0;
 
 		case WM_MOUSEMOVE:
 			if (m_dividerDragOffset) {
 				m_draggedTreeWidth = static_cast<int>(std::lround((GET_X_LPARAM(lParam) - *m_dividerDragOffset) / GetZoom()));
 				Layout();
-				InvalidateRect(hwnd, nullptr, TRUE);
+				InvalidateRect(hWnd, nullptr, TRUE);
 			}
 			return 0;
 
@@ -5333,7 +5531,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 		case WM_CAPTURECHANGED:
 			m_dividerDragOffset.reset();
 			if (m_draggedTreeWidth) {
-				// Where it is shown, within the bounds of the window.
+				// Persist the clamped width currently displayed.
 				m_config->Runtime.Ui.MainWindow.SettingsTreeWidth = static_cast<int>(std::lround(GetDividerRect().left / GetZoom()));
 				m_draggedTreeWidth.reset();
 			}
@@ -5365,7 +5563,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 				return 0;
 			}
 			if (nmhdr->hwndFrom == m_hTree && nmhdr->code == TVN_BEGINLABELEDITW) {
-				// Only folders and ModPacks, which are directories, can be renamed; returning true refuses.
+				// Only non-root TTMP folders and packs can be renamed (return TRUE to cancel).
 				const auto pNode = reinterpret_cast<const TreeNode*>(reinterpret_cast<LPNMTVDISPINFOW>(lParam)->item.lParam);
 				const auto refuse = !pNode || !((pNode->Kind == TreeNode::NodeKind::TtmpFolder && !pNode->TtmpPath.empty()) || pNode->Kind == TreeNode::NodeKind::TtmpPack);
 				if (!refuse) {
@@ -5382,8 +5580,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 					const auto path = pNode->TtmpPath;
 					const auto name = Trim(item.pszText);
 					if (const auto target = FindTtmp(path); target && !name.empty() && name != path.filename().wstring()) {
-						auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks();
-						RunTtmpOperation([&] { sqpacks->RenameTtmp(target, name); }, path.parent_path() / name);
+						if (auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks())
+							RunTtmpOperation([&] { sqpacks->RenameTtmp(target, name); }, path.parent_path() / name);
 					}
 				}
 				return FALSE;
@@ -5404,7 +5602,10 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 			return 0;
 
 		case WmPopulateTree:
-			PopulateTree();
+			if (m_modalDepth > 0)
+				m_pendingPopulateTree = true;
+			else
+				PopulateTree();
 			return 0;
 
 		case WmRefreshTheme:
@@ -5422,14 +5623,17 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 			return 0;
 
 		case WmCooldown:
-			m_cooldownHistory.emplace_front(static_cast<uint64_t>(wParam), static_cast<int64_t>(lParam));
+			m_cooldownHistory.push_front({static_cast<uint64_t>(wParam), static_cast<int64_t>(lParam)});
 			if (m_cooldownHistory.size() > 1024)
 				m_cooldownHistory.pop_back();
 			RefreshRows();
 			return 0;
 
 		case WmRebuildPage:
-			ShowPage(m_pNode);
+			if (m_modalDepth > 0)
+				m_pendingRebuildPage = true;
+			else
+				ShowPage(m_pNode);
 			return 0;
 
 		case WmListenToCrowdFix:
@@ -5442,7 +5646,10 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 			return 0;
 
 		case WmTtmpSetsChanged:
-			OnTtmpSetsChanged();
+			if (m_modalDepth > 0)
+				m_pendingTtmpSetsChanged = true;
+			else
+				OnTtmpSetsChanged();
 			return 0;
 
 		case WmSelectTtmpPack:
@@ -5454,18 +5661,20 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::ContainerProc(HWND hw
 			return 0;
 
 		case WM_DESTROY:
-			// Nothing is shown any more; the object goes with its host.
 			m_cooldownListener.clear();
 			m_crowdFixListener.clear();
 			m_rowCleanup.clear();
 			m_cleanup.clear();
 			m_rows.clear();
+			if (m_gameDirectories)
+				m_gameDirectories->Stop();
+			m_buttonTheme.Clear();
 			break;
 	}
-	return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+	return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
-LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::StatusProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::StatusProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	switch (uMsg) {
 		case WM_ERASEBKGND:
 			return 1;
@@ -5475,11 +5684,10 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::StatusProc(HWND hwnd,
 			return 0;
 
 		case WM_PAINT: {
-			// Drawn by the host, off screen first.
 			PAINTSTRUCT ps{};
-			const auto hdc = BeginPaint(hwnd, &ps);
+			const auto hdc = BeginPaint(hWnd, &ps);
 			RECT rc;
-			GetClientRect(hwnd, &rc);
+			GetClientRect(hWnd, &rc);
 			const auto hdcBack = CreateCompatibleDC(hdc);
 			const auto hBitmap = CreateCompatibleBitmap(hdc, std::max(1L, rc.right), std::max(1L, rc.bottom));
 			const auto hPrevBitmap = SelectObject(hdcBack, hBitmap);
@@ -5490,11 +5698,11 @@ LRESULT XivAlexander::Apps::MainApp::Window::SettingsView::StatusProc(HWND hwnd,
 			SelectObject(hdcBack, hPrevBitmap);
 			DeleteObject(hBitmap);
 			DeleteDC(hdcBack);
-			EndPaint(hwnd, &ps);
+			EndPaint(hWnd, &ps);
 			return 0;
 		}
 	}
-	return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+	return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::Layout() {
@@ -5509,17 +5717,14 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::Layout() {
 	SetWindowPos(m_hTree, nullptr, 0, 0, treeWidth, rc.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
 	SetWindowPos(m_hPage, nullptr, pageX, 0, pageWidth, rc.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
 	SetWindowPos(m_hStatus, nullptr, pageX, 0, pageWidth, rc.bottom, SWP_NOZORDER | SWP_NOACTIVATE);
-
 }
 
 void XivAlexander::Apps::MainApp::Window::SettingsView::DragWindow() const {
-	// The title bar's move, which waits for the mouse to move before moving anything.
 	ReleaseCapture();
 	SendMessageW(GetAncestor(m_hWnd, GA_ROOT), WM_NCLBUTTONDOWN, HTCAPTION, 0);
 }
 
 RECT XivAlexander::Apps::MainApp::Window::SettingsView::GetDividerRect() const {
-	// Where the tree ends, leaving either pane some room however small the window is.
 	RECT rc;
 	GetClientRect(m_hWnd, &rc);
 	const auto zoom = GetZoom();
@@ -5537,7 +5742,7 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::UpdateFont(double zoom) 
 
 	NONCLIENTMETRICSW ncm{.cbSize = sizeof(NONCLIENTMETRICSW)};
 	SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-	// The metrics are at the system DPI; the window may be on a monitor of another.
+	// Rescale non-client font metrics from system DPI to the window's monitor zoom.
 	const auto hdcScreen = GetDC(nullptr);
 	const auto systemDpi = GetDeviceCaps(hdcScreen, LOGPIXELSY);
 	ReleaseDC(nullptr, hdcScreen);
@@ -5548,6 +5753,9 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::UpdateFont(double zoom) 
 	auto strikeLogFont = ncm.lfMessageFont;
 	strikeLogFont.lfStrikeOut = TRUE;
 	auto strikeFont = Font(CreateFontIndirectW(&strikeLogFont), true);
+	auto underlineLogFont = ncm.lfMessageFont;
+	underlineLogFont.lfUnderline = TRUE;
+	auto underlineFont = Font(CreateFontIndirectW(&underlineLogFont), true);
 	ncm.lfMessageFont.lfWeight = FW_BOLD;
 	auto boldFont = Font(CreateFontIndirectW(&ncm.lfMessageFont), true);
 	SendMessageW(m_hTree, WM_SETFONT, reinterpret_cast<WPARAM>(*font), TRUE);
@@ -5570,6 +5778,9 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::UpdateFont(double zoom) 
 	m_font = std::move(font);
 	m_boldFont = std::move(boldFont);
 	m_strikeFont = std::move(strikeFont);
+	m_underlineFont = std::move(underlineFont);
+	if (m_hPage)
+		m_buttonTheme = Theme(OpenThemeData(m_hPage, L"Button"), true);
 	LayoutPage();
 }
 
@@ -5581,12 +5792,14 @@ void XivAlexander::Apps::MainApp::Window::SettingsView::RefreshTheme() {
 	const auto dark = IsDarkModeEnabled();
 	const auto& colors = GetThemeColors(dark);
 	m_backgroundBrush = colors.CreateBackgroundBrush();
+	m_backgroundWeakBrush = colors.CreateBackgroundWeakBrush();
 
 	ApplyThemeToControl(m_hTree);
 	TreeView_SetBkColor(m_hTree, dark ? colors.GetBackground() : static_cast<COLORREF>(-1));
 	TreeView_SetTextColor(m_hTree, dark ? colors.GetForeground() : static_cast<COLORREF>(-1));
 
 	ApplyThemeToControl(m_hPage);
+	m_buttonTheme = Theme(OpenThemeData(m_hPage, L"Button"), true);
 	if (m_hTooltip)
 		ApplyThemeToControl(m_hTooltip);
 	EnumChildWindows(m_hPage, [](HWND hChild, LPARAM lParam) {

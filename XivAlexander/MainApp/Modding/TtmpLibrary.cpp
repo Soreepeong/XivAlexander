@@ -2,9 +2,7 @@
 #include "MainApp/Modding/TtmpLibrary.h"
 
 #include <xivres/image_change_data.h>
-#include <xivres/packed_stream.h>
 #include <xivres/stream.oplocking.h>
-#include <xivres/unpacked_stream.h>
 
 #include "MainApp/Modding/StreamTags.h"
 #include "MainApp/Windows/ProgressPopupWindow.h"
@@ -15,11 +13,47 @@
 
 namespace XivAlexander::Apps::MainApp::Features::Modding {
 	namespace {
-		void CollectReservationsFromTtmp(TtmpLibrary::Reservations& into, const xivres::textools::mod_pack_json& ttmpl, const std::shared_ptr<xivres::stream>& ttmpd, const std::shared_ptr<Misc::Logger>& logger) {
-			if (!ttmpd || !ttmpd->size())
+		bool PathsEquivalent(const std::filesystem::path& a, const std::filesystem::path& b) {
+			std::error_code ec;
+			return equivalent(a, b, ec) && !ec;
+		}
+
+		std::optional<uint64_t> TryGetOrderIndex(const nlohmann::json& value) {
+			if (value.is_number_unsigned())
+				return value.get<uint64_t>();
+			if (value.is_number_integer()) {
+				if (const auto signedVal = value.get<int64_t>(); signedVal >= 0)
+					return static_cast<uint64_t>(signedVal);
+			}
+			return std::nullopt;
+		}
+
+		bool PruneMissingOrderEntries(const std::filesystem::path& dir, nlohmann::json& order) {
+			auto changed = false;
+			for (auto it = order.begin(); it != order.end();) {
+				if (is_directory(dir / xivres::util::unicode::convert<std::wstring>(it.key()))) {
+					++it;
+				} else {
+					it = order.erase(it);
+					changed = true;
+				}
+			}
+			return changed;
+		}
+
+		std::shared_ptr<xivres::stream> OpenTtmpDataStream(const std::filesystem::path& dataPath, const xivres::textools::mod_pack_json& list) {
+			auto stream = std::make_shared<xivres::oplocking_file_stream>(dataPath, false);
+			if (stream->done())
+				return nullptr;
+			stream->emplace_tag<ModpackNameTag>(list.Name.empty() ? Utils::ToUtf8(dataPath.parent_path().filename()) : list.Name);
+			return stream;
+		}
+
+		void CollectReservationsFromTtmp(TtmpLibrary::Reservations& into, const TtmpSet& ttmp, const std::shared_ptr<Misc::Logger>& logger) {
+			if (!ttmp.DataStream || !ttmp.DataStream->size())
 				return;
 
-			ttmpl.for_each([&](const xivres::textools::mods_json& entry) {
+			ttmp.List.for_each([&](const xivres::textools::mods_json& entry) {
 				const xivres::path_spec entryPathSpec(entry.FullPath);
 				if (entry.ModSize > UINT32_MAX)
 					return;
@@ -27,30 +61,17 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				auto& reservations = into[entryPathSpec.packname()];
 
 				if (entry.is_textools_metadata()) {
-					const auto packed = std::make_shared<xivres::stream_as_packed_stream>(entry.FullPath, std::shared_ptr<const xivres::stream>(ttmpd->substream(entry.ModOffset, entry.ModSize)));
-					std::vector<uint8_t> metaData;
 					try {
-						metaData = xivres::unpacked_stream(packed).read_vector<uint8_t>();
+						const auto metadata = ttmp.ReadMetafile(entry);
+						if (!metadata.get_span<xivres::image_change_data::entry>(xivres::textools::metafile::meta_types::Imc).empty())
+							reservations.emplace_back(metadata.TargetImcPath, 65536);
+						if (const auto eqdpedit = metadata.get_span<xivres::textools::metafile::equipment_deformer_parameter_entry>(xivres::textools::metafile::meta_types::Eqdp); !eqdpedit.empty()) {
+							for (const auto& v : eqdpedit)
+								reservations.emplace_back(xivres::textools::metafile::equipment_deformer_parameter_path(metadata.ItemType, v.RaceCode), 1048576);
+						}
 					} catch (const std::exception& e) {
 						logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
-							"[{}] {}: metadata at offset {} of {}, from a {} byte file: {}",
-							ttmpl.Name, entry.FullPath, entry.ModOffset, entry.ModSize, ttmpd->size(), e.what());
-						return;
-					}
-
-					if (metaData.size() <= sizeof(uint32_t)) {
-						logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
-							"[{}] {}: metadata read {} bytes at offset {} of {}, from a {} byte file",
-							ttmpl.Name, entry.FullPath, metaData.size(), entry.ModOffset, entry.ModSize, ttmpd->size());
-						return;
-					}
-
-					const auto metadata = xivres::textools::metafile(entry.FullPath, xivres::memory_stream(std::span(metaData)));
-					if (!metadata.get_span<xivres::image_change_data::entry>(xivres::textools::metafile::meta_types::Imc).empty())
-						reservations.emplace_back(metadata.TargetImcPath, 65536);
-					if (const auto eqdpedit = metadata.get_span<xivres::textools::metafile::equipment_deformer_parameter_entry>(xivres::textools::metafile::meta_types::Eqdp); !eqdpedit.empty()) {
-						for (const auto& v : eqdpedit)
-							reservations.emplace_back(xivres::textools::metafile::equipment_deformer_parameter_path(metadata.ItemType, v.RaceCode), 1048576);
+							"[{}] {}: failed to read metadata: {}", ttmp.DisplayName(), entry.FullPath, e.what());
 					}
 					return;
 				}
@@ -65,10 +86,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 		using Utils::ToUtf8;
 
-		/// For exception messages shown to the user verbatim, in the interface language.
-		template<typename... Args>
-		std::string Message(UINT id, Args&&... args) {
-			return Config::Acquire()->Runtime.FormatStringResUtf8(id, std::forward<Args>(args)...);
+		template<typename... TArgs>
+		std::string Message(UINT id, TArgs&&... args) {
+			return Config::Acquire()->Runtime.FormatStringResUtf8(id, std::forward<TArgs>(args)...);
 		}
 
 		void ValidateName(const std::wstring& name) {
@@ -88,7 +108,10 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			auto stem = name.substr(0, name.find(L'.'));
 			while (!stem.empty() && stem.back() == L' ')
 				stem.pop_back();
-			std::ranges::transform(stem, stem.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
+			for (auto& c : stem) {
+				if (c >= L'a' && c <= L'z')
+					c = static_cast<wchar_t>(c - L'a' + L'A');
+			}
 			if (stem == L"CON" || stem == L"PRN" || stem == L"AUX" || stem == L"NUL"
 				|| (stem.size() == 4 && (stem.starts_with(L"COM") || stem.starts_with(L"LPT")) && stem[3] >= L'1' && stem[3] <= L'9'))
 				throw std::invalid_argument(Message(IDS_TTMP_ERROR_NAME_RESERVED));
@@ -108,7 +131,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		}
 
-		/// \param beforeEachTry Called before every attempt, to release the files again in case something reopened them.
+		// beforeEachTry runs before every attempt to re-release files if something reopened them.
 		void RenameDirectory(const std::filesystem::path& from, const std::filesystem::path& to, const std::function<void()>& beforeEachTry) {
 			const auto until = std::chrono::steady_clock::now() + RenameRetryTimeout;
 			while (true) {
@@ -126,7 +149,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		}
 
-		/// \returns order.json of dir (directory name to position among siblings, lower first), or an empty object if there is none.
 		nlohmann::json LoadOrderFile(const std::filesystem::path& dir) {
 			const auto path = dir / "order.json";
 			if (!exists(path))
@@ -171,7 +193,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		{
 			const auto loaderThread = Utils::Win32::Thread(L"TTMP Scanner", [&] {
 				try {
-					for (const auto& dir : GetPossibleTtmpDirs()) {
+					for (const auto& dir : SearchDirectories()) {
 						if (progressWindow.GetCancelEvent().Wait(0) == WAIT_OBJECT_0)
 							return;
 						RescanTree(dir, m_root, progressWindow);
@@ -195,7 +217,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	void TtmpLibrary::Rescan(Window::ProgressPopupWindow& progressWindow) {
-		for (const auto& dir : GetPossibleTtmpDirs())
+		for (const auto& dir : SearchDirectories())
 			RescanTree(dir, m_root, progressWindow);
 	}
 
@@ -203,17 +225,17 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		Reservations reservations;
 		if (m_root->TraverseInterruptible(false, [&](const NestedTtmp& nestedTtmp) {
 			if (progressWindow.GetCancelEvent().Wait(0) == WAIT_OBJECT_0)
-				return NestedTtmp::Break;
+				return NestedTtmp::TraverseCallbackResult::Break;
 
 			if (nestedTtmp.Ttmp)
-				CollectReservationsFromTtmp(reservations, nestedTtmp.Ttmp->List, nestedTtmp.Ttmp->DataStream, m_logger);
-			return NestedTtmp::Continue;
-		}) == NestedTtmp::Break)
+				CollectReservationsFromTtmp(reservations, *nestedTtmp.Ttmp, m_logger);
+			return NestedTtmp::TraverseCallbackResult::Continue;
+		}) == NestedTtmp::TraverseCallbackResult::Break)
 			throw std::runtime_error("Cancelled");
 		return reservations;
 	}
 
-	NestedTtmp* TtmpLibrary::Add(const std::filesystem::path& ttmplPath, Window::ProgressPopupWindow& progressWindow) {
+	NestedTtmp* TtmpLibrary::Add(const std::filesystem::path& ttmplPath) {
 		auto folder = FindContainer(ttmplPath, true);
 		if (!folder || folder->Find(ttmplPath.parent_path()))
 			return nullptr;
@@ -245,18 +267,16 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	void TtmpLibrary::ReconcileFiles() {
-		// A pack whose list is gone was deleted; this runs once what it replaced is back, so its data file and node go too.
-		// Its name leaves its folder's order once its directory is gone.
 		std::vector<std::shared_ptr<NestedTtmp>> parents;
 		m_root->TraverseInterruptible(false, [&parents](NestedTtmp& nestedTtmp) {
 			if (!nestedTtmp.Ttmp || exists(nestedTtmp.Ttmp->ListPath))
-				return NestedTtmp::Continue;
+				return NestedTtmp::TraverseCallbackResult::Continue;
 
 			nestedTtmp.Ttmp->TryCleanupUnusedFiles();
 			if (nestedTtmp.Parent && std::ranges::find(parents, nestedTtmp.Parent) == parents.end())
 				parents.push_back(nestedTtmp.Parent);
 			nestedTtmp.Parent = nullptr;
-			return NestedTtmp::Delete;
+			return NestedTtmp::TraverseCallbackResult::Delete;
 		});
 		for (const auto& parent : parents)
 			ForgetMissingInOrder(*parent);
@@ -302,7 +322,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		});
 	}
 
-	std::vector<std::filesystem::path> TtmpLibrary::GetPossibleTtmpDirs() const {
+	std::vector<std::filesystem::path> TtmpLibrary::SearchDirectories() const {
 		std::vector<std::filesystem::path> dirs;
 		for (const auto& dir : ToggledPath::EnabledOf(m_config->Runtime.Modding.Ttmp.SearchDirectories.Value()))
 			dirs.emplace_back(m_config->TranslateDirectoryPath(dir, m_sqpackPath));
@@ -346,13 +366,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				if (!iter.is_directory())
 					continue;
 
-				std::shared_ptr<NestedTtmp> current;
-				for (auto& child : *parent->Children) {
-					if (std::error_code ec; equivalent(child->Path, iter.path(), ec) && !ec) {
-						current = child;
-						break;
-					}
-				}
+				auto current = parent->Find(iter.path());
 				if (const auto ttmplPath = iter.path() / "TTMPL.mpl"; exists(ttmplPath)) {
 					if (!current)
 						AddFromTtmpl(ttmplPath, parent);
@@ -374,12 +388,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 		if (const auto orderingFile = path / "order.json"; exists(orderingFile)) {
 			try {
-				// Kept alive: structured bindings over items() of a temporary read null. Non-positions are skipped so one bad entry keeps the rest.
 				const auto order = LoadOrderFile(path);
 				std::map<std::filesystem::path, uint64_t> orderMap;
 				for (auto it = order.begin(); it != order.end(); ++it) {
-					if (it.value().is_number_unsigned() || (it.value().is_number_integer() && it.value().get<int64_t>() >= 0))
-						orderMap.emplace(std::filesystem::path(xivres::util::unicode::convert<std::wstring>(it.key())), it.value().get<uint64_t>());
+					if (const auto index = TryGetOrderIndex(it.value()))
+						orderMap.emplace(std::filesystem::path(xivres::util::unicode::convert<std::wstring>(it.key())), *index);
 					else
 						m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
 							"Ignored \"{}\" in {}: not a position", it.key(), orderingFile.wstring());
@@ -412,10 +425,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		try {
 			auto list = xivres::textools::mod_pack_json::from_stream(xivres::file_stream(ttmplPath));
 
-			auto dataStream = std::make_shared<xivres::oplocking_file_stream>(ttmpdPath, false);
-			if (dataStream->done())
+			auto dataStream = OpenTtmpDataStream(ttmpdPath, list);
+			if (!dataStream)
 				throw std::runtime_error(std::format("failed to open {}", ttmpdPath.string()));
-			dataStream->emplace_tag<ModpackNameTag>(list.Name.empty() ? ToUtf8(ttmpDir.filename()) : list.Name);
 
 			added = parent->Children->emplace_back(std::make_shared<NestedTtmp>(NestedTtmp{
 				.Path = ttmpDir,
@@ -447,23 +459,19 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	std::shared_ptr<NestedTtmp> TtmpLibrary::FindContainer(const std::filesystem::path& ttmpl, bool create) {
-		// The folder holding the directory holding TTMPL.mpl.
 		const auto folderDir = ttmpl.parent_path().parent_path();
-		if (!ResolveFolderChain(folderDir)) {
+		const auto chain = ResolveFolderChain(folderDir);
+		if (!chain) {
 			m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
 				"{} is not in one of ttmp root folders.", ttmpl.wstring());
 			return nullptr;
 		}
-		return FindFolder(folderDir, create);
+		return FindFolder(*chain, create);
 	}
 
-	std::shared_ptr<NestedTtmp> TtmpLibrary::FindFolder(const std::filesystem::path& dir, bool create) {
-		const auto chain = ResolveFolderChain(dir);
-		if (!chain)
-			return nullptr;
-
+	std::shared_ptr<NestedTtmp> TtmpLibrary::FindFolder(const FolderChain& chain, bool create) {
 		std::shared_ptr folder{m_root};
-		for (const auto& subdir : std::ranges::reverse_view(chain->Dirs)) {
+		for (const auto& subdir : std::ranges::reverse_view(chain.Dirs)) {
 			auto subfolder = folder->Find(subdir);
 			if (!subfolder) {
 				if (!create || exists(subdir / "TTMPL.mpl"))
@@ -488,10 +496,10 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	std::optional<TtmpLibrary::FolderChain> TtmpLibrary::ResolveFolderChain(const std::filesystem::path& dir) const {
-		for (const auto& root : GetPossibleTtmpDirs()) {
+		for (const auto& root : SearchDirectories()) {
 			FolderChain chain{.Root = root};
 			for (auto current = dir;; current = current.parent_path()) {
-				if (std::error_code ec; equivalent(root, current, ec) && !ec)
+				if (PathsEquivalent(root, current))
 					return chain;
 				if (current == current.parent_path())
 					break;
@@ -512,13 +520,15 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	uint64_t TtmpLibrary::LookupOrderIndex(const NestedTtmp& folder, const std::filesystem::path& name) const {
-		// Same as RescanTree: order.json of every search directory applies to the whole top level, later ones winning.
+		// Every search directory's order.json applies to the top level, with later ones winning.
 		auto index = UINT64_MAX;
-		for (const auto& dir : &folder == m_root.get() ? GetPossibleTtmpDirs() : std::vector{folder.Path}) {
+		for (const auto& dir : &folder == m_root.get() ? SearchDirectories() : std::vector{folder.Path}) {
 			try {
 				const auto order = LoadOrderFile(dir);
-				if (const auto it = order.find(ToUtf8(name)); it != order.end())
-					index = it->get<uint64_t>();
+				if (const auto it = order.find(ToUtf8(name)); it != order.end()) {
+					if (const auto parsed = TryGetOrderIndex(*it))
+						index = *parsed;
+				}
 			} catch (const std::exception&) {
 				// RescanTree reports these.
 			}
@@ -532,7 +542,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		ValidateName(newName);
 
 		const auto newPath = item.Path.parent_path() / newName;
-		if (std::error_code ec; exists(newPath) && !(equivalent(newPath, item.Path, ec) && !ec))
+		if (exists(newPath) && !PathsEquivalent(newPath, item.Path))
 			throw std::invalid_argument(Message(IDS_TTMP_ERROR_NAMETAKEN, newName));
 	}
 
@@ -561,43 +571,46 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	void TtmpLibrary::ValidateMove(const NestedTtmp& item, const std::filesystem::path& folderDir) const {
+		ValidateMove(item, folderDir, ResolveFolderChain(folderDir));
+	}
+
+	void TtmpLibrary::ValidateMove(const NestedTtmp& item, const std::filesystem::path& folderDir, const std::optional<FolderChain>& chain) const {
 		if (&item == m_root.get() || !Contains(item))
 			throw std::invalid_argument(Message(IDS_TTMP_ERROR_ITEMGONE));
 		if (!is_directory(folderDir))
 			throw std::invalid_argument(Message(IDS_TTMP_ERROR_DESTINATIONMISSING));
 
-		const auto chain = ResolveFolderChain(folderDir);
 		if (!chain)
 			throw std::invalid_argument(Message(IDS_TTMP_ERROR_DESTINATIONOUTSIDE));
 		for (const auto& dir : chain->Dirs) {
-			if (std::error_code ec; equivalent(dir, item.Path, ec) && !ec)
+			if (PathsEquivalent(dir, item.Path))
 				throw std::invalid_argument(Message(IDS_TTMP_ERROR_MOVEINTOSELF));
 			if (exists(dir / "TTMPL.mpl"))
 				throw std::invalid_argument(Message(IDS_TTMP_ERROR_MOVEINTOMODPACK));
 		}
 
-		if (std::error_code ec; equivalent(folderDir, item.Path.parent_path(), ec) && !ec)
+		if (PathsEquivalent(folderDir, item.Path.parent_path()))
 			return;
 		if (exists(folderDir / item.Path.filename()))
 			throw std::invalid_argument(Message(IDS_TTMP_ERROR_NAMETAKENATDESTINATION, item.Path.filename().wstring()));
 	}
 
 	bool TtmpLibrary::Move(const std::shared_ptr<NestedTtmp>& item, const std::filesystem::path& folderDir) {
-		ValidateMove(*item, folderDir);
-		if (std::error_code ec; equivalent(folderDir, item->Path.parent_path(), ec) && !ec)
+		const auto chain = ResolveFolderChain(folderDir);
+		ValidateMove(*item, folderDir, chain);
+		if (PathsEquivalent(folderDir, item->Path.parent_path()))
 			return false;
 
 		const auto oldPath = item->Path;
 		const auto name = oldPath.filename();
-		const auto folder = FindFolder(folderDir, true);
+		const auto folder = FindFolder(*chain, true);
 		try {
 			if (!folder)
 				throw std::runtime_error(Message(IDS_TTMP_ERROR_DESTINATIONNOTFOUND));
 
 			// Spelled the way the scanner would have it, so that paths in the tree keep sharing their prefixes.
-			Relocate(*item, (folder == m_root ? ResolveFolderChain(folderDir)->Root : folder->Path) / name);
+			Relocate(*item, (folder == m_root ? chain->Root : folder->Path) / name);
 		} catch (const std::exception& e) {
-			// Drop the folders FindFolder may have just added for the destination.
 			m_root->RemoveEmptyChildren();
 			m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
 				"Failed to move {} into {}: {}", oldPath.wstring(), folderDir.wstring(), e.what());
@@ -678,13 +691,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						"Replacing unreadable {}: {}", orderPath.wstring(), e.what());
 				}
 
-				// Keep directories not in the tree (e.g. packs that failed to load); drop gone ones so a later same name doesn't inherit the place.
-				for (auto it = order.begin(); it != order.end();) {
-					if (is_directory(dir / xivres::util::unicode::convert<std::wstring>(it.key())))
-						++it;
-					else
-						it = order.erase(it);
-				}
+				// Keep directories outside the tree, but drop gone ones so reused names don't inherit old positions.
+				PruneMissingOrderEntries(dir, order);
 				for (const auto& [name, index] : entries)
 					order[ToUtf8(name)] = index;
 				Utils::SaveJsonToFile(orderPath, order);
@@ -703,7 +711,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	void TtmpLibrary::AppendLast(const std::shared_ptr<NestedTtmp>& folder, const std::shared_ptr<NestedTtmp>& item) {
-		// The siblings as they are sorted now, all of them listed, then the item; a failure to save leaves the change made.
+		// Saves existing siblings in order with item appended. Save failures leave the move in place.
 		folder->Sort();
 		std::vector<std::shared_ptr<NestedTtmp>> children;
 		for (const auto& child : *folder->Children) {
@@ -721,19 +729,10 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	void TtmpLibrary::ForgetMissingInOrder(const NestedTtmp& folder) const {
-		for (const auto& dir : &folder == m_root.get() ? GetPossibleTtmpDirs() : std::vector{folder.Path}) {
+		for (const auto& dir : &folder == m_root.get() ? SearchDirectories() : std::vector{folder.Path}) {
 			try {
 				auto order = LoadOrderFile(dir);
-				auto changed = false;
-				for (auto it = order.begin(); it != order.end();) {
-					if (is_directory(dir / xivres::util::unicode::convert<std::wstring>(it.key()))) {
-						++it;
-					} else {
-						it = order.erase(it);
-						changed = true;
-					}
-				}
-				if (changed)
+				if (PruneMissingOrderEntries(dir, order))
 					Utils::SaveJsonToFile(dir / "order.json", order);
 			} catch (const std::exception& e) {
 				m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
@@ -751,22 +750,19 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				packs.emplace_back(&t);
 		});
 
-		// The caller stopped reads, so released data files stay closed; the old streams, if ever read again, read zeroes.
+		// Reads are stopped so released handles stay closed. Old streams read zeroes if accessed again.
 		RenameDirectory(oldPath, newPath, [&packs] { ReleaseDataStreams(packs); });
 
-		// Open the data files at their new place before touching the tree, so a failure is undone by moving the directory back.
 		std::vector<std::shared_ptr<xivres::stream>> streams;
 		try {
 			for (const auto pack : packs) {
 				const auto dataPath = Rebase(pack->Ttmp->DataPath, oldPath, newPath);
-				auto stream = std::make_shared<xivres::oplocking_file_stream>(dataPath, false);
-				if (stream->done())
+				auto stream = OpenTtmpDataStream(dataPath, pack->Ttmp->List);
+				if (!stream)
 					throw std::runtime_error(Message(IDS_TTMP_ERROR_OPENDATA, dataPath.wstring()));
-				stream->emplace_tag<ModpackNameTag>(pack->Ttmp->List.Name.empty() ? ToUtf8(dataPath.parent_path().filename()) : pack->Ttmp->List.Name);
 				streams.emplace_back(std::move(stream));
 			}
 		} catch (const std::exception& e) {
-			// The new streams hold the files open.
 			streams.clear();
 			try {
 				RenameDirectory(newPath, oldPath, [] {});

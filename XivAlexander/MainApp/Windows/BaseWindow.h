@@ -1,7 +1,8 @@
 #pragma once
 
+#include <optional>
+#include <vector>
 #include <xivres/util.on_dtor.h>
-#include <xivres/util.listener_manager.h>
 #include "Utils/Win32/LoadedModule.h"
 #include "Utils/Win32/Resource.h"
 
@@ -14,7 +15,7 @@ namespace XivAlexander {
 }
 
 namespace XivAlexander::Apps::MainApp::Window {
-	class ConfigWindow;
+	void SetWindowAppUserModelId(HWND hWnd, LPCWSTR appUserModelId, Misc::Logger& logger, const char* windowDescription);
 
 	class BaseWindow {
 		static HWND InternalCreateWindow(const WNDCLASSEXW& wndclassex,
@@ -29,7 +30,7 @@ namespace XivAlexander::Apps::MainApp::Window {
 			_In_opt_ HMENU hMenu,
 			_In_ BaseWindow* pBase);
 
-		mutable bool m_bDarkMode{};
+		mutable std::optional<bool> m_darkMode;
 		bool m_bDestroyed = false;
 		xivres::util::on_dtor::multi m_cleanup;
 
@@ -49,7 +50,6 @@ namespace XivAlexander::Apps::MainApp::Window {
 
 		enum : int {
 			AppMessageRunOnUiThread = WM_APP + 1001,
-			AppMessageGetClassInstance,
 		};
 
 		BaseWindow(const WNDCLASSEXW& wndclassex,
@@ -69,7 +69,7 @@ namespace XivAlexander::Apps::MainApp::Window {
 		BaseWindow operator=(const BaseWindow&) = delete;
 		virtual ~BaseWindow();
 
-		static const std::set<const BaseWindow*>& All();
+		static std::vector<const BaseWindow*> All();
 
 		[[nodiscard]] auto Handle() const { return m_hWnd; }
 		[[nodiscard]] auto IsDestroyed() const { return m_bDestroyed; }

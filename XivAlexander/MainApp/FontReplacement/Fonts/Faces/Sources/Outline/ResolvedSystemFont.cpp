@@ -10,9 +10,7 @@ using FontChanger::Structs::ElementSourceEnum;
 
 FontReplacement::ResolvedSystemFont::ResolvedSystemFont(IDWriteFont3Ptr font, const LookupStruct& lookup, ElementSourceEnum renderer)
 	: m_font(std::move(font)) {
-	IDWriteFontFace3Ptr face3;
-	ThrowOnError(m_font->CreateFontFace(&face3), "CreateFontFace");
-	ThrowOnError(face3.QueryInterface(__uuidof(IDWriteFontFace5), &m_face), "QueryInterface(IDWriteFontFace5)");
+	ThrowOnError(CreateFontFace(m_font, &m_face), "CreateFontFace");
 	m_face->GetMetrics(&m_metrics);
 	m_hasPairKerning = m_face->HasKerningPairs() && !HasGposKerning(m_face);
 
@@ -56,10 +54,8 @@ FontReplacement::ResolvedSystemFont::ResolvedSystemFont(IDWriteFont3Ptr font, co
 		m_axes = std::move(list);
 		if (const auto it = std::ranges::find(ranges, DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, &DWRITE_FONT_AXIS_RANGE::axisTag); it != ranges.end())
 			m_opticalSizeRange = *it;
-	} else {
-		// The face of the font comes with the font's simulations; one with others is made from its resource.
-		if (m_simulations != m_face->GetSimulations())
-			m_face = WithSimulations(m_face, m_simulations);
+	} else if (m_simulations != m_face->GetSimulations()) {
+		m_face = WithSimulations(m_face, m_simulations);
 	}
 }
 
@@ -68,7 +64,7 @@ std::unique_ptr<FontReplacement::ResolvedSystemFont> FontReplacement::ResolvedSy
 	if (!services.TryFindFont(lookup, font))
 		return nullptr;
 
-	// DirectWrite may match a simulated font: with explicit synthesis, the real face it is made from is taken.
+	// Strip DirectWrite's default simulations when explicit synthesis is configured.
 	if (lookup.Synthesis && font->GetSimulations() != DWRITE_FONT_SIMULATIONS_NONE)
 		font = GetRealFont(font);
 
@@ -79,7 +75,7 @@ IDWriteFontFace5* FontReplacement::ResolvedSystemFont::GetFace(float px) {
 	if (!IsVariable())
 		return m_face;
 
-	// Keyed by the clamped size, so that sizes past the axis's range share one face; making a face is slow.
+	// Quantize and clamp optical size so out-of-range sizes reuse a single face.
 	const auto key = m_autoOpticalSize ? std::clamp(std::round(px * 4) / 4, m_opticalSizeRange.minValue, m_opticalSizeRange.maxValue) : 0.f;
 	const auto lock = std::scoped_lock(m_sizedFacesMutex);
 	if (const auto it = m_sizedFaces.find(key); it != m_sizedFaces.end())
@@ -118,7 +114,7 @@ bool FontReplacement::ResolvedSystemFont::HasGposKerning(IDWriteFontFace5* face)
 	const auto list = u16(6);
 	for (size_t i = 0, count = list ? u16(list) : 0; i < count && !found; i++) {
 		const auto record = list + 2 + i * 6;
-		found = record + 4 <= bytes.size() && memcmp(&bytes[record], "kern", 4) == 0;
+		found = record + 4 <= bytes.size() && memcmp(bytes.data() + record, "kern", 4) == 0;
 	}
 
 	face->ReleaseFontTable(context);
@@ -136,10 +132,8 @@ IDWriteFontFace5Ptr FontReplacement::ResolvedSystemFont::WithSimulations(IDWrite
 }
 
 IDWriteFont3Ptr FontReplacement::ResolvedSystemFont::GetRealFont(IDWriteFont3* font) {
-	IDWriteFontFace3Ptr face3;
-	ThrowOnError(font->CreateFontFace(&face3), "CreateFontFace");
 	IDWriteFontFace5Ptr face;
-	ThrowOnError(face3.QueryInterface(__uuidof(IDWriteFontFace5), &face), "QueryInterface(IDWriteFontFace5)");
+	ThrowOnError(CreateFontFace(font, &face), "CreateFontFace");
 	const auto realFace = WithSimulations(face, DWRITE_FONT_SIMULATIONS_NONE);
 	IDWriteFontFamilyPtr family;
 	ThrowOnError(font->GetFontFamily(&family), "GetFontFamily");

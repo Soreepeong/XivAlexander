@@ -32,7 +32,7 @@ namespace {
 			return true;
 		}
 		const auto image = ProcessImagePath(hProcess, PROCESS_NAME_NATIVE);
-		if (image.empty()) {
+		if (image.Empty()) {
 			error = LastErrorText(L"QueryFullProcessImageNameW");
 			return false;
 		}
@@ -43,7 +43,7 @@ namespace {
 				continue;
 			const auto len = K32GetMappedFileNameW(hProcess, mbi.BaseAddress, mapped.Buffer(32768), 32768);
 			mapped.Resize(len);
-			if (len && IEquals(mapped.c_str(), image.c_str())) {
+			if (len && IEquals(mapped.CStr(), image.CStr())) {
 				base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
 				return true;
 			}
@@ -112,7 +112,7 @@ namespace {
 				break;
 			}
 			const auto& dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-			if (!fits(dir.VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY))) {
+			if (!dir.VirtualAddress || !fits(dir.VirtualAddress, sizeof(IMAGE_EXPORT_DIRECTORY))) {
 				error = L"kernel32 (32-bit) image is truncated";
 				break;
 			}
@@ -136,7 +136,7 @@ namespace {
 				}
 				result = reinterpret_cast<uintptr_t>(view) + rva;
 			}
-			if (!result && error.empty())
+			if (!result && error.Empty())
 				error = Str(L"kernel32 (32-bit) does not export ").Append(FromUtf8(name, nameLength));
 		} while (false);
 		pNtUnmapViewOfSection(GetCurrentProcess(), base);
@@ -145,19 +145,17 @@ namespace {
 #endif
 
 	uint64_t FindKernel32Function(bool target64, const char* name, Loader::Str& error) {
-		if (target64 == !!XA_LOADER64) {
-			// The system DLLs are mapped at the same base in every process of the same bitness.
-			if (const auto pfn = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name))
-				return reinterpret_cast<uintptr_t>(pfn);
-			error = Loader::LastErrorText(L"GetProcAddress(kernel32)");
-			return 0;
-		}
 #if XA_LOADER64
-		return FindKnownDlls32Kernel32Function(name, error);
+		if (!target64)
+			return FindKnownDlls32Kernel32Function(name, error);
 #else
-		error = L"A 32-bit process cannot resolve functions of a 64-bit process.";
-		return 0;
+		(void)target64;
 #endif
+		// System DLLs are mapped at the same base across processes of the same bitness.
+		if (const auto pfn = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), name))
+			return reinterpret_cast<uintptr_t>(pfn);
+		error = Loader::LastErrorText(L"GetProcAddress(kernel32)");
+		return 0;
 	}
 
 	bool WriteCode(HANDLE hProcess, uint64_t address, const void* data, size_t size, Loader::Str& error) {
@@ -270,11 +268,11 @@ void* Loader::PatchEntryPoint(HANDLE hProcess, Str& error) {
 	}
 #if XA_LOADER64
 	const auto dll32 = Join(ProgramDirectory(), LoaderDll32Name);
-	if (!Exists(dll32.c_str())) {
+	if (!Exists(dll32.CStr())) {
 		error = Format(L"{} not found", dll32);
 		return nullptr;
 	}
-	return PatchEntryPointWith<X86::Pointer, X86::EntryPointThunkTemplate, X86::TrampolineTemplate>(hProcess, dll32.c_str(), false, error);
+	return PatchEntryPointWith<X86::Pointer, X86::EntryPointThunkTemplate, X86::TrampolineTemplate>(hProcess, dll32.CStr(), false, error);
 #else
 	return PatchEntryPointWith<X86::Pointer, X86::EntryPointThunkTemplate, X86::TrampolineTemplate>(hProcess, g_modulePath, false, error);
 #endif
@@ -289,12 +287,12 @@ void Loader::RestoreEntryPoint(const InjectEntryPointParameters* p) {
 }
 
 #if XA_LOADER64
-// For XivAlexanderLoader64.exe: patches a process of either bitness; null with the error as text on failure.
+// Exported for XivAlexanderLoader64.exe, returning null and writing pszError on failure.
 extern "C" void* __stdcall XA_PatchEntryPoint(HANDLE hProcess, wchar_t* pszError, DWORD cchError) {
 	Loader::Str error;
 	const auto result = Loader::PatchEntryPoint(hProcess, error);
 	if (!result && pszError && cchError)
-		lstrcpynW(pszError, error.c_str(), static_cast<int>(cchError));
+		lstrcpynW(pszError, error.CStr(), static_cast<int>(cchError));
 	return result;
 }
 #endif
@@ -308,14 +306,14 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpReserved) {
 			DisableThreadLibraryCalls(hInstance);
 
 			const auto copy = [](const Str& s) {
-				const auto p = static_cast<wchar_t*>(Alloc((s.size() + 1) * sizeof(wchar_t)));
-				memcpy(p, s.c_str(), s.size() * sizeof(wchar_t));
+				const auto p = static_cast<wchar_t*>(Alloc((s.Size() + 1) * sizeof(wchar_t)));
+				memcpy(p, s.CStr(), s.Size() * sizeof(wchar_t));
 				return static_cast<const wchar_t*>(p);
 			};
 			g_originalCommandLine = copy(GetCommandLineW());
 			const auto path = ModulePath(hInstance);
 			g_modulePath = copy(path);
-			g_moduleDirectory = copy(DirectoryOf(path.c_str()));
+			g_moduleDirectory = copy(DirectoryOf(path.CStr()));
 
 #if XA_LOADER64
 			// lpReserved is non-null for static loads.
@@ -325,7 +323,7 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpReserved) {
 		}
 
 		case DLL_PROCESS_DETACH:
-			// At process exit the other threads are gone already; only an unload needs the hooks taken out.
+			// Only remove hooks on explicit FreeLibrary since process exit has already torn down other threads.
 			if (!lpReserved)
 				RemoveFollowHooks();
 			return TRUE;

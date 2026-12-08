@@ -12,7 +12,6 @@ struct FT_FaceRec_;
 struct FT_GlyphSlotRec_;
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// FT_LOAD_* flags and an FT_Render_Mode.
 	struct FreeTypeParams {
 		int LoadFlags = 0;
 		int RenderMode = 1;
@@ -22,8 +21,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		}
 	};
 
-	// Also draws fonts with only bitmaps, which DirectWrite doesn't; faces are opened from DirectWrite's files so that its shaping's glyph indices are
-	// FreeType's.
+	// Rasterizes outlines, LCD_V subpixels, and bitmap-only fonts from DirectWrite's backing font files.
 	class FreeTypeGlyphRasterizer {
 		struct Axis {
 			uint32_t Tag;
@@ -39,40 +37,34 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 			void operator()(FT_FaceRec_* face) const;
 		};
 
-		// FreeType's library and faces aren't thread safe, and fonts are loaded off the game thread.
+		// Guards m_library and all open faces across loader and game threads.
 		std::mutex m_mutex;
-
-		// Declared before m_faces so that the faces are closed before the library.
 		std::unique_ptr<FT_LibraryRec_, LibraryCloser> m_library;
 		std::map<std::pair<std::wstring, uint32_t>, std::unique_ptr<FT_FaceRec_, FaceCloser>> m_faces;
 
 		std::map<FT_FaceRec_*, float> m_faceSizes;
 
-		// Tags are DWRITE_FONT_AXIS_TAG, and values 16.16 fixed point.
+		// Variation axes keyed by DWRITE_FONT_AXIS_TAG in 16.16 fixed point.
 		std::map<FT_FaceRec_*, std::vector<Axis>> m_faceAxes;
 		std::map<FT_FaceRec_*, std::vector<long>> m_faceCoordinates;
 
 		SubpixelOrder m_subpixelOrder = SubpixelOrder::None;
 
 	public:
-		// Throws if FreeType can't be started.
 		FreeTypeGlyphRasterizer();
 		FreeTypeGlyphRasterizer(const FreeTypeGlyphRasterizer&) = delete;
 		FreeTypeGlyphRasterizer& operator=(const FreeTypeGlyphRasterizer&) = delete;
 
-		// The face is kept open and shared; nullptr if it isn't a local file FreeType can open.
+		// Opens and caches the local font file backing fontFace, or returns nullptr if unavailable.
 		FT_FaceRec_* Open(IDWriteFontFace* fontFace);
 
 		static bool IsScalable(FT_FaceRec_* face);
 
-		// Game thread, before glyphs are made again.
 		void SetSubpixelOrder(SubpixelOrder order) { m_subpixelOrder = order; }
 
-		// Also reorders lcd in place from R, G, B to the stripes' order.
+		// Returns per-pixel mean coverage and swaps R and B in lcd when blueFirst is set.
 		[[nodiscard]] static std::vector<uint8_t> TakeSubpixelMean(std::span<uint8_t> lcd, bool blueFirst);
 
-		// axes is keyed by DWRITE_FONT_AXIS_TAG, missing axes at their defaults, embolden is in ems, applied before the transformation, and originY places
-		// the baseline for glyph merging.
 		RasterGlyph RasterizeRun(
 			FT_FaceRec_* face,
 			float px,
@@ -91,7 +83,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	private:
 		void SetAxes(FT_FaceRec_* face, const std::map<uint32_t, float>* values);
 
-		// Returns the scale from the bitmap size chosen (the smallest not below px, else the largest) to px; 1 for an outline face.
+		// Selects the face size and returns the bitmap resample factor (1 for scalable faces).
 		float SetSize(FT_FaceRec_* face, float px);
 
 		RasterGlyph ReadBitmap(FT_GlyphSlotRec_* slot);

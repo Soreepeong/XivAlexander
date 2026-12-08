@@ -75,33 +75,33 @@ namespace XivAlexander::Misc {
 		void WithLogs(const std::function<void(const std::deque<LogItem>& items)>& cb) const;
 		xivres::util::listener_manager<Logger, void, const std::deque<LogItem>&> OnNewLogItem;
 
-		template <LogLevel Level = LogLevel::Info, typename ... Args>
-		void Format(LogCategory category, const char* format, Args&&...args) {
-			Log(category, std::vformat(format, std::make_format_args(std::forward<Args&>(args)...)), Level);
+		template <LogLevel Level = LogLevel::Info, typename ... TArgs>
+		void Format(LogCategory category, const char* format, TArgs&&...args) {
+			Log(category, std::vformat(format, std::make_format_args(std::forward<TArgs&>(args)...)), Level);
 		}
 
-		template <LogLevel Level = LogLevel::Info, typename ... Args>
-		void Format(LogCategory category, const wchar_t* format, Args&&...args) {
-			Log(category, std::vformat(format, std::make_wformat_args(std::forward<Args&>(args)...)), Level);
+		template <LogLevel Level = LogLevel::Info, typename ... TArgs>
+		void Format(LogCategory category, const wchar_t* format, TArgs&&...args) {
+			Log(category, std::vformat(format, std::make_wformat_args(std::forward<TArgs&>(args)...)), Level);
 		}
 
-		template <LogLevel Level = LogLevel::Info, typename ... Args>
-		void Format(LogCategory category, const char8_t* format, Args&&...args) {
-			Log(category, std::vformat(reinterpret_cast<const char*>(format), std::make_format_args(std::forward<Args&>(args)...)), Level);
+		template <LogLevel Level = LogLevel::Info, typename ... TArgs>
+		void Format(LogCategory category, const char8_t* format, TArgs&&...args) {
+			Log(category, std::vformat(reinterpret_cast<const char*>(format), std::make_format_args(std::forward<TArgs&>(args)...)), Level);
 		}
 
 	private:
 		static const wchar_t* GetStringResource(UINT uStringResFormatId, WORD wLanguage = MAKELANGID(LANG_NEUTRAL, SUBLANG_NEUTRAL));
 
 	public:
-		template <LogLevel Level = LogLevel::Info, typename ... Args>
-		void Format(LogCategory category, WORD wLanguage, UINT uStringResFormatId, Args&&...args) {
-			Log(category, std::vformat(GetStringResource(uStringResFormatId, wLanguage), std::make_wformat_args(std::forward<Args&>(args)...)), Level);
+		template <LogLevel Level = LogLevel::Info, typename ... TArgs>
+		void Format(LogCategory category, WORD wLanguage, UINT uStringResFormatId, TArgs&&...args) {
+			Log(category, std::vformat(GetStringResource(uStringResFormatId, wLanguage), std::make_wformat_args(std::forward<TArgs&>(args)...)), Level);
 		}
 
-		template <LogLevel Level = LogLevel::Info, typename ... Args>
-		void FormatDefaultLanguage(LogCategory category, UINT uStringResFormatId, Args&&...args) {
-			Log(category, std::vformat(GetStringResource(uStringResFormatId), std::make_wformat_args(std::forward<Args&>(args)...)), Level);
+		template <LogLevel Level = LogLevel::Info, typename ... TArgs>
+		void FormatDefaultLanguage(LogCategory category, UINT uStringResFormatId, TArgs&&...args) {
+			Log(category, std::vformat(GetStringResource(uStringResFormatId), std::make_wformat_args(std::forward<TArgs&>(args)...)), Level);
 		}
 	};
 }

@@ -8,14 +8,11 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// The bits of FontSubpixelPS.hlsl's ClearTypeLevel (0.234567891f), Contrast (0.345678912f), Gamma (0.456789123f) and GrayscaleContrast
-	// (0.567891234f), compiled as immediate operands.
 	constexpr uint32_t ClearTypeLevelSentinel = 0x3E703291;
 	constexpr uint32_t ContrastSentinel = 0x3EB0FCD4;
 	constexpr uint32_t GammaSentinel = 0x3EE9E044;
 	constexpr uint32_t GrayscaleContrastSentinel = 0x3F116152;
 
-	// PackedBlendStateDesc fields hold D3D11_BLEND minus one.
 	constexpr int SrcBlendShift = 4;
 	constexpr int DestBlendShift = 8;
 	constexpr uint32_t BlendMask = 0xF;
@@ -63,7 +60,6 @@ namespace {
 	}
 
 	std::string Describe(uint32_t blend) {
-		// PackedBlendStateDesc: enable bit 0, op 1-3, src 4-7, dest 8-11, alpha op 12-14, alpha src 15-18, alpha dest 19-22; fields hold values minus one.
 		const auto field = [blend](int shift, int bits) { return ((blend >> shift) & ((1u << bits) - 1)) + 1; };
 		return std::format(
 			"BlendState({}, op={}(src={}, dest={}), alpha={}(src={}, dest={}))",
@@ -80,9 +76,9 @@ namespace {
 FontReplacement::SubpixelShaders::SubpixelShaders(FrameState& state)
 	: m_state(state)
 	, m_passes{{
-		{ShaderPass::Font, "FontPS.shcd", IDR_FONTSUBPIXELPS, "FontSubpixelPS.cso"},
-		{ShaderPass::FontHighlight, "FontHighlightPS.shcd", IDR_FONTSUBPIXELHIGHLIGHTPS, "FontSubpixelHighlightPS.cso"},
-		{ShaderPass::FontEmboss, "FontEmbossPS.shcd", IDR_FONTSUBPIXELPS, "FontSubpixelPS.cso"},
+		{-1, "FontPS.shcd", IDR_FONTSUBPIXELPS, "FontSubpixelPS.cso"},
+		{-1, "FontHighlightPS.shcd", IDR_FONTSUBPIXELHIGHLIGHTPS, "FontSubpixelHighlightPS.cso"},
+		{-1, "FontEmbossPS.shcd", IDR_FONTSUBPIXELPS, "FontSubpixelPS.cso"},
 	}} {}
 
 FontReplacement::SubpixelShaders::~SubpixelShaders() {
@@ -101,15 +97,19 @@ void FontReplacement::SubpixelShaders::TryApply(const SettingsRecord& value) {
 }
 
 void FontReplacement::SubpixelShaders::Ensure() {
-	const auto server = Enabled() ? PixelShaderSwap::GetServer() : 0;
+	const auto server = Active() ? PixelShaderSwap::GetServer() : 0;
 	if (!server)
 		return;
 	try {
 		const auto& s = m_settings;
 		for (auto& p : m_passes) {
+			if (p.Pass < 0)
+				p.Pass = PixelShaderSwap::FindPass(server, p.File);
+			if (p.Pass < 0)
+				continue;
 			p.Swap.Ensure(
-				PixelShaderSwap::GetShaderObject(server, static_cast<int>(p.Pass)),
-				PixelShaderSwap::GetShaderResource(server, static_cast<int>(p.Pass)),
+				PixelShaderSwap::GetShaderObject(server, p.Pass),
+				PixelShaderSwap::GetShaderResource(server, p.Pass),
 				p.File,
 				p.Code,
 				p.CodeFile,
@@ -137,8 +137,7 @@ void FontReplacement::SubpixelShaders::Apply(const SettingsRecord& value) {
 	const auto shaderChanged = ordered != m_settings;
 	m_settings = value;
 
-	// Ensure makes the shaders again with the new settings.
-	if (!Enabled() || shaderChanged)
+	if (!Active() || shaderChanged)
 		RestoreAndReleaseAll();
 }
 
@@ -157,8 +156,10 @@ void FontReplacement::SubpixelShaders::Resolve() {
 }
 
 FontReplacement::SubpixelShaders::PassShader* FontReplacement::SubpixelShaders::FindPass(int pass) {
+	if (pass < 0)
+		return nullptr;
 	for (auto& p : m_passes) {
-		if (static_cast<int>(p.Pass) == pass)
+		if (p.Pass == pass)
 			return &p;
 	}
 	return nullptr;
@@ -166,15 +167,14 @@ FontReplacement::SubpixelShaders::PassShader* FontReplacement::SubpixelShaders::
 
 void FontReplacement::SubpixelShaders::BindShadersDetour(uintptr_t server, int pass, uint8_t alternate) {
 	m_bindShadersHook->Original(server, pass, alternate);
-	if (!Enabled())
+	if (!Active())
 		return;
 	try {
-		// The blend is only changed for a pass whose shader is ours, which Ensure gets in.
 		m_alternate = alternate != 0;
 		const auto p = m_alternate ? nullptr : FindPass(pass);
 		m_passActive = p && p->Swap.IsIn(PixelShaderSwap::GetShaderObject(server, pass));
 
-		// SetDrawState isn't called when only the pass changes.
+		// Re-stage blend state when switching passes without a SetDrawState call.
 		if (auto& last = m_last; last.Has && last.Server == server) {
 			if (const auto blend = Decide(server, last.State, last.SubpixelTexture); blend != last.Staged) {
 				auto state = last.State;
@@ -195,7 +195,7 @@ void FontReplacement::SubpixelShaders::Fail(const std::exception& e) {
 }
 
 void FontReplacement::SubpixelShaders::SetDrawStateDetour(uintptr_t server, DrawState* state, uint8_t divisor) {
-	if (!Enabled()) {
+	if (!Active()) {
 		m_setDrawStateHook->Original(server, state, divisor);
 		return;
 	}
@@ -213,7 +213,7 @@ void FontReplacement::SubpixelShaders::SetDrawStateDetour(uintptr_t server, Draw
 		return;
 	}
 
-	// The caller batches later commands by comparing them with its state.
+	// Restore state->Blend afterwards so caller command batching stays consistent.
 	const auto original = state->Blend;
 	state->Blend = blend;
 	m_setDrawStateHook->Original(server, state, divisor);
@@ -221,7 +221,7 @@ void FontReplacement::SubpixelShaders::SetDrawStateDetour(uintptr_t server, Draw
 }
 
 uint32_t FontReplacement::SubpixelShaders::Decide(uintptr_t server, const DrawState& state, bool subpixelTexture) {
-	if (!Enabled() || !m_passActive || m_alternate || !subpixelTexture)
+	if (!Active() || !m_passActive || m_alternate || !subpixelTexture)
 		return state.Blend;
 
 	if (GetFactor(state.Blend, SrcBlendShift) != D3D11_BLEND_SRC_ALPHA) {
@@ -234,7 +234,7 @@ uint32_t FontReplacement::SubpixelShaders::Decide(uintptr_t server, const DrawSt
 
 	auto blend = SetFactor(state.Blend, SrcBlendShift, D3D11_BLEND_SRC1_COLOR);
 
-	// A render texture's alpha is composited later, so its colour can't take coverage per channel.
+	// Keep destination alpha intact when rendering into an intermediate texture.
 	const auto toTexture = *reinterpret_cast<const uint8_t*>(server + m_renderingToTexture) != 0;
 	if (!toTexture && GetFactor(blend, DestBlendShift) == D3D11_BLEND_INV_SRC_ALPHA)
 		blend = SetFactor(blend, DestBlendShift, D3D11_BLEND_INV_SRC_COLOR);
@@ -244,6 +244,6 @@ uint32_t FontReplacement::SubpixelShaders::Decide(uintptr_t server, const DrawSt
 void FontReplacement::SubpixelShaders::RestoreAndReleaseAll() {
 	const auto server = PixelShaderSwap::GetServer();
 	for (auto& p : m_passes)
-		p.Swap.Release(PixelShaderSwap::GetShaderObject(server, static_cast<int>(p.Pass)));
+		p.Swap.Release(PixelShaderSwap::GetShaderObject(server, p.Pass));
 	m_passActive = false;
 }

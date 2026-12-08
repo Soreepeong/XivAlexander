@@ -10,7 +10,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 	class SystemFallbackFonts {
 	public:
-		// For fonts that have no element drawn from an installed font.
 		static constexpr auto DefaultBaseFamily = "Segoe UI";
 
 	private:
@@ -22,7 +21,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		SystemFallbackFonts(const SystemFallbackFonts&) = delete;
 		SystemFallbackFonts& operator=(const SystemFallbackFonts&) = delete;
 
-		// baseFamily is the family the match is kept close to; nullopt if no font has the text's start.
+		// Maps the start of text to a fallback font and scale factor relative to baseFamily.
 		[[nodiscard]] std::optional<std::pair<FontChanger::Structs::LookupStruct, float>> Find(std::wstring_view text, std::string_view baseFamily);
 	};
 }

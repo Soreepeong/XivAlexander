@@ -2,11 +2,9 @@
 #include "PatchCode.h"
 
 #include "Config.h"
-#include "MainApp/App.h"
 #include "Misc/Logger.h"
 
 struct XivAlexander::Apps::MainApp::Features::PatchCode::Implementation {
-	App& App;
 	const std::shared_ptr<Config> Config;
 	const std::shared_ptr<Misc::Logger> Logger;
 
@@ -15,14 +13,13 @@ struct XivAlexander::Apps::MainApp::Features::PatchCode::Implementation {
 
 	xivres::util::on_dtor::multi Cleanup;
 
-	Implementation(MainApp::App& app)
-		: App(app)
-		, Config(Config::Acquire())
+	Implementation()
+		: Config(Config::Acquire())
 		, Logger(Misc::Logger::Acquire()) {
 
-		Cleanup += Config->PatchCode.OnChange([&] { Apply(); });
-		Cleanup += Config->Runtime.Opcodes.EnabledPatchCodes.OnChange([&] { Apply(); });
-		Cleanup += Config->Runtime.OnVersionSensitiveFeaturesAllowedChange([&] { Apply(); });
+		Cleanup += Config->PatchCode.OnChange([this] { Apply(); });
+		Cleanup += Config->Runtime.Opcodes.EnabledPatchCodes.OnChange([this] { Apply(); });
+		Cleanup += Config->Runtime.OnVersionSensitiveFeaturesAllowedChange([this] { Apply(); });
 		Config->PatchCode.StartWatching();
 		Apply();
 	}
@@ -148,42 +145,39 @@ struct XivAlexander::Apps::MainApp::Features::PatchCode::Implementation {
 					} else if (instruction.at(0) == "offset") {
 						pointer += strtol(instruction.at(1).data(), nullptr, 0);
 
-					} else if (instruction.at(0) == "resolve_branch" || instruction.at(0) == "resolve_ip") {
+					} else if (instruction.at(0) == "resolve_branch" || instruction.at(0) == "resolve_ip"
+						|| instruction.at(0) == "resolve_memory" || instruction.at(0) == "resolve_rip") {
 						ZydisDecodedInstruction inst;
 						ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
 						if (IsBadReadPtr(pointer, 16))
 							throw std::runtime_error(std::format("0x{:X}: bad read ptr", reinterpret_cast<size_t>(pointer)));
 						if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, pointer, 16, &inst, operands)))
 							throw std::runtime_error(std::format("0x{:X}: bad instruction", reinterpret_cast<size_t>(pointer)));
-						if ((inst.meta.category == ZYDIS_CATEGORY_UNCOND_BR || inst.meta.category == ZYDIS_CATEGORY_COND_BR || inst.meta.category == ZYDIS_CATEGORY_CALL) && operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-							if (uint64_t resultAddress; ZYAN_STATUS_SUCCESS == ZydisCalcAbsoluteAddress(&inst, &operands[0], reinterpret_cast<size_t>(pointer), &resultAddress)) {
-								pointer = reinterpret_cast<char*>(resultAddress);
+
+						if (instruction[0] == "resolve_branch" || instruction[0] == "resolve_ip") {
+							if ((inst.meta.category == ZYDIS_CATEGORY_UNCOND_BR || inst.meta.category == ZYDIS_CATEGORY_COND_BR || inst.meta.category == ZYDIS_CATEGORY_CALL) && operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+								if (uint64_t resultAddress; ZYAN_STATUS_SUCCESS == ZydisCalcAbsoluteAddress(&inst, &operands[0], reinterpret_cast<size_t>(pointer), &resultAddress)) {
+									pointer = reinterpret_cast<char*>(resultAddress);
+								} else {
+									throw std::runtime_error(std::format("0x{:X}: failed to resolve branch target", reinterpret_cast<size_t>(pointer)));
+								}
 							} else {
-								throw std::runtime_error(std::format("0x{:X}: failed to resolve branch target", reinterpret_cast<size_t>(pointer)));
+								throw std::runtime_error(std::format("0x{:X}: not a branch or call", reinterpret_cast<size_t>(pointer)));
 							}
 						} else {
-							throw std::runtime_error(std::format("0x{:X}: not a branch or call", reinterpret_cast<size_t>(pointer)));
-						}
-						
-					} else if (instruction.at(0) == "resolve_memory" || instruction.at(0) == "resolve_rip") {
-						ZydisDecodedInstruction inst;
-						ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT];
-						if (IsBadReadPtr(pointer, 16))
-							throw std::runtime_error(std::format("0x{:X}: bad read ptr", reinterpret_cast<size_t>(pointer)));
-						if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, pointer, 16, &inst, operands)))
-							throw std::runtime_error(std::format("0x{:X}: bad instruction", reinterpret_cast<size_t>(pointer)));
-						bool resolved = false;
-						for (ZyanU8 i = 0; i < inst.operand_count; i++) {
-							if (operands[i].type != ZYDIS_OPERAND_TYPE_MEMORY)
-								continue;
-							if (uint64_t resultAddress; ZYAN_STATUS_SUCCESS == ZydisCalcAbsoluteAddress(&inst, &operands[i], reinterpret_cast<size_t>(pointer), &resultAddress)) {
-								pointer = reinterpret_cast<char*>(resultAddress);
-								resolved = true;
-								break;
+							bool resolved = false;
+							for (ZyanU8 i = 0; i < inst.operand_count; i++) {
+								if (operands[i].type != ZYDIS_OPERAND_TYPE_MEMORY)
+									continue;
+								if (uint64_t resultAddress; ZYAN_STATUS_SUCCESS == ZydisCalcAbsoluteAddress(&inst, &operands[i], reinterpret_cast<size_t>(pointer), &resultAddress)) {
+									pointer = reinterpret_cast<char*>(resultAddress);
+									resolved = true;
+									break;
+								}
 							}
+							if (!resolved)
+								throw std::runtime_error(std::format("0x{:X}: no rip-relative memory operand", reinterpret_cast<size_t>(pointer)));
 						}
-						if (!resolved)
-							throw std::runtime_error(std::format("0x{:X}: no rip-relative memory operand", reinterpret_cast<size_t>(pointer)));
 
 					} else if (instruction.at(0) == "write") {
 						std::vector<char> patchBytes;
@@ -235,8 +229,8 @@ struct XivAlexander::Apps::MainApp::Features::PatchCode::Implementation {
 	}
 };
 
-XivAlexander::Apps::MainApp::Features::PatchCode::PatchCode(App& app)
-	: m_pImpl(std::make_unique<Implementation>(app)) {
+XivAlexander::Apps::MainApp::Features::PatchCode::PatchCode()
+	: m_pImpl(std::make_unique<Implementation>()) {
 }
 
 XivAlexander::Apps::MainApp::Features::PatchCode::~PatchCode() = default;

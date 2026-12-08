@@ -35,7 +35,7 @@ namespace XivAlexander {
 	struct FontReplacementFamilySource {
 		bool Enabled = true;
 
-		// Relative to <configuration folder>\FontPresets if imported there, else absolute; empty for a system font.
+		// Relative to <config>\FontPresets or absolute, or empty for a system font.
 		std::string Preset;
 
 		FontReplacementFamilyFont Font;
@@ -67,7 +67,7 @@ namespace XivAlexander {
 		float Min = 1;
 		float Max = 1;
 
-		// 0 is solid with a 1 px rim; up to 1, solid then a linear falloff; above 1, a falloff from the glyph, k * width wide (8 px at most).
+		// Edge falloff: 0 for solid, up to 1 for solid then linear, above 1 for soft falloff.
 		float Softness = 0;
 
 		[[nodiscard]] float GetWidth(float px) const { return std::clamp(Scale * px, Min, Max); }
@@ -103,7 +103,7 @@ namespace XivAlexander {
 		int OtherMaxPages = 2;
 		FontReplacementAtlasTextureFormat Format = FontReplacementAtlasTextureFormat::Bgra8888;
 
-		// Glyph positions take 12 bits and texture indices 6 bits; the game's texture slots may allow fewer pages.
+		// Packed glyph coordinates use 12 bits and texture indices use 6 bits.
 		[[nodiscard]] FontReplacementAtlasConfig Clamped() const {
 			return {
 				std::clamp(AxisPageWidth, 256, 4096),

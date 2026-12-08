@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -24,6 +25,14 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 	class PackSources {
 	public:
+		struct VoiceDirHashes {
+			uint32_t Battle;
+			uint32_t Cm;
+			uint32_t Emote;
+			uint32_t Line;
+			std::array<uint32_t, 4> All;
+		};
+
 		struct ReplacementFile {
 			std::filesystem::path File;
 			std::shared_ptr<const xivres::packed_stream> Stream;
@@ -47,6 +56,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		PackSources();
 		~PackSources();
 
+		[[nodiscard]] static const VoiceDirHashes& VoiceDirectories();
+		[[nodiscard]] static std::vector<std::filesystem::path> AdditionalGameDirectories(const Config& config);
+
 		std::shared_ptr<const xivres::stream> Populate(
 			xivres::sqpack::generator& creator,
 			const std::filesystem::path& indexFile,
@@ -56,12 +68,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		[[nodiscard]] std::shared_ptr<const ReplacementFiles> GetReplacementFiles(const std::string& packKey, const std::filesystem::path& indexPath) const;
 		void RescanReplacementRoots();
 
-		/// Files from ExcelMerger, added to ffxiv/0a0000; call before any pack is built.
+		/// Sets ExcelMerger entries for ffxiv/0a0000. Call before any pack is built.
 		void SetExcelEntries(std::vector<std::shared_ptr<xivres::packed_stream>> entries) { m_excelEntries = std::move(entries); }
 
 	private:
 		[[nodiscard]] std::vector<std::filesystem::path> CollectReplacementRoots() const;
-		[[nodiscard]] std::vector<std::filesystem::path> CollectAdditionalGameDirectories() const;
 		[[nodiscard]] ReplacementFiles ScanReplacementFiles(const std::vector<std::filesystem::path>& roots, const std::string& packKey, const std::filesystem::path& indexPath) const;
 	};
 }

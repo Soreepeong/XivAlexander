@@ -41,7 +41,7 @@ namespace Utils::Win32 {
 			FileNameWithoutExtension = 2,
 		};
 
-		/// For a 32-bit process seen from a 64-bit one, lists its 32-bit modules, not the WOW64 ones.
+		// Lists 32-bit modules rather than WOW64 modules when inspecting a 32-bit process from 64-bit.
 		[[nodiscard]] std::vector<HMODULE> EnumModules() const;
 		[[nodiscard]] HMODULE AddressOf(std::filesystem::path path, ModuleNameCompareMode compareMode = ModuleNameCompareMode::FullPath, bool require = true) const;
 		[[nodiscard]] std::filesystem::path PathOf(HMODULE hModule = nullptr) const;
@@ -58,8 +58,7 @@ namespace Utils::Win32 {
 		[[nodiscard]] std::pair<void*, void*> FindImportedFunction(HMODULE hModule, const std::filesystem::path& dllName, const char* pszFunctionName, uint32_t hintOrOrdinal = 0) const;
 		[[nodiscard]] void* FindExportedFunction(HMODULE hModule, const char* pszFunctionName, USHORT ordinal = 0, bool require = true) const;
 
-		/// Address of a kernel32 export in this process's address space, for either bitness; works on a suspended new
-		/// 32-bit process too, whose kernel32 is not mapped yet.
+		// Resolves a kernel32 export in this process, including suspended new 32-bit processes before kernel32 is mapped.
 		[[nodiscard]] void* FindKernel32Function(const char* pszFunctionName) const;
 		HMODULE LoadModule(const std::filesystem::path& path) const;
 		int UnloadModule(HMODULE hModule) const;
@@ -160,14 +159,14 @@ namespace Utils::Win32 {
 		ProcessBuilder& WithAppendArgument(std::initializer_list<std::string>);
 		ProcessBuilder& WithAppendArgument(std::initializer_list<std::wstring>);
 
-		template<typename... Args>
-		ProcessBuilder& WithAppendArgument(const char* format, Args&&... args) {
-			return WithAppendArgument(std::vformat(format, std::make_format_args(std::forward<Args&>(args)...)));
+		template<typename... TArgs>
+		ProcessBuilder& WithAppendArgument(const char* format, TArgs&&... args) {
+			return WithAppendArgument(std::vformat(format, std::make_format_args(std::forward<TArgs&>(args)...)));
 		}
 
-		template<typename... Args>
-		ProcessBuilder& WithAppendArgument(const wchar_t* format, Args&&... args) {
-			return WithAppendArgument(std::vformat(format, std::make_wformat_args(std::forward<Args&>(args)...)));
+		template<typename... TArgs>
+		ProcessBuilder& WithAppendArgument(const wchar_t* format, TArgs&&... args) {
+			return WithAppendArgument(std::vformat(format, std::make_wformat_args(std::forward<TArgs&>(args)...)));
 		}
 
 		ProcessBuilder& WithEnviron(std::wstring_view key, std::wstring value);
@@ -220,7 +219,7 @@ namespace Utils::Win32 {
 			const auto r = Read(rva, maxCount * sizeof(T));
 			std::vector<T> res;
 			res.resize(r.size() / sizeof(T));
-			std::memcpy(&res[0], &r[0], res.size() * sizeof(T));
+			std::memcpy(res.data(), r.data(), res.size() * sizeof(T));
 			return res;
 		}
 

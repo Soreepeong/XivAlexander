@@ -91,7 +91,7 @@ namespace XivAlexander::Game {
 	static_assert(offsetof(AsiStream, SourcePtr) == 0x050);
 	static_assert(offsetof(AsiStream, Buffer) == 0x060);
 	static_assert(offsetof(AsiStream, BufferOffset) == 0x10060);
-	static_assert(sizeof(AsiStream) == 0x10068); // see ASI_stream_open
+	static_assert(sizeof(AsiStream) == 0x10068);
 
 	using AsiStreamOpenFn = AsiStream*(*)(AsiStreamUserFfxiv* user, AsiFetchCallback fetchCallback, uint32_t totalSize);
 

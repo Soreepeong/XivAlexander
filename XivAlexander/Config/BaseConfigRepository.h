@@ -155,7 +155,7 @@ namespace XivAlexander {
 				return *m_value.load();
 		}
 
-		/// Returns the current value without copying it; it stays unchanged even if a new value gets assigned.
+		/// Returns the current value without copying it. The snapshot stays unchanged across later writes.
 		[[nodiscard]] std::shared_ptr<const T> Snapshot() const requires (!IsAtomic) {
 			return m_value.load();
 		}
@@ -197,8 +197,9 @@ namespace XivAlexander {
 		}
 	};
 
-	/// Items kept in an object under the group's key; the group's OnChange fires once per item change, or once per Batch.
+	/// Holds items under one JSON object key and notifies once per change or per Batch.
 	class ConfigGroup : public ConfigItemBase, public ConfigNode {
+		std::mutex m_batchMtx;
 		size_t m_batchDepth = 0;
 		bool m_changedInBatch = false;
 
@@ -212,7 +213,7 @@ namespace XivAlexander {
 		ConfigGroup(ConfigNode* pParent, const char* pszKey);
 		~ConfigGroup() override = default;
 
-		/// Defers the group's OnChange and saving until the returned object is destroyed; items' own OnChange still fire immediately.
+		/// Defers group OnChange notifications and saving until the guard is destroyed.
 		[[nodiscard]] xivres::util::on_dtor Batch();
 	};
 
@@ -222,12 +223,13 @@ namespace XivAlexander {
 		template<typename T>
 		friend class ConfigItem;
 
-		bool m_loaded = false;
+		std::atomic_bool m_loaded = false;
+		std::mutex m_saveMtx;
 
 		struct {
 			std::mutex Mtx;
 			bool PendingSave = false;
-			size_t SupressionCounter = 0;
+			size_t SuppressionCounter = 0;
 		} m_suppressSave;
 
 		const std::filesystem::path m_sConfigPath;
@@ -240,7 +242,7 @@ namespace XivAlexander {
 	protected:
 		xivres::util::on_dtor::multi m_cleanup;
 
-		/// Upgrades this repository's object as read from the file; called before loading and before saving.
+		/// Upgrades this repository's JSON object before loading and saving.
 		virtual void Migrate(nlohmann::json& config) const {}
 
 		/// Moves config[from] to where item is kept now, unless a value is already there.
@@ -250,7 +252,7 @@ namespace XivAlexander {
 		BaseConfigRepository(std::filesystem::path path, std::string parentKey);
 		virtual ~BaseConfigRepository();
 
-		[[nodiscard]] auto Loaded() const { return m_loaded; }
+		[[nodiscard]] bool Loaded() const { return m_loaded.load(); }
 
 		xivres::util::on_dtor WithSuppressSave();
 
@@ -266,33 +268,28 @@ namespace XivAlexander {
 
 	template<typename T>
 	ConfigItem<T>::ConfigItem(ConfigNode* pParent, const char* pszName, const T& defaultValue)
-		: ConfigItemBase(pParent, pszName)
-		, m_value(MakeStorage(defaultValue))
-		, m_sanitizer([](T v) { return std::move(v); }) {
-		m_pBaseRepository->m_cleanup += OnChange([pRepository = m_pBaseRepository] { pRepository->Save(); });
-	}
+		: ConfigItem(pParent, pszName, defaultValue, std::function<T(const T&)>{}) {}
 
 	template<typename T>
 	ConfigItem<T>::ConfigItem(ConfigNode* pParent, const char* pszName, const T& defaultValue, std::function<T(const T&)> validator)
 		: ConfigItemBase(pParent, pszName)
 		, m_value(MakeStorage(defaultValue))
-		, m_sanitizer(validator) {
+		, m_sanitizer(validator ? std::function<T(T)>(std::move(validator)) : std::function<T(T)>([](T v) { return v; })) {
 		m_pBaseRepository->m_cleanup += OnChange([pRepository = m_pBaseRepository] { pRepository->Save(); });
 	}
 
 	template<typename T>
 	struct IsStdVector : std::false_type {};
-	template<typename E, typename A>
-	struct IsStdVector<std::vector<E, A>> : std::true_type {};
+	template<typename TElement, typename TAllocator>
+	struct IsStdVector<std::vector<TElement, TAllocator>> : std::true_type {};
 
-	// uint16_t is written as hex; its specializations are in the source file.
 	template<typename T>
 	void ConfigItem<T>::LoadFrom(const nlohmann::json& data) {
 		if (const auto it = data.find(Name); it != data.end()) {
 			std::optional<T> newValue;
 			try {
 				if constexpr (IsStdVector<T>::value) {
-					// One invalid entry drops only itself; dropping the list would also erase it from the file on the next save.
+					// Drop only invalid elements so one bad entry does not wipe the list on save.
 					if (it->is_array()) {
 						T list;
 						for (const auto& element : *it) {
@@ -312,7 +309,6 @@ namespace XivAlexander {
 					newValue = it->get<T>();
 				}
 			} catch (...) {
-				// TODO: show how the value is invalid
 #ifdef _DEBUG
 				throw;
 #endif

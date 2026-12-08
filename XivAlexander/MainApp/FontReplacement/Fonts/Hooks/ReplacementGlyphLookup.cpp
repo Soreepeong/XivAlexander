@@ -51,8 +51,6 @@ FontReplacement::GameGlyph* FontReplacement::ReplacementGlyphLookup::GetCopyGlyp
 		try {
 			const auto italic = m_context.ItalicModeOf(set);
 			if (const auto shaped = m_layout.TryGetGlyph(font, p, italic)) {
-				// The quad emitter runs after this lookup, so clearing the italic bit until LayOutCharacterDetour ends draws a real italic
-				// glyph unsheared.
 				if (italic != ItalicMode::Upright && GlyphStore::IsOwn(shaped) && m_store.CellOf(shaped).RealItalic)
 					m_context.ClearItalic();
 

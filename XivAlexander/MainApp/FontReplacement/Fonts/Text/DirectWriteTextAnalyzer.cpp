@@ -8,7 +8,7 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// The plugin's RuneRanges.RightToLeft: Hebrew through Arabic Extended-A, the Hebrew and Arabic presentation forms, and the RTL blocks of the SMP.
+	// Hebrew, Arabic, presentation forms, and SMP right-to-left blocks.
 	constexpr std::pair<char32_t, char32_t> RightToLeftRanges[]{
 		{0x0590, 0x08FF},
 		{0xFB1D, 0xFDFF},
@@ -21,7 +21,7 @@ namespace {
 		char32_t c = text[index];
 		if (IS_HIGH_SURROGATE(text[index]) && index + 1 < text.size() && IS_LOW_SURROGATE(text[index + 1]))
 			c = 0x10000 + ((text[index] - 0xD800) << 10) + (text[index + 1] - 0xDC00);
-		else if (FontReplacement::IsSurrogate(text[index]))
+		else if (IS_HIGH_SURROGATE(text[index]) || IS_LOW_SURROGATE(text[index]))
 			return false;
 		return std::ranges::any_of(RightToLeftRanges, [c](const auto& r) { return c >= r.first && c <= r.second; });
 	}
@@ -62,28 +62,34 @@ namespace {
 	};
 }
 
-void FontReplacement::DirectWriteTextAnalyzer::Itemize(std::span<const wchar_t> text, std::vector<TextRun>& runs) {
+void FontReplacement::DirectWriteTextAnalyzer::Itemize(std::span<const wchar_t> text, std::vector<TextRun>& runs) const {
 	runs.clear();
 	const auto length = text.size();
 	if (length == 0)
 		return;
-	if (m_scripts.size() < length)
-		m_scripts.resize((std::max)(length, m_scripts.size() * 2));
+
+	std::array<DWRITE_SCRIPT_ANALYSIS, 256> stackScripts;
+	std::vector<DWRITE_SCRIPT_ANALYSIS> heapScripts;
+	if (length > stackScripts.size())
+		heapScripts.resize(length);
+	const auto scripts = length <= stackScripts.size()
+		? std::span<DWRITE_SCRIPT_ANALYSIS>(stackScripts).first(length)
+		: std::span<DWRITE_SCRIPT_ANALYSIS>(heapScripts);
 
 	TextAnalysisSource source(text.data(), static_cast<UINT32>(length));
-	ScriptSink sink(std::span(m_scripts).first(length));
+	ScriptSink sink(scripts);
 	ThrowOnError(m_services.Analyzer().AnalyzeScript(&source, 0, static_cast<UINT32>(length), &sink), "AnalyzeScript");
 
 	size_t start = 0;
 	auto rtl = false;
 	for (size_t i = 0; i < length; i++) {
 		const auto unitRtl = IS_LOW_SURROGATE(text[i]) && i > 0 ? rtl : IsRightToLeft(text, i);
-		if (i != 0 && (unitRtl != rtl || ToToken(m_scripts[i]) != ToToken(m_scripts[start]))) {
-			runs.push_back({static_cast<int>(start), static_cast<int>(i), ToToken(m_scripts[start]), rtl});
+		if (i != 0 && (unitRtl != rtl || ToToken(scripts[i]) != ToToken(scripts[start]))) {
+			runs.push_back({static_cast<int>(start), static_cast<int>(i), ToToken(scripts[start]), rtl});
 			start = i;
 		}
 		rtl = unitRtl;
 	}
 
-	runs.push_back({static_cast<int>(start), static_cast<int>(length), ToToken(m_scripts[start]), rtl});
+	runs.push_back({static_cast<int>(start), static_cast<int>(length), ToToken(scripts[start]), rtl});
 }

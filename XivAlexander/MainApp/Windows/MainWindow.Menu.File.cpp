@@ -10,9 +10,12 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_File(int me
 
 	switch (menuId) {
 		case ID_GLOBAL_SHOW_TRAYMENU:
-			for (const auto& w : All())
-				if (w->Handle() == GetForegroundWindow())
+			for (const auto& w : All()) {
+				if (w->Handle() == GetForegroundWindow()) {
 					ShowContextMenu(w);
+					return;
+				}
+			}
 			return;
 
 		case ID_FILE_CURRENTINFO:
@@ -25,8 +28,8 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_File(int me
 			return;
 
 		case ID_FILE_SHOWCONTROLWINDOW:
-			config.Ui.MainWindow.Show.Toggle();
-			SetForegroundWindow(m_hWnd);
+			if (config.Ui.MainWindow.Show.Toggle())
+				SetForegroundWindow(m_hWnd);
 			return;
 
 		case ID_FILE_CHECKFORUPDATES:

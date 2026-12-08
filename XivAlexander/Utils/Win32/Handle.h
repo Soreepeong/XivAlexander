@@ -40,8 +40,6 @@ namespace Utils::Win32 {
 		[[nodiscard]] DWORD Wait(DWORD dwMilliseconds) const;
 		[[nodiscard]] DWORD Wait(bool bWaitAll, std::initializer_list<HANDLE> waitWith, DWORD dwMilliseconds = INFINITE, bool bAlertable = false) const;
 
-		void Seek(int64_t offset, DWORD dwMoveMethod) const;
-
 		static Handle FromCreateFile(
 			_In_ const std::filesystem::path& path,
 			_In_ DWORD dwDesiredAccess,

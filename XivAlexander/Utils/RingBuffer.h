@@ -8,12 +8,12 @@
 #include <span>
 
 namespace Utils {
-	template<typename T, size_t Capacity_>
+	template<typename T, size_t TCapacity>
 	class RingBuffer {
-		static_assert(Capacity_ > 0);
-		static_assert(Capacity_ <= (std::numeric_limits<size_t>::max)());
+		static_assert(TCapacity > 0);
+		static_assert(TCapacity <= (std::numeric_limits<size_t>::max)());
 
-		std::array<T, Capacity_> m_storage;
+		std::array<T, TCapacity> m_storage{};
 		size_t m_head = 0;
 		size_t m_size = 0;
 
@@ -22,7 +22,7 @@ namespace Utils {
 
 		[[nodiscard]] std::span<const T> Buffer() const { return {m_storage.data(), Capacity()}; }
 
-		[[nodiscard]] static constexpr size_t Capacity() { return Capacity_; }
+		[[nodiscard]] static constexpr size_t Capacity() { return TCapacity; }
 
 		[[nodiscard]] size_t Readable() const { return m_size; }
 
@@ -42,9 +42,16 @@ namespace Utils {
 		void Clear() { m_head = m_size = 0; }
 
 		void Compact() {
-			if (m_head <= 0)
+			if (m_head == 0)
 				return;
-			std::rotate(m_storage.begin(), m_storage.begin() + m_head, m_storage.end());
+			if (m_size == 0) {
+				m_head = 0;
+				return;
+			}
+			if (m_head + m_size <= Capacity())
+				std::move(m_storage.begin() + m_head, m_storage.begin() + m_head + m_size, m_storage.begin());
+			else
+				std::rotate(m_storage.begin(), m_storage.begin() + m_head, m_storage.end());
 			m_head = 0;
 		}
 
@@ -83,7 +90,7 @@ namespace Utils {
 		}
 
 	private:
-		/// For \p to below \p from: lowest run first so later reads aren't overwritten; runs never wrap, so memmove handles any overlap.
+		// Copies contiguous non-wrapping runs forward.
 		void MoveDown(size_t to, size_t from, size_t length) {
 			while (length) {
 				const auto run = RunUp(to, from, length);
@@ -94,7 +101,7 @@ namespace Utils {
 			}
 		}
 
-		/// For \p to above \p from: highest run first.
+		// Copies contiguous non-wrapping runs backward.
 		void MoveUp(size_t to, size_t from, size_t length) {
 			while (length) {
 				const auto run = RunDown(to, from, length);
@@ -103,7 +110,7 @@ namespace Utils {
 			}
 		}
 
-		/// \returns Longest run going up from \p a and \p b without either crossing the wrap.
+		// Longest forward run from a and b without wrapping.
 		[[nodiscard]] size_t RunUp(size_t a, size_t b, size_t length) const {
 			return std::min<size_t>({
 				length,
@@ -112,7 +119,7 @@ namespace Utils {
 			});
 		}
 
-		/// \returns The same going down, measured back from the end of each range.
+		// Longest backward run from the end of a and b without wrapping.
 		[[nodiscard]] size_t RunDown(size_t a, size_t b, size_t length) const {
 			return std::min<size_t>({
 				length,

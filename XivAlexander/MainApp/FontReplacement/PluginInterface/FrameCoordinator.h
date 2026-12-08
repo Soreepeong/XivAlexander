@@ -17,13 +17,9 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	class NamePlateText;
 	class FontSourceEditor;
 
-	// Calls the parts in order at the point of a frame the replacement owns, and passes on what each reports.
-	// OnUpdate and then OnPresent run before the game presents a frame. OnUpdate does settings, fonts and resets, then what keeps laid out text.
-	// Hooks run in the game's update and draw between frames, and record in a FrameState what others must react to. OnPresent does the atlases
-	// and the caches.
+	// Coordinates per-frame settings updates, font reloads, and pre-Present uploads on the game thread.
 	class FrameCoordinator {
 	public:
-		// Read from the configuration on the game's thread when it changes.
 		struct Settings {
 			FontReplacementAtlasConfig Atlas;
 			FontReplacementEdgeConfig Edge;
@@ -37,14 +33,11 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		FrameState m_state;
 		SubpixelShaders m_subpixel{m_state};
 		SubpixelSettingsSource m_subpixelSource;
-
-		// What subpixel rendering was last applied with, such as the system's ClearType settings.
 		SubpixelShaders::SettingsRecord m_appliedSubpixel;
 		EdgeShader m_edge;
 		std::unique_ptr<FontReplacer> m_replacer;
 
-		// Null if unsupported by this game version: text is still replaced, but nameplates are as the game bakes them and words split by its
-		// rules.
+		// Null when unsupported by this game version.
 		std::unique_ptr<NamePlateText> m_namePlates;
 		std::unique_ptr<LineBreaker> m_lineBreaker;
 
@@ -52,26 +45,18 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		std::unique_ptr<FontSourceEditor> m_presets;
 
 	public:
-		// Game thread. Throws if fonts can't be replaced in this game version.
 		FrameCoordinator(std::shared_ptr<Config> config, const Settings& settings, HWND window);
 		FrameCoordinator(const FrameCoordinator&) = delete;
 		FrameCoordinator& operator=(const FrameCoordinator&) = delete;
-
-		// Game thread, between frames.
 		~FrameCoordinator();
 
 		[[nodiscard]] FontSourceEditor& Presets() const { return *m_presets; }
 
-		// Applies the settings, each part skipping what didn't change.
 		void OnUpdate(const Settings& settings, HWND window);
-
 		void OnPresent();
 
 	private:
-		// What keeps laid out text lays it out again.
-		void RedoText();
-
-		// Everything but the replacer's glyphs and copies, which the game may still use.
+		// Detaches hooks while keeping live glyphs and font copies valid.
 		void Unhook();
 	};
 }

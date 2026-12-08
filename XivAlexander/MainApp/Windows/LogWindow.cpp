@@ -10,10 +10,10 @@
 #include "resource.h"
 #include "XivAlexander.h"
 
-constexpr int BaseFontSize = 9;
-constexpr auto MaxDisplayedLines = 256 * 1024;
-
 namespace {
+	constexpr int BaseFontSize = 9;
+	constexpr auto MaxDisplayedLines = 256 * 1024;
+
 	const std::map<XivAlexander::LogLevel, int> LogLevelStyleMap{
 		{XivAlexander::LogLevel::Debug, STYLE_LASTPREDEFINED + 0},
 		{XivAlexander::LogLevel::Info, STYLE_LASTPREDEFINED + 1},
@@ -26,13 +26,13 @@ namespace {
 			nullptr,
 			"LoadIconW");
 		WNDCLASSEXW wcex{};
-		wcex.cbSize = sizeof(WNDCLASSEX);
+		wcex.cbSize = sizeof(WNDCLASSEXW);
 		wcex.style = CS_HREDRAW | CS_VREDRAW;
 		wcex.cbClsExtra = 0;
 		wcex.cbWndExtra = 0;
 		wcex.hInstance = Dll::Module();
 		wcex.hIcon = hIcon;
-		wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
+		wcex.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 		wcex.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
 		wcex.lpszClassName = L"XivAlexander::Window::LogWindow";
 		wcex.hIconSm = hIcon;
@@ -56,18 +56,24 @@ XivAlexander::Apps::MainApp::Window::LogWindow::LogWindow()
 	ApplyScintillaTheme();
 
 	m_cleanup += m_config->Runtime.Ui.LogWindow.AlwaysOnTop.OnChange([this]() {
-		SetWindowPos(m_hWnd, m_config->Runtime.Ui.LogWindow.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-		});
+		RunOnUiThread([this]() {
+			SetWindowPos(m_hWnd, m_config->Runtime.Ui.LogWindow.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+		}, false);
+	});
 	m_cleanup += m_config->Runtime.Ui.LogWindow.UseWordWrap.OnChange([this]() {
-		m_direct(m_directPtr, SCI_SETWRAPMODE, m_config->Runtime.Ui.LogWindow.UseWordWrap ? SC_WRAP_CHAR : SC_WRAP_NONE, 0);
-		});
+		RunOnUiThread([this]() {
+			m_direct(m_directPtr, SCI_SETWRAPMODE, m_config->Runtime.Ui.LogWindow.UseWordWrap ? SC_WRAP_CHAR : SC_WRAP_NONE, 0);
+		}, false);
+	});
 	m_cleanup += m_config->Runtime.Ui.LogWindow.UseMonospaceFont.OnChange([this]() {
-		ApplyScintillaFont();
-		ApplyScintillaTheme();
-		ResizeMargin();
-		});
+		RunOnUiThread([this]() {
+			ApplyScintillaFont();
+			ApplyScintillaTheme();
+			ResizeMargin();
+		}, false);
+	});
 	
-	m_cleanup += m_logger->OnNewLogItem([&](const std::deque<Misc::Logger::LogItem>& items) {
+	m_cleanup += m_logger->OnNewLogItem([this](const std::deque<Misc::Logger::LogItem>& items) {
 		std::stringstream o;
 		auto level = LogLevel::Unset;
 		for (const auto& item : items) {
@@ -95,6 +101,7 @@ XivAlexander::Apps::MainApp::Window::LogWindow::LogWindow()
 }
 
 XivAlexander::Apps::MainApp::Window::LogWindow::~LogWindow() {
+	m_cleanup.clear();
 	Destroy();
 }
 
@@ -119,8 +126,17 @@ LRESULT XivAlexander::Apps::MainApp::Window::LogWindow::WndProc(HWND hwnd, UINT 
 		}
 
 		case WM_ACTIVATE: {
-			SetFocus(m_hScintilla);
+			if (LOWORD(wParam) != WA_INACTIVE)
+				SetFocus(m_hScintilla);
 			break;
+		}
+
+		case WM_CLOSE: {
+			// Defer clearing Show so App::LogWindow.reset() does not destroy this mid-WndProc.
+			RunOnUiThread([config = m_config]() {
+				config->Runtime.Ui.LogWindow.Show = false;
+			}, false);
+			return 0;
 		}
 
 		case WM_COMMAND: {
@@ -168,17 +184,14 @@ LRESULT XivAlexander::Apps::MainApp::Window::LogWindow::WndProc(HWND hwnd, UINT 
 }
 
 LRESULT XivAlexander::Apps::MainApp::Window::LogWindow::OnNotify(const LPNMHDR nmhdr) {
-	if (nmhdr->hwndFrom == m_hScintilla) {
-		const auto nm = reinterpret_cast<SCNotification*>(nmhdr);
-		if (nmhdr->code == SCN_ZOOM) {
-			ResizeMargin();
-		}
-	}
+	if (nmhdr->hwndFrom == m_hScintilla && nmhdr->code == SCN_ZOOM)
+		ResizeMargin();
 	return BaseWindow::OnNotify(nmhdr);
 }
 
 void XivAlexander::Apps::MainApp::Window::LogWindow::OnDestroy() {
-	m_config->Runtime.Ui.LogWindow.Show = false;
+	m_cleanup.clear();
+	BaseWindow::OnDestroy();
 }
 
 void XivAlexander::Apps::MainApp::Window::LogWindow::OnThemeChanged() {
@@ -190,8 +203,8 @@ void XivAlexander::Apps::MainApp::Window::LogWindow::ApplyScintillaFont() {
 	if (m_config->Runtime.Ui.LogWindow.UseMonospaceFont) {
 		m_direct(m_directPtr, SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<sptr_t>("Courier New"));
 	} else {
-		NONCLIENTMETRICS ncm = { sizeof(NONCLIENTMETRICS) };
-		SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICS), &ncm, 0);
+		NONCLIENTMETRICSW ncm = { sizeof(NONCLIENTMETRICSW) };
+		SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICSW), &ncm, 0);
 		m_direct(m_directPtr, SCI_STYLESETFONT, STYLE_DEFAULT, reinterpret_cast<sptr_t>(xivres::util::unicode::convert<std::string>(ncm.lfMessageFont.lfFaceName).data()));
 	}
 }

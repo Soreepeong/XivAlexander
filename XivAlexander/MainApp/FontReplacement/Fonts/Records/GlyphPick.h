@@ -6,7 +6,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	class LoadedFont;
 	class LoadedFontElement;
 
-	// Element is nullptr if none of Font's elements has the glyph.
 	struct GlyphPick {
 		LoadedFont* Font = nullptr;
 		GameFont* Game = nullptr;

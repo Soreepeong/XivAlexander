@@ -3,7 +3,6 @@
 #include "Game/SignatureDefinitions.h"
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// Throws if the game's code doesn't have what the signature looks for.
 	template<typename T>
 	T ResolveGameCode(const XivAlexander::Game::Signatures::ComplexSignature<T>& signature) {
 		T value{};

@@ -5,7 +5,7 @@
 namespace XivAlexander::LoaderApp::Actions {
 	class LoadUnload {
 		const Arguments& m_args;
-		const std::filesystem::path m_loaderDllPath;  // what gets loaded into the game; it loads XivAlexander64.dll
+		const std::filesystem::path m_loaderDllPath;  // Loads XivAlexander64.dll into the game process.
 		const std::filesystem::path m_featureDllPath;
 
 	public:
@@ -20,6 +20,11 @@ namespace XivAlexander::LoaderApp::Actions {
 		void Unload(DWORD pid);
 
 	private:
-		void LoadOrUnload(const Utils::Win32::Process& process, bool load);
+		enum class Operation {
+			Load,
+			Unload,
+		};
+
+		void LoadOrUnload(const Utils::Win32::Process& process, Operation operation);
 	};
 }

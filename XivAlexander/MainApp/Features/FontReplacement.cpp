@@ -7,8 +7,8 @@
 #include "Game/SignatureDefinitions.h"
 #include "MainApp/App.h"
 #include "MainApp/FontReplacement/Host.h"
-#include "MainApp/FontReplacement/PluginInterface/FrameCoordinator.h"
 #include "MainApp/FontReplacement/PluginInterface/FontSourceEditor.h"
+#include "MainApp/FontReplacement/PluginInterface/FrameCoordinator.h"
 
 namespace XivAlexander::Apps::MainApp::Features {
 	using namespace MainApp::FontReplacement;
@@ -28,7 +28,7 @@ struct XivAlexander::Apps::MainApp::Features::FontReplacement::Implementation {
 	bool PendingFonts = false;
 	bool PendingSettings = true;
 
-	// Only one is set: the hook of the game's call of Present, or DXGI's Present where that isn't found.
+	// Only one is set, preferring the game's Present call over DXGI's Present.
 	std::optional<Host::PresentCallHook> PresentCall;
 	std::optional<Host::PresentHook> Present;
 	xivres::util::on_dtor::multi Cleanup;
@@ -74,7 +74,7 @@ struct XivAlexander::Apps::MainApp::Features::FontReplacement::Implementation {
 		if (error)
 			throw std::runtime_error(*error);
 
-		// The game calls Present on its thread after drawing the UI; glyphs added during the frame are uploaded then and show from the next one.
+		// Runs on the game thread before Present so newly added glyphs upload for the next frame.
 		try {
 			try {
 				PresentCall.emplace([this] { BeforePresent(); });
@@ -118,7 +118,6 @@ struct XivAlexander::Apps::MainApp::Features::FontReplacement::Implementation {
 		InitThread.join();
 		Unhook();
 
-		// Between frames on the game's thread.
 		if (Coordinator)
 			App.RunOnGameLoop([this] { TearDown(); });
 	}

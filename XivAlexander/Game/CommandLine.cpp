@@ -1,17 +1,59 @@
 #include "pch.h"
 #include "Game/CommandLine.h"
 
+#include <charconv>
+
 #include "Utils/Crypt.h"
 #include "Utils/Win32.h"
 
 using namespace Utils;
 
-const char XivAlexander::Game::CommandLine::ChecksumTable[17] = "fX1pGtdS5CAP4_VL";
 const char XivAlexander::Game::CommandLine::ObfuscationHead[13] = "//**sqex0003";
-const char XivAlexander::Game::CommandLine::ObfuscationTail[5] = "**//";
 
 namespace {
 	using XivAlexander::Game::CommandLine::ArgumentList;
+	using XivAlexander::Game::CommandLine::ObfuscationHead;
+
+	constexpr char ChecksumTable[17] = "fX1pGtdS5CAP4_VL";
+	constexpr char ObfuscationTail[5] = "**//";
+
+	void ReverseEvery4Bytes(std::string& s) {
+		if (s.size() % 4)
+			throw std::invalid_argument("string length % 4 != 0");
+		for (auto& i : std::span(reinterpret_cast<uint32_t*>(s.data()), s.size() / 4))
+			i = _byteswap_ulong(i);
+	}
+
+	std::vector<std::string> SplitPreserveDelimiter(const std::string& source, char delimiter, size_t maxCount) {
+		std::vector<std::string> split;
+		split.resize(1);
+		auto begin = false;
+		for (const auto c : source) {
+			if (c != ' ')
+				begin = true;
+			else if (!begin)
+				continue;
+
+			if (c == delimiter)
+				split.emplace_back();
+			split.back().push_back(c);
+		}
+		for (size_t i = 1; i < split.size();) {
+			const auto nonspace = split[i - 1].find_last_not_of(' ');
+			if (i > maxCount || nonspace == std::string::npos || (split[i - 1].size() - nonspace - 1) % 2 == 0) {
+				split[i - 1] += split[i];
+				split.erase(std::next(split.begin(), static_cast<decltype(split)::difference_type>(i)));
+			} else {
+				++i;
+			}
+		}
+		for (auto& s : split) {
+			const auto off = !s.empty() && s.front() == delimiter ? 1 : 0;
+			const auto to = !s.empty() && s.back() == ' ' ? s.size() - 1 : s.size();
+			s = s.substr(off, to - off);
+		}
+		return split;
+	}
 
 	uint64_t CreationTickCount() {
 		FILETIME ct, xt, kt, ut, nft;
@@ -22,7 +64,6 @@ namespace {
 	}
 
 	void DecodeObfuscatedTo(ArgumentList& res, const std::string& arg) {
-		using namespace XivAlexander::Game::CommandLine;
 		constexpr auto headLength = sizeof ObfuscationHead - 1;
 
 		const auto endPos = arg.find(ObfuscationTail, headLength);
@@ -35,7 +76,7 @@ namespace {
 			throw std::invalid_argument("bad encoded string checksum");
 		source.pop_back();
 
-		// Launchers pad with '*'; the game stops reading base64 at it, as it does at '='.
+		// Launchers pad with '*' and the game stops reading base64 at '*' or '='.
 		if (const auto padding = source.find_first_of("*="); padding != std::string::npos)
 			source.resize(padding);
 
@@ -47,7 +88,7 @@ namespace {
 			ReverseEvery4Bytes(source);
 		}
 
-		// Key = launcher's tick & 0xFFFF0000 with bits 16-19 from the checksum; try all bits 20-31, nearest before creation first.
+		// The key combines the tick upper bits with the checksum nibble, searching backwards before process creation.
 		const auto creationTop = static_cast<uint32_t>(CreationTickCount()) >> 20;
 		for (uint32_t back = 0; back < 0x1000; ++back) {
 			const auto key = std::format("{:08x}", ((creationTop - back) & 0xFFF) << 20 | chksum << 16);
@@ -101,7 +142,7 @@ XivAlexander::Game::CommandLine::ArgumentList XivAlexander::Game::CommandLine::F
 
 std::wstring XivAlexander::Game::CommandLine::ToString(const ArgumentList& args, bool obfuscate) {
 	if (obfuscate) {
-		const auto tick = static_cast<DWORD>(GetTickCount64() & 0xFFFFFFFF);  // Practically GetTickCount, but silencing the warning
+		const auto tick = static_cast<DWORD>(GetTickCount64() & 0xFFFFFFFF);
 		const auto key = std::format("{:08x}", tick & 0xFFFF0000);
 		const auto chksum = ChecksumTable[(tick >> 16) & 0xF];
 
@@ -139,44 +180,6 @@ std::wstring XivAlexander::Game::CommandLine::ToString(const ArgumentList& args,
 	}
 }
 
-void XivAlexander::Game::CommandLine::ReverseEvery4Bytes(std::string& s) {
-	if (s.size() % 4)
-		throw std::invalid_argument("string length % 4 != 0");
-	for (auto& i : std::span(reinterpret_cast<uint32_t*>(&s[0]), s.size() / 4))
-		i = _byteswap_ulong(i);
-}
-
-std::vector<std::string> XivAlexander::Game::CommandLine::SplitPreserveDelimiter(const std::string& source, char delimiter, size_t maxCount) {
-	std::vector<std::string> split;
-	split.resize(1);
-	auto begin = false;
-	for (const auto c : source) {
-		if (c != ' ')
-			begin = true;
-		else if (!begin)
-			continue;
-
-		if (c == delimiter)
-			split.emplace_back();
-		split.back().push_back(c);
-	}
-	for (size_t i = 1; i < split.size();) {
-		const auto nonspace = split[i - 1].find_last_not_of(' ');
-		if (i > maxCount || nonspace == std::string::npos || (split[i - 1].size() - nonspace - 1) % 2 == 0) {
-			split[i - 1] += split[i];
-			split.erase(std::next(split.begin(), static_cast<decltype(split)::difference_type>(i)));
-		} else {
-			++i;
-		}
-	}
-	for (auto& s : split) {
-		const auto off = !s.empty() && s.front() == delimiter ? 1 : 0;
-		const auto to = !s.empty() && s.back() == ' ' ? s.size() - 1 : s.size();
-		s = s.substr(off, to - off);
-	}
-	return split;
-}
-
 void XivAlexander::Game::CommandLine::ModifyParameter(ArgumentList& args, const std::string& key, std::string value) {
 	for (auto& pair : args) {
 		if (pair.first == key) {
@@ -189,13 +192,18 @@ void XivAlexander::Game::CommandLine::ModifyParameter(ArgumentList& args, const 
 
 void XivAlexander::Game::CommandLine::WellKnown::SetRegion(ArgumentList& args, xivres::game_publisher region) {
 	if (region != xivres::game_publisher::Unspecified)
-		return ModifyParameter(args, Keys::Region, std::format("{}", static_cast<int>(region)));
+		ModifyParameter(args, Keys::Region, std::format("{}", static_cast<int>(region)));
 }
 
-xivres::game_publisher XivAlexander::Game::CommandLine::WellKnown::GetRegion(const ArgumentList& args, xivres::game_publisher fallback /*= xivres::game_publisher::Unspecified*/) {
+xivres::game_publisher XivAlexander::Game::CommandLine::WellKnown::GetRegion(const ArgumentList& args, xivres::game_publisher fallback) {
 	for (const auto& pair : args) {
-		if (pair.first == Keys::Region)
-			return static_cast<xivres::game_publisher>(std::strtol(pair.second.c_str(), nullptr, 0));
+		if (pair.first != Keys::Region || pair.second.empty())
+			continue;
+		char* end = nullptr;
+		errno = 0;
+		const auto value = std::strtol(pair.second.c_str(), &end, 0);
+		if (errno == 0 && end != pair.second.c_str() && *end == '\0')
+			return static_cast<xivres::game_publisher>(value);
 	}
 	return fallback;
 }
@@ -203,18 +211,27 @@ xivres::game_publisher XivAlexander::Game::CommandLine::WellKnown::GetRegion(con
 void XivAlexander::Game::CommandLine::WellKnown::SetLanguage(ArgumentList& args, xivres::game_language language) {
 	if (language == xivres::game_language::Unspecified)
 		return;
+	const auto value = std::format("{}", static_cast<int>(language) - 1);
+	const auto hasStandard = std::ranges::any_of(args, [](const auto& pair) { return pair.first == Keys::Language; });
+	const auto hasAlternative = std::ranges::any_of(args, [](const auto& pair) { return pair.first == Keys::LanguageAlternative; });
+	if (hasAlternative && !hasStandard) {
+		ModifyParameter(args, Keys::LanguageAlternative, value);
+		return;
+	}
 	// The game takes the last of either, so the other one can't be left to override this.
 	std::erase_if(args, [](const auto& pair) { return pair.first == Keys::LanguageAlternative; });
-	ModifyParameter(args, Keys::Language, std::format("{}", static_cast<int>(language) - 1));
+	ModifyParameter(args, Keys::Language, value);
 }
 
-xivres::game_language XivAlexander::Game::CommandLine::WellKnown::GetLanguage(const ArgumentList& args, xivres::game_language fallback /*= xivres::game_language::Unspecified*/) {
+xivres::game_language XivAlexander::Game::CommandLine::WellKnown::GetLanguage(const ArgumentList& args, xivres::game_language fallback) {
 	auto language = fallback;
 	for (const auto& pair : args) {
 		if (pair.first != Keys::Language && pair.first != Keys::LanguageAlternative)
 			continue;
+		long value = 0;
+		const auto [ptr, ec] = std::from_chars(pair.second.data(), pair.second.data() + pair.second.size(), value, 10);
 		// Values past 7 make the game ignore the argument.
-		if (const auto value = std::strtol(pair.second.c_str(), nullptr, 10); value >= 0 && value <= 7)
+		if (ec == std::errc() && ptr == pair.second.data() + pair.second.size() && value >= 0 && value <= 7)
 			language = static_cast<xivres::game_language>(1 + value);
 		else
 			language = fallback;
@@ -240,12 +257,13 @@ xivres::game_language XivAlexander::Game::CommandLine::WellKnown::GetEffectiveLa
 			if (!line.starts_with("Language\t"))
 				continue;
 			// The game reads 7 as 0.
-			if (const auto value = std::strtol(line.c_str() + 9, nullptr, 10); value > 0 && value < 7)
+			long value = 0;
+			const auto [ptr, ec] = std::from_chars(line.data() + 9, line.data() + line.size(), value, 10);
+			if (ec == std::errc() && value > 0 && value < 7)
 				return static_cast<xivres::game_language>(1 + value);
 			break;
 		}
 	} catch (...) {
-		// Read as missing.
 	}
 	return xivres::game_language::Japanese;
 }

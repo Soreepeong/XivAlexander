@@ -575,8 +575,6 @@ BEGIN
     IDS_URL_ISSUES          "https://github.com/Soreepeong/XivAlexander/issues"
     IDS_CONFIRM_ENABLEALLTTMP "「{}」フォルダーにある全てのTexTools MODパックを有効にします。"
     IDS_CONFIRM_DISABLEALLTTMP "「{}」フォルダーにある全てのTexTools MODパックを無効にします。"
-    IDS_NOUNLOADREASON_DEPENDENCY 
-                            "XivAlexanderがゲームの依存ファイルとしてインストールされロードされてる場合単独で終了することはできません。"
     IDS_NOUNLOADREASON_MODACTIVE "MODが有効の場合XivAlexanderを単独で終了することはできません。"
     IDS_ERROR_REMOVETEMPORARYDIRECTORY "一時フォルダの {} を削除できませんでした。\n\nエラー: {}"
     IDS_ERROR_TTMPD_MISSING "選択したTTMPL.mplに対応するTTMPD.mpdが見つかりませんでした。"
@@ -597,38 +595,10 @@ BEGIN
     IDS_UNRECOVERABLEERROR_RESTARTWITHOUTXIVALEXANDER 
                             "XivAlexanderなしでゲームを再起動する(&O)"
     IDS_UNRECOVERABLEERROR_EXIT "終了する(&X)"
-    IDS_INSTALLATIONSTATUS_NOTINSTALLED "インストール可能"
-    IDS_INSTALLATIONSTATUS_INSTALLED "インストール完了"
-    IDS_INSTALLATIONSTATUS_OLDER "アップデート可能"
 END
 
 STRINGTABLE
 BEGIN
-    IDS_INSTALLATIONSTATUS_NEWER "今実行中のプログラムより最新"
-    IDS_LOADERAPP_INTERACTIVE_FOOTER 
-                            "<a href=""refresh"">目録を更新</a> | <a href=""update"">アップデートを確認</a> | <a href=""homepage"">ホームページを表示</a>"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_MAININSTRUCTION "XivAlexanderのインストール"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_CONTENT 
-                            "XivAlexanderをインストールすると、ゲームの起動と同時にXivAlexanderもロードができます。\n\n・管理者の権限が必要です。\n* Reshadeと同時に使えます。\n* ゲームのデータファイルは変更されません。"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_INSTALL_D3D 
-                            "XivAlexanderをd3d11.dllでインストールする(&I)\nXivAlexanderを選択したゲームフォルダーにd3d11.dllでインストールします。"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_UNINSTALL 
-                            "XivAlexanderをアンインストールする(&U)\nXivAlexanderを選択したゲームプログラムからアンインストールします。"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_RUNGAME 
-                            "ゲームを起動する(&R)\nゲームのランチャーを起動して、ゲームが実行される時、XivAlexanderを同時にロードさせます。"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_LOADONCE 
-                            "一回だけロードさせる…(&L)\nインストールしなくて、起動中のゲームプロセスにXivAlexanderをロードさせます。"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_NOTLISTEDABOVE 
-                            "インストールしたゲームプログラムが上で表示されていない"
-    IDS_LOADERAPP_LOADONCE_MAININSTRUCTION "XivAlexanderのロード"
-    IDS_LOADERAPP_LOADONCE_CONTENT 
-                            "XivAlexanderをインストールしなくても、今すぐにゲームにロードさせます。\n\n* MODを使うためには、XivAlexanderのメインメニューを使ってゲームを再起動してください。"
-    IDS_LOADERAPP_LOADONCE_LOAD 
-                            "XivAlexanderをロードさせる(&L)\n選択したゲームプロセスにXivAlexanderをロードさせます。"
-    IDS_LOADERAPP_LOADONCE_UNLOAD 
-                            "XivAlexanderをアンロードさせる(&U)\n選択したゲームプロセスからXivAlexanderの終了を試みます。"
-    IDS_LOADERAPP_LOADONCE_INSTALL 
-                            "インストールする…(&I)\nゲームを起動する時に、同時にXivAlexanderをロードさせるためにXivAlexanderをインストールします。"
     IDS_FILTERSPEC_LOGFILES "ログファイル (*.log)"
 END
 
@@ -646,8 +616,6 @@ BEGIN
                             "XivAlexanderを次の経路からアンインストールしました。\n\n{}\n\n設定ファイルなどは直接に確認して削除してください。設定フォルダーを開けます。"
     IDS_HELP_INSTALL_MODE   "インストールモードを指定します。有効な値はd3d（基本）、dinput8、dxgiです。"
     IDS_ERROR_INVALID_INSTALL_MODE "インストールモードが間違っています。使えるのはd3d、dinput8です。"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_INSTALL_DINPUT8 
-                            "XivAlexanderをdinput8でインストールする(&I)\nXivAlexanderを選択したゲームフォルダーにdinput8.dllでインストールします。"
     IDS_TITLE_DISCOVERINGFILES "ファイルを探索しています…"
 END
 
@@ -2026,8 +1994,6 @@ BEGIN
     IDS_URL_ISSUES          "https://github.com/Soreepeong/XivAlexander/issues"
     IDS_CONFIRM_ENABLEALLTTMP """{}"" 폴더에 있는 모든 TexTools 모드팩 파일을 활성화합니다."
     IDS_CONFIRM_DISABLEALLTTMP """{}"" 폴더에 있는 모든 TexTools 모드팩 파일을 비활성화합니다."
-    IDS_NOUNLOADREASON_DEPENDENCY 
-                            "XivAlexander는 구성 요소로 불러와졌을 때 (설치되었을 때) 게임 종료 외의 방법으로는 종료할 수 없습니다."
     IDS_NOUNLOADREASON_MODACTIVE "모딩이 활성화되어 있을 때는 XivAlexander를 종료할 수 없습니다."
     IDS_ERROR_REMOVETEMPORARYDIRECTORY "임시 폴더 ""{}""를 제거하지 못했습니다.\n\n오류: {}"
     IDS_ERROR_TTMPD_MISSING "선택한 TTMPL.mpl 파일에 해당하는 TTMPD.mpd 파일을 찾을 수 없습니다."
@@ -2048,37 +2014,10 @@ BEGIN
     IDS_UNRECOVERABLEERROR_RESTARTWITHOUTXIVALEXANDER 
                             "XivAlexander 없이 재시작하기(&O)"
     IDS_UNRECOVERABLEERROR_EXIT "끝내기(&X)"
-    IDS_INSTALLATIONSTATUS_NOTINSTALLED "설치 가능"
-    IDS_INSTALLATIONSTATUS_INSTALLED "설치됨"
-    IDS_INSTALLATIONSTATUS_OLDER "업데이트 가능"
 END
 
 STRINGTABLE
 BEGIN
-    IDS_INSTALLATIONSTATUS_NEWER "현재 실행한 프로그램보다 최신 버전"
-    IDS_LOADERAPP_INTERACTIVE_FOOTER 
-                            "<a href=""refresh"">새로 고침</a> | <a href=""update"">업데이트 확인</a> | <a href=""homepage"">홈페이지</a>"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_MAININSTRUCTION "XivAlexander 설치"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_CONTENT 
-                            "XivAlexander를 설치하면 게임 실행과 함께 XivAlexander를 실행할 수 있습니다.\n\n* 관리자 권한이 필요합니다.\n* Reshade하고 같이 쓸 수 있습니다.\n* 게임 데이터 파일은 변경되지 않습니다."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_INSTALL_D3D 
-                            "XivAlexander를 d3d11.dll로 설치하기(&I)\nXivAlexander를 선택한 게임 설치 폴더에 d3d11.dll 파일로 설치합니다."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_UNINSTALL 
-                            "XivAlexander 제거하기(&U)\nXivAlexander를 선택한 게임 설치에서 제거합니다."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_RUNGAME 
-                            "게임 실행하기(&R)\n게임 런처를 실행하고 게임이 실행될 때 XivAlexander를 같이 실행합니다."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_LOADONCE 
-                            "한 번만 실행하기...(&L)\n설치 없이 실행 중인 게임 프로세스에 XivAlexander를 불러들입니다."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_NOTLISTEDABOVE "게임 설치본이 위에 표시되지 않음"
-    IDS_LOADERAPP_LOADONCE_MAININSTRUCTION "XivAlexander 한 번만 실행하기"
-    IDS_LOADERAPP_LOADONCE_CONTENT 
-                            "설치하지 않고 지금 바로 XivAlexander를 게임에 불러들일 수 있습니다.\n\n* 모딩을 사용하기 위해서는 XivAlexander 메뉴를 이용해서 게임을 재시작해 주세요."
-    IDS_LOADERAPP_LOADONCE_LOAD 
-                            "XivAlexander 불러들이기(&L)\n선택한 게임 프로세스에 XivAlexander를 불러들입니다."
-    IDS_LOADERAPP_LOADONCE_UNLOAD 
-                            "XivAlexander 종료시키기(&U)\n선택한 게임 프로세스에서 XivAlexander 종료를 시도합니다."
-    IDS_LOADERAPP_LOADONCE_INSTALL 
-                            "설치하기...(&I)\n게임을 켤 때 자동으로 XivAlexander를 불러들이기 위해 XivAlexander를 설치합니다."
     IDS_FILTERSPEC_LOGFILES "로그 파일 (*.log)"
 END
 
@@ -2097,8 +2036,6 @@ BEGIN
     IDS_HELP_INSTALL_MODE   "설치 모드를 지정합니다. (가능한 값: d3d (default), dinput8, dxgi)"
     IDS_ERROR_INVALID_INSTALL_MODE 
                             "설치 모드 지정이 잘못되었습니다. 사용 가능한 값은 d3d, dinput8 입니다."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_INSTALL_DINPUT8 
-                            "XivAlexander를 dinput8.dll로 설치하기(&I)\nXivAlexander를 선택한 게임 설치 폴더에 dinput8.dll 파일로 설치합니다."
     IDS_TITLE_DISCOVERINGFILES "파일 찾는 중..."
 END
 
@@ -3548,10 +3485,6 @@ BEGIN
                             "Do you want to enable all TexTools ModPacks in ""{}""?"
     IDS_CONFIRM_DISABLEALLTTMP 
                             "Do you want to disable all TexTools ModPacks in ""{}""?"
-    IDS_NOUNLOADREASON_DEPENDENCY 
-                            "XivAlexander cannot be unloaded when it is loaded as a dependency (installation)."
-    IDS_NOUNLOADREASON_MODACTIVE 
-                            "XivAlexander cannot be unloaded when modding is active."
     IDS_ERROR_REMOVETEMPORARYDIRECTORY 
                             "Failed to remove temporary directory at ""{}"".\n\nError: {}"
     IDS_ERROR_TTMPD_MISSING "Cannot find companion file TTMPD.mpd to selected TTMPL.mpl file."
@@ -3567,44 +3500,10 @@ BEGIN
                             "Could not find supported files in this directory."
     IDS_TITLE_IMPORT_TTMP   "Select TexTools ModPack file"
     IDS_TITLE_IMPORTING     "Importing..."
-    IDS_UNRECOVERABLEERROR_EXPORTLOG "Export &Log"
-    IDS_UNRECOVERABLEERROR_RESTARTWITHXIVALEXANDER 
-                            "Restart &with XivAlexander"
-    IDS_UNRECOVERABLEERROR_RESTARTWITHOUTXIVALEXANDER 
-                            "Restart with&out XivAlexander"
-    IDS_UNRECOVERABLEERROR_EXIT "E&xit"
-    IDS_INSTALLATIONSTATUS_NOTINSTALLED "Not installed"
-    IDS_INSTALLATIONSTATUS_INSTALLED "Installed"
-    IDS_INSTALLATIONSTATUS_OLDER "Upgradable"
 END
 
 STRINGTABLE
 BEGIN
-    IDS_INSTALLATIONSTATUS_NEWER "Newer than current program"
-    IDS_LOADERAPP_INTERACTIVE_FOOTER 
-                            "<a href=""refresh"">Refresh</a> | <a href=""update"">Check for updates</a> | <a href=""homepage"">Homepage</a>"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_MAININSTRUCTION "Install XivAlexander"
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_CONTENT 
-                            "You can install XivAlexander to load XivAlexander along with the game.\n\n* Requires Administrator permissions.\n* Compatible with Reshade.\n* No game data files are modified."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_INSTALL_D3D 
-                            "&Install XivAlexander as d3d11.dll\nInstall XivAlexander for the selected game installation, taking place of d3d11.dll."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_UNINSTALL 
-                            "&Uninstall XivAlexander\nUninstall XivAlexander from the selected game installation."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_RUNGAME 
-                            "&Run game\nRun game launcher and load XivAlexander when game has started."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_LOADONCE 
-                            "&Load once...\nLoad XivAlexander into running game once without installation."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_NOTLISTEDABOVE 
-                            "Game installation not listed above"
-    IDS_LOADERAPP_LOADONCE_MAININSTRUCTION "Load XivAlexander once"
-    IDS_LOADERAPP_LOADONCE_CONTENT 
-                            "You can load XivAlexander into the game right now without installing first.\n\n* Restart game using XivAlexander main menu to enable modding."
-    IDS_LOADERAPP_LOADONCE_LOAD 
-                            "&Load XivAlexander\nLoad XivAlexander immediately to the selected game process."
-    IDS_LOADERAPP_LOADONCE_UNLOAD 
-                            "&Unload XivAlexander\nAttempt to unload XivAlexander from the selected game process."
-    IDS_LOADERAPP_LOADONCE_INSTALL 
-                            "&Install...\nInstall XivAlexander instead, for automatic loading when you run the game."
     IDS_FILTERSPEC_LOGFILES "Log files (*.log)"
 END
 
@@ -3623,8 +3522,6 @@ BEGIN
     IDS_HELP_INSTALL_MODE   "specify install mode (possible values: d3d (default), dinput8, dxgi)"
     IDS_ERROR_INVALID_INSTALL_MODE 
                             "Invalid install mode specified. Accepted values are d3d, and dinput8."
-    IDS_LOADERAPP_INTERACTIVE_INSTALL_INSTALL_DINPUT8 
-                            "&Install XivAlexander as dinput8.dll\nInstall XivAlexander for the selected game installation, taking place of dinput8.dll."
     IDS_TITLE_DISCOVERINGFILES "Discovering files..."
 END
 

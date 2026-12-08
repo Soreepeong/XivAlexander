@@ -13,7 +13,7 @@ LPCWSTR XivAlexander::LoaderApp::Ui::Strings::operator()(UINT id) const {
 }
 
 const DLGTEMPLATE* XivAlexander::LoaderApp::Ui::LoadDialogTemplate(UINT id, WORD langId) {
-	// Resources stay mapped for the module's lifetime; freeing the handle does nothing.
+	// Resources stay mapped for the module's lifetime.
 	return Utils::Win32::GlobalResource(Dll::Module(), RT_DIALOG, MAKEINTRESOURCEW(id), langId).GetDataAs<DLGTEMPLATE>();
 }
 
@@ -43,7 +43,7 @@ std::optional<INT_PTR> XivAlexander::LoaderApp::Ui::DialogTheme::HandleMessage(H
 		}
 
 		case WM_NOTIFY: {
-			// Themed checkboxes draw their text black; in dark mode, it is drawn here.
+			// Dark mode custom draw paints checkbox labels since the default theme draws black text.
 			if (m_dark && reinterpret_cast<LPNMHDR>(lParam)->code == NM_CUSTOMDRAW) {
 				if (const auto result = Window::CustomDrawDarkButton(*reinterpret_cast<LPNMCUSTOMDRAW>(lParam))) {
 					SetWindowLongPtrW(hDlg, DWLP_MSGRESULT, *result);

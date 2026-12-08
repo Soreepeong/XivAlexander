@@ -6,7 +6,6 @@
 #include <xivres/excel.type2gen.h>
 #include <xivres/packed_stream.h>
 #include <xivres/sqpack.reader.h>
-#include <xivres/unpacked_stream.h>
 #include <xivres/util.thread_pool.h>
 #include <xivres/xivstring.h>
 
@@ -22,7 +21,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 		constexpr const char* DeniedSheets[]{"CustomTalk"};
 
-		// Sheets whose names reach chat through links, drag and drop, or pasting; columns by index, the one the game shows first.
+		// Sheets whose names can reach chat, with columns ordered by what the game shows first.
 		struct NameSheet {
 			const char* Name;
 			std::array<int, 3> Columns;
@@ -149,25 +148,24 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			const auto& b = file.Bytes;
 			if (b.size() < 0x20 || std::memcmp(b.data(), "EXDF", 4) != 0)
 				throw std::runtime_error("not an EXD file");
-			const auto indexSize = ReadBe32(&b[8]);
+			const auto indexSize = ReadBe32(b.data() + 8);
 			if (0x20ULL + indexSize > b.size())
 				throw std::runtime_error("EXD index out of range");
 			for (size_t i = 0; i < indexSize / 8; ++i) {
-				const auto id = ReadBe32(&b[0x20 + i * 8]);
-				const auto offset = ReadBe32(&b[0x20 + i * 8 + 4]);
+				const auto id = ReadBe32(b.data() + 0x20 + i * 8);
+				const auto offset = ReadBe32(b.data() + 0x20 + i * 8 + 4);
 				if (offset + 6ULL > b.size())
 					throw std::runtime_error("EXD row out of range");
-				const auto size = ReadBe32(&b[offset]);
-				const auto subRows = ReadBe16(&b[offset + 4]);
+				const auto size = ReadBe32(b.data() + offset);
+				const auto subRows = ReadBe16(b.data() + offset + 4);
 				if (offset + 6ULL + size > b.size())
 					throw std::runtime_error("EXD row data out of range");
-				file.Rows.emplace_back(id, RowRef{&b[offset + 6], size, subRows});
+				file.Rows.emplace_back(id, RowRef{b.data() + offset + 6, size, subRows});
 			}
 			std::ranges::sort(file.Rows, {}, &std::pair<uint32_t, RowRef>::first);
 			return file;
 		}
 
-		/// Every page of one language of a sheet, as present in one client.
 		struct LanguageData {
 			std::vector<std::shared_ptr<ExdFile>> Pages;  // Null where missing.
 			std::map<uint32_t, RowRef> Rows;
@@ -218,13 +216,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return code ? code : "";
 		}
 
-		// ---- String content features, for checking column mappings by content ----
-
 		struct StringFeatures {
 			bool Empty = true;
-			std::string Signature;  // Payload bytes, each prefixed with its length.
+			std::string Signature;
 			size_t VisibleLength = 0;
-			std::string Digits;  // Digit runs separated by ','.
+			std::string Digits;
 		};
 
 		size_t ReadSeInt(std::string_view b, size_t& i) {
@@ -264,7 +260,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					}
 				}
 			} catch (const std::out_of_range&) {
-				// Truncated payload; keep what was read.
+				// Keep partial features from truncated payloads.
 			}
 			for (const auto c : visible) {
 				if ((static_cast<uint8_t>(c) & 0xC0) != 0x80)
@@ -323,8 +319,12 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			bool NonEmpty = false;
 		};
 
-		/// How much two columns of the same rows look like the same text in two languages; second is whether there was enough to tell.
-		std::pair<double, bool> StringScore(const StringColumnSample& t, const StringColumnSample& s) {
+		struct StringScoreResult {
+			double Score{};
+			bool Informative = false;
+		};
+
+		StringScoreResult StringScore(const StringColumnSample& t, const StringColumnSample& s) {
 			const auto n = t.Values.size();
 			if (!n)
 				return {0.0, false};
@@ -392,7 +392,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return {sum / wsum, wsum > 1.0};
 		}
 
-		/// Order-preserving alignment maximizing the sum of (score - tau) over matched pairs.
+		// Order-preserving alignment maximizing the sum of (score - tau) over matched pairs.
 		std::map<size_t, size_t> AlignOrdered(size_t m, size_t n, const std::vector<std::vector<double>>& score, double tau) {
 			std::vector dp(m + 1, std::vector(n + 1, 0.0));
 			std::vector bt(m + 1, std::vector(n + 1, 0));
@@ -447,7 +447,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return res;
 		}
 
-		/// Between consecutive anchors, maps positionally where both sides have gaps of the same size.
 		std::map<size_t, size_t> FillGaps(std::map<size_t, size_t> al, size_t m, size_t n) {
 			std::vector<std::pair<ptrdiff_t, ptrdiff_t>> anchors{{-1, -1}};
 			for (const auto& [i, j] : al)
@@ -464,23 +463,19 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return al;
 		}
 
-		/// Like difflib's ratio, from the longest common subsequence of the lowercased bytes.
 		double Similarity(std::string_view a, std::string_view b) {
-			a = a.substr(0, 200);
-			b = b.substr(0, 200);
-			if (a.empty() && b.empty())
+			const auto la = xivres::util::unicode::convert<std::string>(a.substr(0, 200), &xivres::util::unicode::lower);
+			const auto lb = xivres::util::unicode::convert<std::string>(b.substr(0, 200), &xivres::util::unicode::lower);
+			if (la.empty() && lb.empty())
 				return 1.0;
-			const auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
-			std::vector<uint16_t> prev(b.size() + 1), cur(b.size() + 1);
-			for (size_t i = 1; i <= a.size(); ++i) {
-				for (size_t j = 1; j <= b.size(); ++j)
-					cur[j] = lower(a[i - 1]) == lower(b[j - 1]) ? static_cast<uint16_t>(prev[j - 1] + 1) : (std::max)(prev[j], cur[j - 1]);
+			std::vector<uint16_t> prev(lb.size() + 1), cur(lb.size() + 1);
+			for (size_t i = 1; i <= la.size(); ++i) {
+				for (size_t j = 1; j <= lb.size(); ++j)
+					cur[j] = la[i - 1] == lb[j - 1] ? static_cast<uint16_t>(prev[j - 1] + 1) : (std::max)(prev[j], cur[j - 1]);
 				std::swap(prev, cur);
 			}
-			return 2.0 * prev[b.size()] / static_cast<double>(a.size() + b.size());
+			return 2.0 * prev[lb.size()] / static_cast<double>(la.size() + lb.size());
 		}
-
-		// ---- Phrases typed in /say for quests ----
 
 		std::vector<std::string_view> Split(std::string_view s, char delimiter) {
 			std::vector<std::string_view> res;
@@ -498,11 +493,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				{"\xe2\x80\x9c", "\xe2\x80\x9d"}, {"\xe3\x80\x8c", "\xe3\x80\x8d"}, {"\xe3\x80\x8e", "\xe3\x80\x8f"},
 				{"\xc2\xbb", "\xc2\xab"}, {"\xc2\xab", "\xc2\xbb"}, {"\xe2\x80\x9e", "\xe2\x80\x9c"}, {"\"", "\""},
 			};
-			constexpr std::string_view whitespace = " \t\n\r\v\f";
-			const auto first = phrase.find_first_not_of(whitespace);
+			constexpr std::string_view Whitespace = " \t\n\r\v\f";
+			const auto first = phrase.find_first_not_of(Whitespace);
 			if (first == std::string_view::npos)
 				return false;
-			phrase = phrase.substr(first, phrase.find_last_not_of(whitespace) - first + 1);
+			phrase = phrase.substr(first, phrase.find_last_not_of(Whitespace) - first + 1);
 
 			// Either side may end the phrase with its own punctuation.
 			static constexpr std::string_view Punctuations[]{"", ".", "!", "?", "\xef\xbc\x81", "\xef\xbc\x9f", "\xe3\x80\x82"};
@@ -527,7 +522,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return std::ranges::any_of(Markers, [text](std::string_view m) { return text.find(m) != std::string_view::npos; });
 		}
 
-		/// Row ids whose text is a phrase the player types in /say, which must stay in the client's language.
+		// Row ids whose text is a /say phrase that must stay in the client's language.
 		std::set<uint32_t> DetectSayPhraseRows(const LanguageData& data, uint16_t fixedSize, uint16_t keyOffset, uint16_t textOffset) {
 			struct Item {
 				uint32_t Id;
@@ -559,17 +554,15 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return res;
 		}
 
-		// ---- Text steps from the override files ----
-
-		// Supplementary Private Use Area-A; the game's icons are in the BMP private use area.
+		// Supplementary Private Use Area-A avoids colliding with game icons in the BMP PUA.
 		constexpr char32_t PlaceholderBase = 0xF0000;
 		constexpr size_t MaxPlaceholders = 0xFFFE;
 		constexpr char StepSeparator = '\x1F';
 		constexpr std::string_view NewLineMacro{"\x02\x10\x01\x03", 4};
 
 		struct TextStep {
-			enum class Kind { Replace, ToNfd, ToNfc };
-			Kind Kind{};
+			enum class StepKind { Replace, ToNfd, ToNfc };
+			StepKind Kind{};
 			std::shared_ptr<const srell::u8cregex> Pattern;
 			std::string Replacement;
 		};
@@ -597,7 +590,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		}
 
-		/// \n, \t, \\, \uXXXX and \u{X...} as in JavaScript strings; any other backslash stays as written.
 		std::string UnescapeReplacement(std::string_view s) {
 			std::string res;
 			for (size_t i = 0; i < s.size(); ++i) {
@@ -643,13 +635,13 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				if (step.is_string()) {
 					const auto name = step.get<std::string>();
 					if (name == "to-nfd")
-						list.Steps.push_back({TextStep::Kind::ToNfd});
+						list.Steps.push_back({TextStep::StepKind::ToNfd});
 					else if (name == "to-nfc")
-						list.Steps.push_back({TextStep::Kind::ToNfc});
+						list.Steps.push_back({TextStep::StepKind::ToNfc});
 					else
 						throw std::runtime_error(std::format("unknown step \"{}\"", name));
 				} else if (step.is_array() && step.size() == 2 && step[0].is_string() && step[1].is_string()) {
-					TextStep s{TextStep::Kind::Replace};
+					TextStep s{TextStep::StepKind::Replace};
 					try {
 						s.Pattern = std::make_shared<srell::u8cregex>(step[0].get<std::string>(), srell::regex_constants::ECMAScript);
 					} catch (const std::exception& e) {
@@ -668,7 +660,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return i + 4 <= s.size() && static_cast<uint8_t>(s[i]) == 0xF3 && (static_cast<uint8_t>(s[i + 1]) & 0xF0) == 0xB0;
 		}
 
-		/// Text as steps see it: macros and characters they must not touch as one placeholder character each, line break macros as \n.
 		struct StepText {
 			std::string Text;
 			std::vector<std::string_view> Hidden;
@@ -768,33 +759,33 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		}
 
 		struct StepOutcome {
-			enum class Kind { Unchanged, Changed, Failed };
-			Kind Kind = Kind::Unchanged;
+			enum class OutcomeKind { Unchanged, Changed, Failed };
+			OutcomeKind Kind = OutcomeKind::Unchanged;
 			std::string Text;  // The new text, or why it failed.
 		};
 
 		StepOutcome RunSteps(const std::vector<const StepList*>& lists, std::string_view merged, std::string_view base, std::map<const StepList*, size_t>* changedCells) {
-			// Steps see text identical to the base as empty: each side's macros would become different placeholders.
+			// Hide identical text as empty so steps don't see duplicate placeholders for the same macros.
 			StepText t;
 			if (!HideForSteps(merged == base ? std::string_view() : merged, t))
-				return {StepOutcome::Kind::Failed, "the merged text has a broken macro"};
+				return {StepOutcome::OutcomeKind::Failed, "the merged text has a broken macro"};
 			const auto mergedHidden = t.Hidden.size();
 			const auto mergedLength = t.Text.size();
 			t.Text.push_back(StepSeparator);
 			if (!HideForSteps(base, t))
-				return {StepOutcome::Kind::Failed, "the base text has a broken macro"};
+				return {StepOutcome::OutcomeKind::Failed, "the base text has a broken macro"};
 
 			auto work = t.Text;
 			try {
 				for (const auto* list : lists) {
 					const auto before = changedCells ? work : std::string();
 					for (const auto& step : list->Steps) {
-						if (step.Kind == TextStep::Kind::Replace) {
+						if (step.Kind == TextStep::StepKind::Replace) {
 							work = srell::regex_replace(work, *step.Pattern, step.Replacement);
 						} else {
-							auto normalized = Normalize(work, step.Kind == TextStep::Kind::ToNfd ? NormalizationD : NormalizationC);
+							auto normalized = Normalize(work, step.Kind == TextStep::StepKind::ToNfd ? NormalizationD : NormalizationC);
 							if (!normalized)
-								return {StepOutcome::Kind::Failed, "the text is not valid UTF-8"};
+								return {StepOutcome::OutcomeKind::Failed, "the text is not valid UTF-8"};
 							work = std::move(*normalized);
 						}
 					}
@@ -802,7 +793,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						(*changedCells)[list]++;
 				}
 			} catch (const std::exception& e) {
-				return {StepOutcome::Kind::Failed, e.what()};
+				return {StepOutcome::OutcomeKind::Failed, e.what()};
 			}
 
 			if (const auto separator = work.find(StepSeparator); separator != std::string::npos)
@@ -811,10 +802,10 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				return {};
 			auto restored = RestoreHidden(work, t, mergedHidden);
 			if (!restored)
-				return {StepOutcome::Kind::Failed, "a macro was dropped in part or repeated"};
+				return {StepOutcome::OutcomeKind::Failed, "a macro was dropped in part or repeated"};
 			if (*restored == merged)
 				return {};
-			return {StepOutcome::Kind::Changed, std::move(*restored)};
+			return {StepOutcome::OutcomeKind::Changed, std::move(*restored)};
 		}
 
 		struct SheetRule {
@@ -832,7 +823,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		std::vector<SheetRule> PrepareOverrides(const std::vector<nlohmann::ordered_json>& files, const ExcelMerger::Callbacks& callbacks) {
 			const auto warn = [&callbacks](const std::string& message) {
 				if (callbacks.Log)
-					callbacks.Log(true, message);
+					callbacks.Log(ExcelMerger::LogSeverity::Warning, message);
 			};
 			std::vector<SheetRule> res;
 			for (const auto& file : files) {
@@ -877,7 +868,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return res;
 		}
 
-		/// For the report: macros as <type>, at most a few dozen characters.
 		std::string SampleText(std::string_view s) {
 			constexpr size_t MaxCharacters = 40;
 			const auto bytes = std::span(reinterpret_cast<const uint8_t*>(s.data()), s.size());
@@ -909,8 +899,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				res += "...";
 			return res;
 		}
-
-		// ---- Per sheet ----
 
 		struct SheetResult {
 			std::string Name;
@@ -958,7 +946,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				try {
 					RunInner();
 				} catch (const std::exception& e) {
-					Log(true, std::format("[{}] Skipped: {}", m_name, e.what()));
+					Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] Skipped: {}", m_name, e.what()));
 					m_result.Report["error"] = e.what();
 					m_result.PassThroughs.clear();
 					m_result.Generated.clear();
@@ -969,9 +957,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 
 		private:
-			void Log(bool warning, const std::string& message) const {
+			void Log(ExcelMerger::LogSeverity severity, const std::string& message) const {
 				if (m_callbacks.Log)
-					m_callbacks.Log(warning, message);
+					m_callbacks.Log(severity, message);
 			}
 
 			void RunInner() {
@@ -1040,7 +1028,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				return *slot;
 			}
 
-			/// Rows of the base language, page by page falling back to the others.
 			const LanguageData& Base() {
 				if (m_base)
 					return *m_base;
@@ -1078,7 +1065,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				return static_cast<size_t>(std::ranges::find(m_strings, offset, &Column::Offset) - m_strings.begin());
 			}
 
-			/// Cells (row id, target column offset) to keep in the base language.
+			// Cells (row id, target column offset) to keep in the base language.
 			const std::set<std::pair<uint32_t, uint16_t>>& KeptCells() {
 				if (m_keep)
 					return *m_keep;
@@ -1109,7 +1096,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						for (const auto& entry : rule->Rules->at(action)) {
 							const auto cell = ResolveOverrideCell(entry);
 							if (!cell) {
-								Log(true, std::format("[{}] {} entry {} of {} matches no cell", m_name, action, entry.dump(), rule->Pattern));
+								Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] {} entry {} of {} matches no cell", m_name, action, entry.dump(), rule->Pattern));
 								continue;
 							}
 							if (std::string_view(action) == "keep") {
@@ -1124,7 +1111,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				return keep;
 			}
 
-			/// Whether string column 0 holds text keys (A-Z, 0-9, _), as in quest and dialogue sheets.
 			bool IsKeyedSheet() {
 				if (m_strings.size() < 2 || m_columns.empty() || !m_columns[0].IsString() || m_strings[0].Offset != m_columns[0].Offset)
 					return false;
@@ -1158,12 +1144,10 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						}
 					}
 				} catch (const nlohmann::json::exception&) {
-					// Wrong value types; reported as matching nothing.
 				}
 				return std::nullopt;
 			}
 
-			/// Step lists of the matching override rules for each target string column, in file order.
 			std::vector<std::vector<const StepList*>> ColumnSteps() {
 				std::vector<std::vector<const StepList*>> res(m_strings.size());
 				for (const auto* rule : m_rules) {
@@ -1174,7 +1158,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						} else if (const auto index = std::stoul(key); index < res.size()) {
 							res[index].push_back(list.get());
 						} else {
-							Log(true, std::format("[{}] Override {}: no string column {} (there are {})", m_name, rule->Pattern, key, m_strings.size()));
+							Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] Override {}: no string column {} (there are {})", m_name, rule->Pattern, key, m_strings.size()));
 						}
 					}
 				}
@@ -1227,7 +1211,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				}();
 			}
 
-			/// \returns Whether files for the language were provided.
 			bool ProcessLanguage(game_language language) {
 				const auto code = LanguageCode(language);
 
@@ -1281,14 +1264,14 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					for (const auto& page : m_exh->get_pages())
 						m_result.PassThroughs.push_back({sourceIndex, m_exh->get_exd_path(page, language).text()});
 					Decide(code, "fast path", {}, info);
-					Log(false, std::format("[{}] {}: fast path", m_name, code));
+					Log(ExcelMerger::LogSeverity::Info, std::format("[{}] {}: fast path", m_name, code));
 					return true;
 				}
 				info["notFastPath"] = fastPathMiss;
 				return Generate(language, *sourceExh, sourceData, info);
 			}
 
-			/// \returns Empty if the source's files can be used as they are, or why not.
+			// Returns empty if the source's files can be used as-is, or the reason they cannot.
 			std::string CheckFastPath(const xivres::excel::exh::reader& sourceExh, const LanguageData& sourceData) {
 				if (auto reason = CheckSameLayout(sourceExh, sourceData); !reason.empty())
 					return reason;
@@ -1328,7 +1311,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				if (differingRows)
 					return std::format("non-string cells differ in {} row(s)", differingRows);
 
-				// Sheets with subrows can't be generated; theirs pass through as they are.
+				// Subrow sheets can't be regenerated, so pass them through as-is.
 				if (subRowStride)
 					return {};
 				size_t emptyInSource = 0, reservedInSource = 0;
@@ -1356,14 +1339,13 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						const auto text = GetString(it2->second, fixedSize, m_strings[i].Offset);
 						if (text.starts_with("_rsv_"))
 							continue;
-						if (RunSteps(steps[i], text, GetString(it->second, fixedSize, m_strings[i].Offset), nullptr).Kind != StepOutcome::Kind::Unchanged)
+						if (RunSteps(steps[i], text, GetString(it->second, fixedSize, m_strings[i].Offset), nullptr).Kind != StepOutcome::OutcomeKind::Unchanged)
 							return std::format("steps change row {} string column {}", it->first, i);
 					}
 				}
 				return {};
 			}
 
-			/// \returns Empty if the source has the same columns, pages, and row ids, or why not.
 			std::string CheckSameLayout(const xivres::excel::exh::reader& sourceExh, const LanguageData& sourceData) {
 				const auto& th = m_exh->header();
 				const auto& sh = sourceExh.header();
@@ -1404,6 +1386,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				const auto& tStrings = m_strings;
 				const auto sStrings = StringColumnsByOffset(sColumns);
 
+				enum class Side {
+					Target,
+					Source,
+				};
+
 				std::map<uint32_t, RowRef> matched;
 				std::string rowMethod;
 				{
@@ -1430,7 +1417,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 								matched.emplace(id, it->second);
 						}
 					} else {
-						// Language-dependent columns (grammar attributes, icons) disagree anyway; a column that agrees confirms the ids.
+						// Language-dependent columns disagree, so any agreeing column confirms row IDs.
 						size_t total = 0, equal = 0, common = 0;
 						std::vector<size_t> columnEqual(numericPairs.size());
 						std::vector<std::optional<uint64_t>> firstValue(numericPairs.size());
@@ -1472,23 +1459,23 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 							}
 						} else {
 							rowMethod = "fingerprint";
-							const auto fingerprint = [&numericPairs](const RowRef& row, bool target) {
+							const auto fingerprint = [&numericPairs](const RowRef& row, Side side) {
 								std::vector<uint64_t> v;
 								for (const auto& [t, s] : numericPairs)
-									v.push_back(GetNumeric(row, target ? t : s));
+									v.push_back(GetNumeric(row, side == Side::Target ? t : s));
 								return v;
 							};
 							std::map<std::vector<uint64_t>, std::pair<size_t, RowRef>> sourceFp;
 							for (const auto& row : sourceData.Rows | std::views::values) {
-								auto& slot = sourceFp[fingerprint(row, false)];
+								auto& slot = sourceFp[fingerprint(row, Side::Source)];
 								slot.first++;
 								slot.second = row;
 							}
 							std::map<std::vector<uint64_t>, size_t> targetFp;
 							for (const auto& row : base.Rows | std::views::values)
-								targetFp[fingerprint(row, true)]++;
+								targetFp[fingerprint(row, Side::Target)]++;
 							for (const auto& [id, row] : base.Rows) {
-								auto fp = fingerprint(row, true);
+								auto fp = fingerprint(row, Side::Target);
 								if (targetFp[fp] != 1)
 									continue;
 								if (const auto it = sourceFp.find(fp); it != sourceFp.end() && it->second.first == 1)
@@ -1498,7 +1485,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 							info["fingerprintCoverage"] = coverage;
 							if (numericPairs.empty() || coverage < FingerprintCoverageThreshold) {
 								Decide(code, "skipped", "rows could not be matched", info);
-								Log(true, std::format("[{}] {}: skipped; rows could not be matched (agreement by row id {:.3f})", m_name, code, agreement));
+								Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] {}: skipped; rows could not be matched (agreement by row id {:.3f})", m_name, code, agreement));
 								return false;
 							}
 						}
@@ -1508,37 +1495,44 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				info["rowsMatched"] = matched.size();
 				info["rows"] = base.Rows.size();
 
-				std::vector<std::pair<const RowRef*, const RowRef*>> sample;
-				{
-					std::vector<std::pair<const RowRef*, const RowRef*>> all;
-					for (const auto& [id, row] : matched)
-						all.emplace_back(&base.Rows.at(id), &row);
-					const auto step = (std::max<size_t>)(1, all.size() / SampleRowCount);
-					for (size_t i = 0; i < all.size(); i += step)
-						sample.push_back(all[i]);
-				}
-				const auto sampleColumn = [&sample](const Column& c, uint16_t fixedSize, bool target) {
-					StringColumnSample res;
-					for (const auto& [t, s] : sample) {
-						res.Values.push_back(GetString(target ? *t : *s, fixedSize, c.Offset));
-						res.Features.push_back(GetFeatures(res.Values.back()));
-						res.NonEmpty |= !res.Values.back().empty();
-					}
-					return res;
-				};
 				std::vector<StringColumnSample> tSamples, sSamples;
-				for (const auto& c : tStrings)
-					tSamples.push_back(sampleColumn(c, tFixed, true));
-				for (const auto& c : sStrings)
-					sSamples.push_back(sampleColumn(c, sFixed, false));
-				std::vector scores(tStrings.size(), std::vector(sStrings.size(), 0.0));
-				std::vector informative(tStrings.size(), std::vector<char>(sStrings.size(), 0));
+				std::vector<std::vector<double>> scores;
+				std::vector<std::vector<char>> informative;
 				const auto computeScores = [&] {
+					std::vector<std::pair<const RowRef*, const RowRef*>> sample;
+					{
+						std::vector<std::pair<const RowRef*, const RowRef*>> all;
+						all.reserve(matched.size());
+						for (const auto& [id, row] : matched)
+							all.emplace_back(&base.Rows.at(id), &row);
+						const auto step = (std::max<size_t>)(1, all.size() / SampleRowCount);
+						for (size_t i = 0; i < all.size(); i += step)
+							sample.push_back(all[i]);
+					}
+					const auto sampleColumn = [&sample](const Column& c, uint16_t fixedSize, Side side) {
+						StringColumnSample res;
+						res.Values.reserve(sample.size());
+						res.Features.reserve(sample.size());
+						for (const auto& [t, s] : sample) {
+							res.Values.push_back(GetString(side == Side::Target ? *t : *s, fixedSize, c.Offset));
+							res.Features.push_back(GetFeatures(res.Values.back()));
+							res.NonEmpty |= !res.Values.back().empty();
+						}
+						return res;
+					};
+					tSamples.reserve(tStrings.size());
+					for (const auto& c : tStrings)
+						tSamples.push_back(sampleColumn(c, tFixed, Side::Target));
+					sSamples.reserve(sStrings.size());
+					for (const auto& c : sStrings)
+						sSamples.push_back(sampleColumn(c, sFixed, Side::Source));
+					scores.assign(tStrings.size(), std::vector(sStrings.size(), 0.0));
+					informative.assign(tStrings.size(), std::vector<char>(sStrings.size(), 0));
 					for (size_t i = 0; i < tStrings.size(); ++i) {
 						for (size_t j = 0; j < sStrings.size(); ++j) {
-							const auto [score, enough] = StringScore(tSamples[i], sSamples[j]);
-							scores[i][j] = score;
-							informative[i][j] = enough;
+							const auto res = StringScore(tSamples[i], sSamples[j]);
+							scores[i][j] = res.Score;
+							informative[i][j] = res.Informative;
 						}
 					}
 				};
@@ -1552,7 +1546,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 							continue;
 						const auto index = std::stoul(key);
 						if (index >= tStrings.size()) {
-							Log(true, std::format("[{}] Override {}: no string column {} (there are {})", m_name, rule->Pattern, index, tStrings.size()));
+							Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] Override {}: no string column {} (there are {})", m_name, rule->Pattern, index, tStrings.size()));
 							continue;
 						}
 						const auto offset = tStrings[index].Offset;
@@ -1561,7 +1555,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						} else {
 							const auto sourceIndex = value.get<size_t>();
 							if (sourceIndex >= sStrings.size()) {
-								Log(true, std::format("[{}] Override {}: no source string column {} (there are {})", m_name, rule->Pattern, sourceIndex, sStrings.size()));
+								Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] Override {}: no source string column {} (there are {})", m_name, rule->Pattern, sourceIndex, sStrings.size()));
 								continue;
 							}
 							columnMap[offset] = sStrings[sourceIndex].Offset;
@@ -1573,35 +1567,32 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					return static_cast<size_t>(std::ranges::find(sStrings, offset, &Column::Offset) - sStrings.begin());
 				};
 
-				const auto offsetsOf = [](const std::vector<Column>& c) {
-					std::vector<uint16_t> v;
-					for (const auto& x : c)
-						v.push_back(x.Offset);
-					return v;
-				};
+				const auto sameOffsets = std::ranges::equal(tStrings, sStrings, {}, &Column::Offset, &Column::Offset);
 				if (overridden.size() == tStrings.size()) {
 					columnMethod = "override";
-				} else if (offsetsOf(tStrings) == offsetsOf(sStrings) || tStrings.size() == sStrings.size()) {
-					columnMethod = offsetsOf(tStrings) == offsetsOf(sStrings) ? "offset" : "offset rank";
-					computeScores();
+				} else if (sameOffsets || tStrings.size() == sStrings.size()) {
+					columnMethod = sameOffsets ? "offset" : "offset rank";
 					const auto m = tStrings.size();
 					for (size_t i = 0; i < m; ++i) {
 						if (!overridden.contains(tStrings[i].Offset))
 							columnMap[tStrings[i].Offset] = sStrings[i].Offset;
 					}
-					// Identical offsets make the mapping certain; only a mapping by rank can be shifted.
-					std::vector<std::string> contradictions;
-					for (size_t i = 0; i < m && offsetsOf(tStrings) != offsetsOf(sStrings); ++i) {
-						if (!sSamples[i].NonEmpty || !informative[i][i])
-							continue;
-						for (size_t j = 0; j < m; ++j) {
-							if (j != i && scores[i][j] > scores[i][i] + 0.15 && scores[i][j] > scores[j][j] + 0.05)
-								contradictions.push_back(std::format("{}<-{} looks like {}", i, i, j));
+					if (!sameOffsets) {
+						computeScores();
+						// Identical offsets are certain. Only a rank-based mapping can be shifted.
+						std::vector<std::string> contradictions;
+						for (size_t i = 0; i < m; ++i) {
+							if (!sSamples[i].NonEmpty || !informative[i][i])
+								continue;
+							for (size_t j = 0; j < m; ++j) {
+								if (j != i && scores[i][j] > scores[i][i] + 0.15 && scores[i][j] > scores[j][j] + 0.05)
+									contradictions.push_back(std::format("{}<-{} looks like {}", i, i, j));
+							}
 						}
-					}
-					if (!contradictions.empty()) {
-						info["contradictions"] = contradictions;
-						Log(true, std::format("[{}] {}: content contradicts the column mapping: {}", m_name, code, nlohmann::json(contradictions).dump()));
+						if (!contradictions.empty()) {
+							info["contradictions"] = contradictions;
+							Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] {}: content contradicts the column mapping: {}", m_name, code, nlohmann::json(contradictions).dump()));
+						}
 					}
 				} else if (m_options.AllowContentMatching) {
 					columnMethod = "content";
@@ -1620,7 +1611,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					}
 				} else {
 					Decide(code, "skipped", std::format("string column counts differ ({} here, {} in source)", tStrings.size(), sStrings.size()), info);
-					Log(true, std::format("[{}] {}: skipped; string column counts differ ({} vs {})", m_name, code, tStrings.size(), sStrings.size()));
+					Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] {}: skipped; string column counts differ ({} vs {})", m_name, code, tStrings.size(), sStrings.size()));
 					return false;
 				}
 				info["columnMap"] = [&] {
@@ -1633,7 +1624,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				}();
 				info["columnMapMethod"] = columnMethod;
 
-				// Step. Cells the source leaves empty but the base fills, filled from the most alike sibling column.
+				// Fill source cells that are empty when base is non-empty from the closest sibling column.
 				std::map<uint16_t, uint16_t> fillFrom;
 				if (m_options.FillPluralColumns) {
 					const auto sourceOf = [&](uint16_t offset) -> std::optional<uint16_t> {
@@ -1724,11 +1715,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						std::string stepped;
 						if (!steps[i].empty()) {
 							auto outcome = RunSteps(steps[i], text, baseText, &stepChanges);
-							if (outcome.Kind == StepOutcome::Kind::Changed) {
+							if (outcome.Kind == StepOutcome::OutcomeKind::Changed) {
 								stepped = std::move(outcome.Text);
 								text = stepped;
-							} else if (outcome.Kind == StepOutcome::Kind::Failed && stepFailures++ < 3) {
-								Log(true, std::format("[{}] {}: steps not applied to row {} string column {}: {}", m_name, code, id, i, outcome.Text));
+							} else if (outcome.Kind == StepOutcome::OutcomeKind::Failed && stepFailures++ < 3) {
+								Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] {}: steps not applied to row {} string column {}: {}", m_name, code, id, i, outcome.Text));
 							}
 						}
 						if (text != baseText)
@@ -1751,7 +1742,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					info["stepsChangedCells"] = obj;
 					if (stepFailures) {
 						info["stepFailures"] = stepFailures;
-						Log(true, std::format("[{}] {}: steps not applied to {} cell(s) in total", m_name, code, stepFailures));
+						Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] {}: steps not applied to {} cell(s) in total", m_name, code, stepFailures));
 					}
 				}
 
@@ -1765,7 +1756,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						continue;
 					if (!expected.contains(path.text())) {
 						Decide(code, "skipped", std::format("generated an unexpected page {}", path.text()), info);
-						Log(true, std::format("[{}] {}: skipped; generated an unexpected page {}", m_name, code, path.text()));
+						Log(ExcelMerger::LogSeverity::Warning, std::format("[{}] {}: skipped; generated an unexpected page {}", m_name, code, path.text()));
 						return false;
 					}
 					generated.push_back({path.text(), std::move(bytes)});
@@ -1774,7 +1765,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				for (auto& g : generated)
 					m_result.Generated.push_back(std::move(g));
 				Decide(code, "mapped", {}, info);
-				Log(false, std::format("[{}] {}: generated {} file(s); rows by {}, columns by {}, {} cell(s) replaced", m_name, code, files, rowMethod, columnMethod, replaced));
+				Log(ExcelMerger::LogSeverity::Info, std::format("[{}] {}: generated {} file(s); rows by {}, columns by {}, {} cell(s) replaced", m_name, code, files, rowMethod, columnMethod, replaced));
 				return true;
 			}
 		};
@@ -1838,13 +1829,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	std::shared_ptr<const MergedText> ExcelMerger::CollectMergedText(const xivres::sqpack::reader& target, game_language baseLanguage, const std::vector<std::shared_ptr<xivres::packed_stream>>& files) {
-		static constexpr game_language AllLanguages[]{
-			game_language::Japanese, game_language::English, game_language::German, game_language::French,
-			game_language::ChineseSimplified, game_language::ChineseTraditional, game_language::Korean, game_language::TraditionalChinese,
-		};
-		const auto lower = [](std::string s) {
-			std::ranges::transform(s, s.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; });
-			return s;
+		const auto lower = [](std::string_view s) {
+			return xivres::util::unicode::convert<std::string>(s, &xivres::util::unicode::lower);
 		};
 
 		std::map<std::string, const xivres::packed_stream*> byPath;

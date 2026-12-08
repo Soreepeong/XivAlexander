@@ -3,8 +3,7 @@
 #include "MainApp/FontReplacement/Utilities/Misc.h"
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// Reads the game's textures, each copied to memory at its first read, as each read back waits for the GPU.
-	// Must be used on the thread that calls Present, as it uses the immediate context.
+	// Caches full GPU texture readbacks on the Present thread.
 	class GameTextureReader {
 		struct TextureCopy {
 			int Width = 0;

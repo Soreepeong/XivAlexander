@@ -21,7 +21,7 @@ FontReplacement::RasterGlyph FontReplacement::RasterGlyph::Scaled(float scale, f
 		const auto rows = AreaWeights(y0, h, top, scale, Height);
 		std::vector<float> horizontal(static_cast<size_t>(w) * Height);
 		for (auto y = 0; y < Height; y++) {
-			const auto src = &Alpha[static_cast<size_t>(y) * Width];
+			const auto src = Alpha.data() + static_cast<size_t>(y) * Width;
 			for (auto x = 0; x < w; x++) {
 				auto sum = 0.f;
 				for (const auto& [i, weight] : columns[x])
@@ -93,7 +93,7 @@ FontReplacement::RasterGlyph FontReplacement::RasterGlyph::SqueezedX(float scale
 	const auto columns = AreaWeights(x0, w, static_cast<float>(Left) * scale, scale, Width);
 	RasterGlyph res{Advance, x0, Top, w, Height, std::vector<uint8_t>(static_cast<size_t>(w) * Height)};
 	for (auto y = 0; y < Height; y++) {
-		const auto src = &Alpha[static_cast<size_t>(y) * Width];
+		const auto src = Alpha.data() + static_cast<size_t>(y) * Width;
 		for (auto x = 0; x < w; x++) {
 			auto sum = 0.f;
 			for (const auto& [i, weight] : columns[x])
@@ -138,7 +138,7 @@ FontReplacement::RasterGlyph FontReplacement::RasterGlyph::Merge(std::vector<Ras
 	const auto h = bottom - top;
 	RasterGlyph res{advance, left, top, w, h, std::vector<uint8_t>(static_cast<size_t>(w) * h)};
 	for (const auto& p : pieces)
-		BlitMax(res.Alpha, w, h, p, p.Left - left, p.Top - top);
+		BlitMax(res.Alpha.data(), 1, w, h, p, p.Left - left, p.Top - top);
 	if (std::ranges::any_of(pieces, &RasterGlyph::HasLcd)) {
 		res.Lcd.resize(res.Alpha.size() * 3);
 		for (const auto& p : pieces)
@@ -147,10 +147,10 @@ FontReplacement::RasterGlyph FontReplacement::RasterGlyph::Merge(std::vector<Ras
 	return res;
 }
 
-void FontReplacement::RasterGlyph::BlitMax(std::span<uint8_t> buffer, int width, int height, const RasterGlyph& g, int x, int y) {
+void FontReplacement::RasterGlyph::BlitMax(uint8_t* buffer, size_t stride, int width, int height, const RasterGlyph& g, int x, int y) {
 	for (auto row = (std::max)(0, -y); row < g.Height && row + y < height; row++) {
 		for (auto col = (std::max)(0, -x); col < g.Width && col + x < width; col++) {
-			auto& d = buffer[static_cast<size_t>(row + y) * width + col + x];
+			auto& d = buffer[(static_cast<size_t>(row + y) * width + col + x) * stride];
 			d = (std::max)(d, g.Alpha[static_cast<size_t>(row) * g.Width + col]);
 		}
 	}
@@ -160,7 +160,7 @@ void FontReplacement::RasterGlyph::BlitMaxLcd(std::span<uint8_t> buffer, int wid
 	for (auto row = (std::max)(0, -y); row < g.Height && row + y < height; row++) {
 		for (auto col = (std::max)(0, -x); col < g.Width && col + x < width; col++) {
 			const auto from = static_cast<size_t>(row) * g.Width + col;
-			const auto d = &buffer[(static_cast<size_t>(row + y) * width + col + x) * 3];
+			const auto d = buffer.data() + (static_cast<size_t>(row + y) * width + col + x) * 3;
 			for (auto c = 0; c < 3; c++)
 				d[c] = (std::max)(d[c], g.HasLcd() ? g.Lcd[from * 3 + c] : g.Alpha[from]);
 		}

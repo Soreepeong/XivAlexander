@@ -2,7 +2,6 @@
 #include "Config.h"
 
 #include "Misc/Logger.h"
-#include "Utils/Win32/Process.h"
 #include "resource.h"
 
 XivAlexander::BaseConfigRepository::BaseConfigRepository(std::filesystem::path path, std::string parentKey)
@@ -56,18 +55,30 @@ void XivAlexander::ConfigGroup::SaveTo(nlohmann::json& data) const {
 }
 
 void XivAlexander::ConfigGroup::OnItemChange() {
-	if (m_batchDepth)
-		m_changedInBatch = true;
-	else
-		TriggerOnChange();
+	{
+		const auto lock = std::lock_guard(m_batchMtx);
+		if (m_batchDepth) {
+			m_changedInBatch = true;
+			return;
+		}
+	}
+	TriggerOnChange();
 }
 
 xivres::util::on_dtor XivAlexander::ConfigGroup::Batch() {
 	auto suppressSave = std::make_shared<xivres::util::on_dtor>(m_pBaseRepository->WithSuppressSave());
-	m_batchDepth++;
+	{
+		const auto lock = std::lock_guard(m_batchMtx);
+		m_batchDepth++;
+	}
 	return {
 		[this, suppressSave = std::move(suppressSave)] {
-			if (!--m_batchDepth && std::exchange(m_changedInBatch, false))
+			bool shouldNotify = false;
+			{
+				const auto lock = std::lock_guard(m_batchMtx);
+				shouldNotify = !--m_batchDepth && std::exchange(m_changedInBatch, false);
+			}
+			if (shouldNotify)
 				TriggerOnChange();
 			suppressSave->clear();
 		}
@@ -84,11 +95,12 @@ void XivAlexander::BaseConfigRepository::Reload(const std::filesystem::path& fro
 	m_loaded = true;
 
 	nlohmann::json totalConfig;
-	if (exists(from.empty() ? m_sConfigPath : from)) {
+	const auto& sourcePath = from.empty() ? m_sConfigPath : from;
+	if (exists(sourcePath)) {
 		try {
-			totalConfig = Utils::ParseJsonFromFile(from.empty() ? m_sConfigPath : from);
+			totalConfig = Utils::ParseJsonFromFile(sourcePath);
 			if (totalConfig.type() != nlohmann::detail::value_t::object)
-				throw std::runtime_error("Root must be an object.");  // TODO: string resource
+				throw std::runtime_error("Root must be an object.");
 		} catch (const std::exception& e) {
 			totalConfig = nlohmann::json::object();
 			m_logger->FormatDefaultLanguage<LogLevel::Warning>(LogCategory::General,
@@ -97,7 +109,7 @@ void XivAlexander::BaseConfigRepository::Reload(const std::filesystem::path& fro
 		}
 	} else {
 		totalConfig = nlohmann::json::object();
-		m_logger->FormatDefaultLanguage(LogCategory::General, IDS_LOG_NEW_CONFIG, xivres::util::unicode::convert<std::string>((from.empty() ? m_sConfigPath : from).wstring()));
+		m_logger->FormatDefaultLanguage(LogCategory::General, IDS_LOG_NEW_CONFIG, Utils::ToUtf8(sourcePath));
 	}
 
 	auto& currentConfig = m_parentKey.empty() ? totalConfig : totalConfig[FindParentKey(totalConfig)];
@@ -140,23 +152,22 @@ std::string XivAlexander::BaseConfigRepository::FindParentKey(const nlohmann::js
 
 	const auto wanted = xivres::util::unicode::convert<std::wstring>(m_parentKey);
 	for (const auto& [key, value] : totalConfig.items()) {
-		const auto candidate = xivres::util::unicode::convert<std::wstring>(key);
-		if (CompareStringOrdinal(candidate.c_str(), static_cast<int>(candidate.size()), wanted.c_str(), static_cast<int>(wanted.size()), TRUE) == CSTR_EQUAL)
+		if (Utils::EqualsI(xivres::util::unicode::convert<std::wstring>(key), wanted))
 			return key;
 	}
 	return m_parentKey;
 }
 
 xivres::util::on_dtor XivAlexander::BaseConfigRepository::WithSuppressSave() {
-	const auto _ = std::lock_guard(m_suppressSave.Mtx);
-	m_suppressSave.SupressionCounter += 1;
+	const auto lock = std::lock_guard(m_suppressSave.Mtx);
+	m_suppressSave.SuppressionCounter += 1;
 
 	return {
 		[this] {
 			{
-				const auto _ = std::lock_guard(m_suppressSave.Mtx);
-				m_suppressSave.SupressionCounter -= 1;
-				if (m_suppressSave.SupressionCounter || !m_suppressSave.PendingSave)
+				const auto innerLock = std::lock_guard(m_suppressSave.Mtx);
+				m_suppressSave.SuppressionCounter -= 1;
+				if (m_suppressSave.SuppressionCounter || !m_suppressSave.PendingSave)
 					return;
 				m_suppressSave.PendingSave = false;
 			}
@@ -167,20 +178,24 @@ xivres::util::on_dtor XivAlexander::BaseConfigRepository::WithSuppressSave() {
 }
 
 void XivAlexander::BaseConfigRepository::Save(const std::filesystem::path& to) {
-	if (m_suppressSave.SupressionCounter) {
-		m_suppressSave.PendingSave = true;
-		return;
+	{
+		const auto lock = std::lock_guard(m_suppressSave.Mtx);
+		if (m_suppressSave.SuppressionCounter) {
+			m_suppressSave.PendingSave = true;
+			return;
+		}
 	}
 
 	const auto& targetPath = to.empty() ? m_sConfigPath : to;
 	if (targetPath.empty())
 		return;
 
+	const auto ioLock = std::lock_guard(m_saveMtx);
 	nlohmann::json totalConfig;
 	try {
 		totalConfig = Utils::ParseJsonFromFile(targetPath);
 		if (totalConfig.type() != nlohmann::detail::value_t::object)
-			throw std::runtime_error("Root must be an object.");  // TODO: string resource
+			throw std::runtime_error("Root must be an object.");
 	} catch (const std::exception&) {
 		totalConfig = nlohmann::json::object();
 	}

@@ -6,7 +6,6 @@
 #include "MainApp/FontReplacement/Utilities/Matrix2x2.h"
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// Port of xivres image_fixed_size_font, drawn by FontChanger GlyphFiles; glyph IDs are codepoints.
 	class ImageFaceSource final : public BitmapFaceSource {
 		FontChanger::Structs::GlyphImagesStruct m_settings;
 		float m_gamma;

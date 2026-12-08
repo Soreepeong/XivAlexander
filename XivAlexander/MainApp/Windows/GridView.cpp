@@ -17,10 +17,14 @@ XivAlexander::Apps::MainApp::Window::GridView::GridView(HWND hParent, UINT id, s
 	, m_source(std::move(source)) {
 	const WNDCLASSEXW wcex{
 		.cbSize = sizeof(WNDCLASSEXW),
-		.lpfnWndProc = [](HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
-			if (const auto self = reinterpret_cast<GridView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)))
-				return self->ContainerProc(uMsg, wParam, lParam);
-			return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+		.lpfnWndProc = [](HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) -> LRESULT {
+			if (const auto self = reinterpret_cast<GridView*>(GetWindowLongPtrW(hWnd, GWLP_USERDATA))) {
+				const auto res = self->ContainerProc(uMsg, wParam, lParam);
+				if (uMsg == WM_NCDESTROY)
+					SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
+				return res;
+			}
+			return DefWindowProcW(hWnd, uMsg, wParam, lParam);
 		},
 		.hInstance = Dll::Module(),
 		.hCursor = LoadCursorW(nullptr, IDC_ARROW),
@@ -49,6 +53,8 @@ XivAlexander::Apps::MainApp::Window::GridView::GridView(HWND hParent, UINT id, s
 		ListView_InsertColumn(m_hList, static_cast<int>(i), &col);
 	}
 	SetWindowSubclass(m_hList, ListSubclassProc, ListSubclassId, reinterpret_cast<DWORD_PTR>(this));
+	m_buttonTheme = Theme(OpenThemeData(m_hList, L"Button"), true);
+	m_foregroundBrush = Brush(CreateSolidBrush(GetThemeColors(m_dark).GetForeground()), true);
 
 	m_hTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP,
 		CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, m_hList, nullptr, Dll::Module(), nullptr);
@@ -62,7 +68,9 @@ XivAlexander::Apps::MainApp::Window::GridView::GridView(HWND hParent, UINT id, s
 }
 
 XivAlexander::Apps::MainApp::Window::GridView::~GridView() {
+	m_alive.reset();
 	m_editor.reset();
+	m_buttonTheme.Clear();
 	if (m_hTip)
 		DestroyWindow(m_hTip);
 	if (IsWindow(m_hWnd))
@@ -70,6 +78,8 @@ XivAlexander::Apps::MainApp::Window::GridView::~GridView() {
 }
 
 void XivAlexander::Apps::MainApp::Window::GridView::Refresh() {
+	if (m_editor)
+		EndEdit(EndEditMode::Cancel);
 	const auto count = GetRowCount();
 	ListView_SetItemCountEx(m_hList, static_cast<int>(count), LVSICF_NOSCROLL | LVSICF_NOINVALIDATEALL);
 	if (count && m_row >= count)
@@ -129,7 +139,7 @@ RECT XivAlexander::Apps::MainApp::Window::GridView::GetCellRect(size_t row, size
 	RECT rc{};
 	ListView_GetSubItemRect(m_hList, static_cast<int>(row), static_cast<int>(column), column == 0 ? LVIR_LABEL : LVIR_BOUNDS, &rc);
 	if (column == 0) {
-		// LVIR_LABEL of the first column leaves out the icon space; the cell starts where the row does.
+		// Column 0's LVIR_LABEL excludes the icon area, so use the row's left edge.
 		RECT rcRow{};
 		ListView_GetItemRect(m_hList, static_cast<int>(row), &rcRow, LVIR_BOUNDS);
 		rc.left = rcRow.left;
@@ -148,25 +158,35 @@ void XivAlexander::Apps::MainApp::Window::GridView::Toggle(size_t row, size_t co
 	if (!IsEditable(row, column) || m_columns[column].Kind != CellKind::Check || !m_source.GetChecked || (!m_source.SetChecked && !m_source.SetCheckedRows))
 		return;
 
-	// If this row is one of the selected ones, they all become as this one does.
 	auto rows = m_source.MultiSelect ? GetSelectedRows() : std::vector<size_t>();
 	if (std::ranges::find(rows, row) == rows.end())
 		rows = {row};
 	std::erase_if(rows, [this, column](size_t r) { return !IsEditable(r, column); });
 	const auto checked = !m_source.GetChecked(row, column);
+	const std::weak_ptr<bool> alive = m_alive;
 	if (m_source.SetCheckedRows) {
-		m_source.SetCheckedRows(rows, column, checked);
+		const auto setCheckedRows = m_source.SetCheckedRows;
+		setCheckedRows(rows, column, checked);
 	} else {
-		for (const auto r : rows)
-			m_source.SetChecked(r, column, checked);
+		const auto setChecked = m_source.SetChecked;
+		for (const auto r : rows) {
+			setChecked(r, column, checked);
+			if (alive.expired())
+				return;
+		}
 	}
-	InvalidateRect(m_hList, nullptr, FALSE);
+	if (!alive.expired())
+		InvalidateRect(m_hList, nullptr, FALSE);
 }
 
 void XivAlexander::Apps::MainApp::Window::GridView::MoveRow(size_t from, size_t to) {
 	if (!m_source.MoveRow || from >= GetRowCount() || to > GetRowCount() || to == from || to == from + 1)
 		return;
-	m_source.MoveRow(from, to);
+	const std::weak_ptr<bool> alive = m_alive;
+	const auto moveRow = m_source.MoveRow;
+	moveRow(from, to);
+	if (alive.expired())
+		return;
 	Refresh();
 	MoveCurrent(to > from ? to - 1 : to, m_column);
 }
@@ -183,7 +203,6 @@ void XivAlexander::Apps::MainApp::Window::GridView::CommitEdit() {
 }
 
 size_t XivAlexander::Apps::MainApp::Window::GridView::GetDropTarget(POINT ptClient) const {
-	// Before the row under the point if in its upper half, else after it; last if below the rows.
 	const auto count = GetRowCount();
 	if (!count)
 		return 0;
@@ -198,7 +217,7 @@ size_t XivAlexander::Apps::MainApp::Window::GridView::GetDropTarget(POINT ptClie
 	return ptClient.y >= rcLast.bottom ? count : static_cast<size_t>(std::max(0, ListView_GetTopIndex(m_hList)));
 }
 
-void XivAlexander::Apps::MainApp::Window::GridView::EndDrag(bool drop) {
+void XivAlexander::Apps::MainApp::Window::GridView::EndDrag(EndDragMode mode) {
 	const auto from = m_dragRow;
 	const auto to = m_dropBefore;
 	m_dragRow.reset();
@@ -206,7 +225,7 @@ void XivAlexander::Apps::MainApp::Window::GridView::EndDrag(bool drop) {
 	if (GetCapture() == m_hList)
 		ReleaseCapture();
 	InvalidateRect(m_hList, nullptr, FALSE);
-	if (drop && from && to)
+	if (mode == EndDragMode::Drop && from && to)
 		MoveRow(*from, *to);
 }
 
@@ -218,7 +237,7 @@ void XivAlexander::Apps::MainApp::Window::GridView::UpdateTip(POINT ptClient) {
 		return;
 	m_tipCell = cell;
 
-	// The tool covers the cell only while its text is cut short; elsewhere it has no area, and shows nothing.
+	// Only give the tooltip a rect when the cell text overflows.
 	TTTOOLINFOW ti{.cbSize = sizeof ti, .hwnd = m_hList};
 	m_tipText.clear();
 	if (cell && m_source.GetText) {
@@ -248,8 +267,12 @@ void XivAlexander::Apps::MainApp::Window::GridView::HideTip() {
 }
 
 void XivAlexander::Apps::MainApp::Window::GridView::BeginEdit(size_t row, size_t column, std::optional<wchar_t> typed) {
-	if (m_editor)
+	if (m_editor) {
+		const std::weak_ptr<bool> alive = m_alive;
 		EndEdit(EndEditMode::ApplyOrCancel);
+		if (alive.expired())
+			return;
+	}
 	if (!IsEditable(row, column))
 		return;
 
@@ -261,7 +284,10 @@ void XivAlexander::Apps::MainApp::Window::GridView::BeginEdit(size_t row, size_t
 
 	MoveCurrent(row, column);
 	const auto rc = GetCellRect(row, column);
-	const auto text = typed ? std::wstring(1, *typed) : m_source.GetEditText ? m_source.GetEditText(row, column) : m_source.GetText(row, column);
+	const auto text = typed ? std::wstring(1, *typed)
+		: m_source.GetEditText ? m_source.GetEditText(row, column)
+		: m_source.GetText ? m_source.GetText(row, column)
+		: std::wstring();
 
 	Editor editor{.Row = row, .Column = column};
 	if (kind == CellKind::Text) {
@@ -294,7 +320,6 @@ void XivAlexander::Apps::MainApp::Window::GridView::BeginEdit(size_t row, size_t
 
 	SetFocus(editor.Input);
 	if (kind == CellKind::Text || kind == CellKind::ComboEdit) {
-		// Typing replaces the text, and goes on after what was typed; F2 and the others select it all.
 		const auto length = static_cast<int>(text.size());
 		SendMessageW(editor.Input, EM_SETSEL, typed ? length : 0, length);
 	} else {
@@ -307,34 +332,57 @@ bool XivAlexander::Apps::MainApp::Window::GridView::EndEdit(EndEditMode mode) {
 		return true;
 
 	const auto editor = *m_editor;
+	const std::weak_ptr<bool> alive = m_alive;
+	// Guard against re-entrancy from WM_KILLFOCUS during modal dialogs or DestroyWindow.
+	m_endingEdit = true;
+	const auto clearEnding = xivres::util::on_dtor([this, alive] {
+		if (!alive.expired())
+			m_endingEdit = false;
+	});
+
 	if (mode != EndEditMode::Cancel && m_source.SetText) {
-		std::wstring text;
-		if (m_columns[editor.Column].Kind == CellKind::ComboChoice) {
-			if (const auto selected = ComboBox_GetCurSel(editor.Window); selected >= 0) {
-				text.resize(static_cast<size_t>(ComboBox_GetLBTextLen(editor.Window, selected)) + 1);
-				text.resize(ComboBox_GetLBText(editor.Window, selected, text.data()));
-			} else {
-				mode = EndEditMode::Cancel;
-			}
+		if (editor.Row >= GetRowCount() || editor.Column >= m_columns.size()) {
+			mode = EndEditMode::Cancel;
 		} else {
-			text = Utils::Win32::GetWindowString(editor.Window);
-		}
-		if (mode != EndEditMode::Cancel && !m_source.SetText(editor.Row, editor.Column, text)) {
-			MessageBeep(MB_ICONWARNING);
-			if (mode == EndEditMode::Apply)
-				return false;
+			std::wstring text;
+			if (m_columns[editor.Column].Kind == CellKind::ComboChoice) {
+				if (const auto selected = ComboBox_GetCurSel(editor.Window); selected >= 0) {
+					if (const auto len = ComboBox_GetLBTextLen(editor.Window, selected); len >= 0) {
+						text.resize(static_cast<size_t>(len) + 1);
+						if (const auto copied = ComboBox_GetLBText(editor.Window, selected, text.data()); copied >= 0)
+							text.resize(static_cast<size_t>(copied));
+						else
+							mode = EndEditMode::Cancel;
+					} else {
+						mode = EndEditMode::Cancel;
+					}
+				} else {
+					mode = EndEditMode::Cancel;
+				}
+			} else {
+				text = Utils::Win32::GetWindowString(editor.Window);
+			}
+			if (mode != EndEditMode::Cancel) {
+				const auto setText = m_source.SetText;
+				const auto accepted = setText(editor.Row, editor.Column, text);
+				if (alive.expired())
+					return true;
+				if (!accepted) {
+					MessageBeep(MB_ICONWARNING);
+					if (mode == EndEditMode::Apply)
+						return false;
+				}
+			}
 		}
 	}
 
-	// Destroying the editor takes its focus, and would end it again.
-	m_endingEdit = true;
 	const auto hadFocus = GetFocus() == editor.Input || GetFocus() == editor.Window;
 	m_editor.reset();
 	DestroyWindow(editor.Window);
-	m_endingEdit = false;
 	if (hadFocus)
 		SetFocus(m_hList);
-	ListView_RedrawItems(m_hList, static_cast<int>(editor.Row), static_cast<int>(editor.Row));
+	if (editor.Row < GetRowCount())
+		ListView_RedrawItems(m_hList, static_cast<int>(editor.Row), static_cast<int>(editor.Row));
 	return true;
 }
 
@@ -349,7 +397,7 @@ LRESULT CALLBACK XivAlexander::Apps::MainApp::Window::GridView::EditorSubclassPr
 LRESULT XivAlexander::Apps::MainApp::Window::GridView::EditorProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	switch (uMsg) {
 		case WM_GETDLGCODE:
-			// The keys are the editor's, and not the dialog's: Enter, Esc, and Tab end the edit.
+			// Keep Enter, Esc, and Tab from being handled by the dialog loop.
 			return DefSubclassProc(hWnd, uMsg, wParam, lParam) | DLGC_WANTALLKEYS;
 
 		case WM_KEYDOWN:
@@ -370,7 +418,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::EditorProc(HWND hWnd, UIN
 				case VK_TAB: {
 					const auto row = m_editor->Row;
 					const auto column = m_editor->Column;
-					if (EndEdit(EndEditMode::Apply)) {
+					const std::weak_ptr<bool> alive = m_alive;
+					if (EndEdit(EndEditMode::Apply) && !alive.expired()) {
 						const auto back = GetKeyState(VK_SHIFT) < 0;
 						if (back ? column > 0 : column + 1 < m_columns.size())
 							MoveCurrent(row, back ? column - 1 : column + 1);
@@ -386,7 +435,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::EditorProc(HWND hWnd, UIN
 			break;
 
 		case WM_KILLFOCUS: {
-			// Another window of the editor's (the list of a combo box, or the box itself) keeps the edit going.
+			// Ignore focus moves within the combo box's own child windows.
 			const auto hNew = reinterpret_cast<HWND>(wParam);
 			if (m_editor && hNew != m_editor->Window && hNew != m_editor->Input && GetParent(hNew) != m_editor->Window) {
 				const auto result = DefSubclassProc(hWnd, uMsg, wParam, lParam);
@@ -406,7 +455,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::EditorProc(HWND hWnd, UIN
 LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARAM wParam, LPARAM lParam) {
 	switch (uMsg) {
 		case WM_GETDLGCODE: {
-			// The arrows and characters move and edit the current cell; Enter edits it, rather than being the dialog's.
+			// Keep arrows, typing, and Enter from the dialog loop.
 			auto code = DefSubclassProc(m_hList, uMsg, wParam, lParam) | DLGC_WANTARROWS | DLGC_WANTCHARS;
 			if (const auto msg = reinterpret_cast<const MSG*>(lParam); msg && msg->message == WM_KEYDOWN && (msg->wParam == VK_RETURN || (msg->wParam == VK_ESCAPE && m_dragRow)))
 				code |= DLGC_WANTMESSAGE;
@@ -415,8 +464,11 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 
 		case WM_KEYDOWN: {
 			CancelClickEdit();
-			if (m_source.KeyDown && m_source.KeyDown(static_cast<UINT>(wParam)))
-				return 0;
+			if (m_source.KeyDown) {
+				const auto keyDown = m_source.KeyDown;
+				if (keyDown(static_cast<UINT>(wParam)))
+					return 0;
+			}
 			const auto ctrl = GetKeyState(VK_CONTROL) < 0;
 			if (m_source.MultiSelect && ctrl && wParam == 'A') {
 				ListView_SetItemState(m_hList, -1, LVIS_SELECTED, LVIS_SELECTED);
@@ -445,10 +497,12 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 					BeginEdit(m_row, m_column);
 					return 0;
 				case VK_RETURN:
-					if (!IsEditable(m_row, m_column) && m_source.Activate && m_row < GetRowCount())
-						m_source.Activate(m_row);
-					else
+					if (!IsEditable(m_row, m_column) && m_source.Activate && m_row < GetRowCount()) {
+						const auto activate = m_source.Activate;
+						activate(m_row);
+					} else {
 						BeginEdit(m_row, m_column);
+					}
 					return 0;
 				case VK_SPACE:
 					if (m_column < m_columns.size() && m_columns[m_column].Kind == CellKind::Check) {
@@ -458,7 +512,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 					break;
 				case VK_ESCAPE:
 					if (m_dragRow) {
-						EndDrag(false);
+						EndDrag(EndDragMode::Cancel);
 						return 0;
 					}
 					break;
@@ -477,10 +531,13 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 			break;
 
 		case WM_MOUSEWHEEL: {
+			const std::weak_ptr<bool> alive = m_alive;
 			EndEdit(EndEditMode::ApplyOrCancel);
+			if (alive.expired())
+				return 0;
 			HideTip();
 
-			// Scroll the list while it can, then its parent; otherwise the list takes every wheel turn even with nothing left to scroll.
+			// Forward wheel turns to the parent once the list reaches either scroll limit.
 			SCROLLINFO si{.cbSize = sizeof si, .fMask = SIF_RANGE | SIF_PAGE | SIF_POS};
 			const auto scrollable = (GetWindowLongPtrW(m_hList, GWL_STYLE) & WS_VSCROLL) && GetScrollInfo(m_hList, SB_VERT, &si);
 			const auto up = GET_WHEEL_DELTA_WPARAM(wParam) > 0;
@@ -493,14 +550,21 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 		}
 
 		case WM_VSCROLL:
-		case WM_HSCROLL:
+		case WM_HSCROLL: {
+			const std::weak_ptr<bool> alive = m_alive;
 			EndEdit(EndEditMode::ApplyOrCancel);
+			if (alive.expired())
+				return 0;
 			HideTip();
 			break;
+		}
 
 		case WM_LBUTTONDOWN: {
 			CancelClickEdit();
+			const std::weak_ptr<bool> alive = m_alive;
 			EndEdit(EndEditMode::ApplyOrCancel);
+			if (alive.expired())
+				return 0;
 			const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 			if (const auto hit = HitTest(pt)) {
 				const auto [row, column] = *hit;
@@ -520,11 +584,11 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 					return 0;
 				}
 				const auto wasCurrent = row == m_row && column == m_column && GetFocus() == m_hList;
-				const auto result = DefSubclassProc(m_hList, uMsg, wParam, lParam);  // Selects, focuses, and may begin a drag.
+				const auto result = DefSubclassProc(m_hList, uMsg, wParam, lParam);
 				if (m_dragRow)
 					return result;
 				MoveCurrent(row, column);
-				if (column < m_columns.size() && m_columns[column].Kind == CellKind::Check) {
+				if (isCheck) {
 					Toggle(row, column);
 				} else if (wasCurrent && m_source.DoubleClick) {
 					m_clickEditCell = *hit;
@@ -534,7 +598,6 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 				}
 				return result;
 			}
-			// Not on a cell: the empty area moves the window, as the title bar would.
 			ReleaseCapture();
 			SendMessageW(GetAncestor(m_hList, GA_ROOT), WM_NCLBUTTONDOWN, HTCAPTION, 0);
 			return 0;
@@ -544,14 +607,28 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 			const POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 			CancelClickEdit();
 			if (const auto hit = HitTest(pt)) {
-				if (hit->second < m_columns.size() && m_columns[hit->second].Kind == CellKind::Check)
+				const std::weak_ptr<bool> alive = m_alive;
+				if (hit->second < m_columns.size() && m_columns[hit->second].Kind == CellKind::Check) {
 					Toggle(hit->first, hit->second);
-				else if (m_source.DoubleClick && m_source.DoubleClick(hit->first, hit->second))
-					InvalidateRect(m_hList, nullptr, FALSE);
-				else if (m_source.Activate)
-					m_source.Activate(hit->first);
-				else
+				} else if (m_source.DoubleClick) {
+					const auto doubleClick = m_source.DoubleClick;
+					if (doubleClick(hit->first, hit->second)) {
+						if (!alive.expired())
+							InvalidateRect(m_hList, nullptr, FALSE);
+					} else if (!alive.expired()) {
+						if (m_source.Activate) {
+							const auto activate = m_source.Activate;
+							activate(hit->first);
+						} else {
+							BeginEdit(hit->first, hit->second);
+						}
+					}
+				} else if (m_source.Activate) {
+					const auto activate = m_source.Activate;
+					activate(hit->first);
+				} else {
 					BeginEdit(hit->first, hit->second);
+				}
 				return 0;
 			}
 			break;
@@ -568,11 +645,13 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 
 		case WM_CONTEXTMENU:
 			if (m_source.ShowContextMenu) {
+				const std::weak_ptr<bool> alive = m_alive;
 				EndEdit(EndEditMode::ApplyOrCancel);
+				if (alive.expired())
+					return 0;
 				POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
 				std::optional<size_t> row;
 				if (pt.x == -1 && pt.y == -1) {
-					// From the keyboard: at the current cell.
 					if (m_row < GetRowCount()) {
 						row = m_row;
 						const auto rc = GetCellRect(m_row, m_column);
@@ -593,8 +672,10 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 						}
 					}
 				}
-				if (row)
-					m_source.ShowContextMenu(*row, pt);
+				if (row) {
+					const auto showContextMenu = m_source.ShowContextMenu;
+					showContextMenu(*row, pt);
+				}
 				return 0;
 			}
 			break;
@@ -626,14 +707,18 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 
 		case WM_LBUTTONUP:
 			if (m_dragRow) {
-				EndDrag(true);
+				EndDrag(EndDragMode::Drop);
 				return 0;
 			}
 			break;
 
 		case WM_CAPTURECHANGED:
 			if (m_dragRow && reinterpret_cast<HWND>(lParam) != m_hList)
-				EndDrag(false);
+				EndDrag(EndDragMode::Cancel);
+			break;
+
+		case WM_THEMECHANGED:
+			m_buttonTheme = Theme(OpenThemeData(m_hList, L"Button"), true);
 			break;
 
 		case WM_NOTIFY: {
@@ -641,7 +726,6 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 			if (nmhdr->hwndFrom == ListView_GetHeader(m_hList) && (nmhdr->code == HDN_ENDTRACKW || nmhdr->code == HDN_DIVIDERDBLCLICKW))
 				HideTip();
 
-			// The header's, in dark mode: its text in the theme's color.
 			if (m_dark && nmhdr->hwndFrom == ListView_GetHeader(m_hList) && nmhdr->code == NM_CUSTOMDRAW) {
 				const auto nmcd = reinterpret_cast<LPNMCUSTOMDRAW>(lParam);
 				if (nmcd->dwDrawStage == CDDS_PREPAINT)
@@ -667,12 +751,13 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ListProc(UINT uMsg, WPARA
 
 		case WM_SETFOCUS:
 		case WM_KILLFOCUS:
-			// The current cell is outlined while the list has the focus.
+			// Redraw the current cell's focus outline.
 			if (const auto count = GetRowCount(); m_row < count)
 				ListView_RedrawItems(m_hList, static_cast<int>(m_row), static_cast<int>(m_row));
 			break;
 
 		case WM_NCDESTROY:
+			m_buttonTheme.Clear();
 			RemoveWindowSubclass(m_hList, ListSubclassProc, ListSubclassId);
 			break;
 	}
@@ -727,7 +812,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::GridView::ContainerProc(UINT uMsg, 
 					if (nmlv->iItem >= 0 && (nmlv->uNewState & LVIS_FOCUSED) && !(nmlv->uOldState & LVIS_FOCUSED))
 						m_row = static_cast<size_t>(nmlv->iItem);
 					if (m_source.SelectionChanged && ((nmlv->uNewState ^ nmlv->uOldState) & LVIS_SELECTED) && !m_selectionChangePosted) {
-						// Once, for the unselecting and selecting of one change.
+						// Coalesce unselect and select notifications into one callback.
 						m_selectionChangePosted = true;
 						PostMessageW(m_hWnd, WmSelectionChanged, 0, 0);
 					}
@@ -770,9 +855,8 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::GridView::OnCustomDr
 					RECT rcClient;
 					GetClientRect(m_hList, &rcClient);
 					RECT rcLine{rcClient.left, y - thickness / 2, rcClient.right, y - thickness / 2 + thickness};
-					const auto hBrush = CreateSolidBrush(GetThemeColors(m_dark).GetForeground());
-					FillRect(nmcd.nmcd.hdc, &rcLine, hBrush);
-					DeleteObject(hBrush);
+					if (m_foregroundBrush)
+						FillRect(nmcd.nmcd.hdc, &rcLine, *m_foregroundBrush);
 				}
 			}
 			return CDRF_DODEFAULT;
@@ -795,13 +879,14 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::GridView::OnCustomDr
 			const auto rc = GetCellRect(row, column);
 
 			if (m_columns[column].Kind == CellKind::Check && m_source.GetChecked) {
-				if (const auto hTheme = OpenThemeData(m_hList, L"Button")) {
-					const auto checked = m_source.GetChecked(row, column);
-					const auto state = IsEditable(row, column)
+				const auto checked = m_source.GetChecked(row, column);
+				const auto editable = IsEditable(row, column);
+				if (m_buttonTheme) {
+					const auto state = editable
 						? (checked ? CBS_CHECKEDNORMAL : CBS_UNCHECKEDNORMAL)
 						: (checked ? CBS_CHECKEDDISABLED : CBS_UNCHECKEDDISABLED);
 					SIZE glyph{};
-					GetThemePartSize(hTheme, nmcd.nmcd.hdc, BP_CHECKBOX, state, nullptr, TS_DRAW, &glyph);
+					GetThemePartSize(*m_buttonTheme, nmcd.nmcd.hdc, BP_CHECKBOX, state, nullptr, TS_DRAW, &glyph);
 					RECT rcGlyph{
 						rc.left + (rc.right - rc.left - glyph.cx) / 2,
 						rc.top + (rc.bottom - rc.top - glyph.cy) / 2,
@@ -809,8 +894,18 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::GridView::OnCustomDr
 					};
 					rcGlyph.right = rcGlyph.left + glyph.cx;
 					rcGlyph.bottom = rcGlyph.top + glyph.cy;
-					DrawThemeBackground(hTheme, nmcd.nmcd.hdc, BP_CHECKBOX, state, &rcGlyph, nullptr);
-					CloseThemeData(hTheme);
+					DrawThemeBackground(*m_buttonTheme, nmcd.nmcd.hdc, BP_CHECKBOX, state, &rcGlyph, nullptr);
+				} else {
+					const auto size = std::max(13, static_cast<int>(13 * m_zoom));
+					RECT rcGlyph{
+						rc.left + (rc.right - rc.left - size) / 2,
+						rc.top + (rc.bottom - rc.top - size) / 2,
+						0, 0,
+					};
+					rcGlyph.right = rcGlyph.left + size;
+					rcGlyph.bottom = rcGlyph.top + size;
+					DrawFrameControl(nmcd.nmcd.hdc, &rcGlyph, DFC_BUTTON,
+						DFCS_BUTTONCHECK | (checked ? DFCS_CHECKED : 0) | (editable ? 0 : DFCS_INACTIVE));
 				}
 			}
 
@@ -849,8 +944,10 @@ void XivAlexander::Apps::MainApp::Window::GridView::ApplyTheme(bool dark) {
 	m_dark = dark;
 	const auto& colors = GetThemeColors(dark);
 	m_backgroundBrush = colors.CreateBackgroundBrush();
+	m_foregroundBrush = Brush(CreateSolidBrush(colors.GetForeground()), true);
 
 	ApplyDarkModeToControl(m_hList, dark);
+	m_buttonTheme = Theme(OpenThemeData(m_hList, L"Button"), true);
 	const auto hHeader = ListView_GetHeader(m_hList);
 	ApplyDarkModeToControl(hHeader, dark);
 	SetWindowTheme(hHeader, dark ? L"DarkMode_ItemsView" : nullptr, nullptr);
@@ -867,6 +964,7 @@ void XivAlexander::Apps::MainApp::Window::GridView::ApplyTheme(bool dark) {
 void XivAlexander::Apps::MainApp::Window::GridView::SetZoom(double zoom, HFONT hFont) {
 	m_zoom = zoom;
 	m_hFont = hFont;
+	m_buttonTheme = Theme(OpenThemeData(m_hList, L"Button"), true);
 	SendMessageW(m_hList, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);
 	if (m_editor)
 		SendMessageW(m_editor->Window, WM_SETFONT, reinterpret_cast<WPARAM>(hFont), TRUE);

@@ -10,7 +10,7 @@ namespace Utils::Win32 {
 
 	template<typename T>
 	class HeapAllocator {
-		template<typename U>
+		template<typename TOther>
 		friend class HeapAllocator;
 
 	public:
@@ -24,48 +24,36 @@ namespace Utils::Win32 {
 			_In_ SIZE_T dwInitialSize = 0,
 			_In_ SIZE_T dwMaximumSize = 0)
 			: m_heap(std::make_shared<Heap>(HeapCreate(flOptions, dwInitialSize, dwMaximumSize), Heap::Null,
-				"HeapCreate(0x{:X}, 0x{:X}, 0x{:}", flOptions, dwInitialSize, dwMaximumSize)) {
+				"HeapCreate(0x{:X}, 0x{:X}, 0x{:X})", flOptions, dwInitialSize, dwMaximumSize)) {
 		}
 
 		HeapAllocator(std::shared_ptr<Heap> heap = nullptr)
 			: m_heap(std::move(heap)) {
 		}
 
-		template<typename U>
-		HeapAllocator(HeapAllocator<U>&& r)
+		template<typename TOther>
+		HeapAllocator(HeapAllocator<TOther>&& r)
 			: m_heap(r.m_heap) {
-			// r.m_heap does not change per Allocator specifications.
 		}
 
-		template<typename U>
-		HeapAllocator& operator=(HeapAllocator<U>&& r) {
+		template<typename TOther>
+		HeapAllocator& operator=(HeapAllocator<TOther>&& r) {
 			m_heap = r.m_heap;
-			// r.m_heap does not change per Allocator specifications.
 			return *this;
 		}
 
-		template<typename U>
-		HeapAllocator(const HeapAllocator<U>& r)
+		template<typename TOther>
+		HeapAllocator(const HeapAllocator<TOther>& r)
 			: m_heap(r.m_heap) {
 		}
 
-		template<typename U>
-		HeapAllocator& operator=(const HeapAllocator<U>& r) {
+		template<typename TOther>
+		HeapAllocator& operator=(const HeapAllocator<TOther>& r) {
 			m_heap = r.m_heap;
 			return *this;
 		}
 
 		~HeapAllocator() = default;
-
-		[[nodiscard]] T* allocate_nothrow(std::size_t n) noexcept {
-			if (n > std::numeric_limits<std::size_t>::max() / sizeof(T))
-				return nullptr;
-
-			if (auto p = static_cast<T*>(HeapAlloc(GetCurrentAllocatorHeap(), 0, n * sizeof(T))))
-				return p;
-
-			return nullptr;
-		}
 
 		[[nodiscard]] T* allocate(std::size_t n) {
 			if (n > std::numeric_limits<std::size_t>::max() / sizeof(T))
@@ -84,19 +72,12 @@ namespace Utils::Win32 {
 		[[nodiscard]] auto GetCurrentAllocatorHeap() const {
 			if (m_heap)
 				return static_cast<HANDLE>(*m_heap);
-			if (g_hDefaultHeap)
-				return g_hDefaultHeap;
 			return GetProcessHeap();
 		}
 	};
 
-	template<typename T, typename U>
-	bool operator==(const HeapAllocator<T>& l, const HeapAllocator<U>& r) {
+	template<typename T, typename TOther>
+	bool operator==(const HeapAllocator<T>& l, const HeapAllocator<TOther>& r) {
 		return l.m_heap == r.m_heap;
-	}
-
-	template<typename T, typename U>
-	bool operator!=(const HeapAllocator<T>& l, const HeapAllocator<U>& r) {
-		return l.m_heap != r.m_heap;
 	}
 }

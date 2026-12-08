@@ -100,6 +100,6 @@ FontReplacement::RasterGlyph FontReplacement::GlyphAtlasPlacer::WithSourcePixels
 		scaled = scaled.Scaled(s.Scale, 0, 0);
 	auto res = box;
 	res.Alpha.assign(static_cast<size_t>(box.Width) * box.Height, 0);
-	RasterGlyph::BlitMax(res.Alpha, box.Width, box.Height, scaled, scaled.Left - box.Left, scaled.Top - box.Top);
+	RasterGlyph::BlitMax(res.Alpha.data(), 1, box.Width, box.Height, scaled, scaled.Left - box.Left, scaled.Top - box.Top);
 	return res;
 }

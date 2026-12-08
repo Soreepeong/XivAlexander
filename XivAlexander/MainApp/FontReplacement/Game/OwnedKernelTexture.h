@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Config/FontReplacementConfigs.h"
 #include "MainApp/FontReplacement/Utilities/Misc.h"
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
@@ -8,7 +9,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		ID3D11ResourcePtr m_resource;
 
 	public:
-		OwnedKernelTexture(int width, int height, bool format4444 = false);
+		OwnedKernelTexture(int width, int height, FontReplacementAtlasTextureFormat format = FontReplacementAtlasTextureFormat::Bgra8888);
 		OwnedKernelTexture(const OwnedKernelTexture&) = delete;
 		OwnedKernelTexture& operator=(const OwnedKernelTexture&) = delete;
 		~OwnedKernelTexture();

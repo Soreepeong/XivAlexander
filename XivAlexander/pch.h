@@ -30,7 +30,6 @@
 #include <format>
 #include <fstream>
 #include <functional>
-#include <iostream>
 #include <iterator>
 #include <limits>
 #include <locale>
@@ -93,7 +92,6 @@
 #include <windowsx.h>
 #include <winhttp.h>
 #include <WinSock2.h>
-#include <WinTrust.h>
 #include <WS2tcpip.h>
 
 // Windows API, part 3

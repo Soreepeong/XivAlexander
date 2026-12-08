@@ -16,6 +16,7 @@ struct XivAlexander::Apps::MainApp::Features::MainThreadTimingHandler::Implement
 	const std::shared_ptr<Misc::Logger> Logger;
 
 	std::deque<int64_t> LastMessagePumpCounterUs;
+	std::mutex MessagePumpGuaranteeMtx;
 	std::set<int64_t> MessagePumpGuaranteeCounterUs;
 	Utils::NumericStatisticsTracker MessagePumpIntervalTrackerUs{ 1024, 0 };
 
@@ -27,7 +28,7 @@ struct XivAlexander::Apps::MainApp::Features::MainThreadTimingHandler::Implement
 	int64_t LastOtherGameWindowCheckUs{};
 	bool OtherGameWindowExists{};
 
-	// After what the detours use, so that they go first: each waits for the calls still in its detour.
+	// Declared after detour state so destruction waits for active detour calls first.
 	std::optional<Misc::Hooks::PointerFunctionOf<Game::Resolved::MessageLoopFn>> SingleMessageLoop;
 	Misc::Hooks::ImportedFunction<BOOL, LPMSG, HWND, UINT, UINT, UINT> PeekMessageW{ "user32!PeekMessageW", "user32.dll", "PeekMessageW" };
 	Misc::Hooks::ImportedFunction<void, DWORD> Sleep{ "kernel32!Sleep", "kernel32.dll", "Sleep" };
@@ -61,12 +62,12 @@ struct XivAlexander::Apps::MainApp::Features::MainThreadTimingHandler::Implement
 				});
 		}
 
-		Cleanup += Sleep.SetHook([&](DWORD dwMilliseconds) {
+		Cleanup += Sleep.SetHook([this](DWORD dwMilliseconds) {
 			if (!ShouldSkipSleep(dwMilliseconds))
 				Sleep.bridge(dwMilliseconds);
 			});
 
-		Cleanup += SleepEx.SetHook([&](DWORD dwMilliseconds, BOOL bAlertable) -> DWORD {
+		Cleanup += SleepEx.SetHook([this](DWORD dwMilliseconds, BOOL bAlertable) -> DWORD {
 			// Note: if the user have conditional frame rate limit, then SleepEx(50) will be called.
 			if (bAlertable || !ShouldSkipSleep(dwMilliseconds))
 				return SleepEx.bridge(dwMilliseconds, bAlertable);
@@ -82,7 +83,7 @@ struct XivAlexander::Apps::MainApp::Features::MainThreadTimingHandler::Implement
 	}
 
 	bool ShouldSkipSleep(DWORD dwMilliseconds) const {
-		static uint16_t s_counter = 0;
+		static std::atomic<uint16_t> s_counter{0};
 		if (dwMilliseconds > 1)
 			return false;
 		if (!Config->Runtime.FramerateControl.UseMoreCpuTime)
@@ -123,13 +124,16 @@ struct XivAlexander::Apps::MainApp::Features::MainThreadTimingHandler::Implement
 
 		auto nowUs = Utils::QpcUs();
 
-		while (!MessagePumpGuaranteeCounterUs.empty() && *MessagePumpGuaranteeCounterUs.begin() <= nowUs)
-			MessagePumpGuaranteeCounterUs.erase(MessagePumpGuaranteeCounterUs.begin());
-
 		int64_t waitUntilCounterUs = 0;
-		if (!MessagePumpGuaranteeCounterUs.empty() && *MessagePumpGuaranteeCounterUs.begin() - nowUs <= MessagePumpIntervalTrackerUs.Latest()) {
-			waitUntilCounterUs = *MessagePumpGuaranteeCounterUs.begin();
-			MessagePumpGuaranteeCounterUs.erase(MessagePumpGuaranteeCounterUs.begin());
+		{
+			const auto lock = std::lock_guard(MessagePumpGuaranteeMtx);
+			while (!MessagePumpGuaranteeCounterUs.empty() && *MessagePumpGuaranteeCounterUs.begin() <= nowUs)
+				MessagePumpGuaranteeCounterUs.erase(MessagePumpGuaranteeCounterUs.begin());
+
+			if (!MessagePumpGuaranteeCounterUs.empty() && *MessagePumpGuaranteeCounterUs.begin() - nowUs <= MessagePumpIntervalTrackerUs.Latest()) {
+				waitUntilCounterUs = *MessagePumpGuaranteeCounterUs.begin();
+				MessagePumpGuaranteeCounterUs.erase(MessagePumpGuaranteeCounterUs.begin());
+			}
 		}
 
 		auto recordPumpInterval = false;
@@ -208,6 +212,7 @@ const Utils::NumericStatisticsTracker& XivAlexander::Apps::MainApp::Features::Ma
 }
 
 void XivAlexander::Apps::MainApp::Features::MainThreadTimingHandler::GuaranteePumpBeginCounterAt(int64_t counterUs) {
+	const auto lock = std::lock_guard(m_pImpl->MessagePumpGuaranteeMtx);
 	m_pImpl->MessagePumpGuaranteeCounterUs.insert(counterUs);
 }
 

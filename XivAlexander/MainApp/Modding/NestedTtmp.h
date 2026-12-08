@@ -22,7 +22,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return Children.has_value();
 		}
 
-		enum TraverseCallbackResult {
+		enum class TraverseCallbackResult {
 			Continue,
 			Break,
 			Delete,

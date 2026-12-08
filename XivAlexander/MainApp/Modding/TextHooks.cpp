@@ -15,7 +15,7 @@
 
 namespace XivAlexander::Apps::MainApp::Features::Modding {
 	namespace {
-		/// "_rsv_<row>_<subrow>_<language>_..." with the language field blanked; nullopt if not shaped so.
+		// Blanks the language field of an "_rsv_<row>_<subrow>_<language>_..." key.
 		std::optional<std::string> RsvKeyWithoutLanguage(std::string_view key) {
 			constexpr std::string_view Prefix = "_rsv_";
 			if (!key.starts_with(Prefix))
@@ -31,6 +31,15 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			if (end == std::string_view::npos)
 				return std::nullopt;
 			return std::format("{}{}", key.substr(0, start), key.substr(end));
+		}
+
+		bool IsValidSeString(const char8_t* ptr) {
+			try {
+				void(xivres::xivstring(reinterpret_cast<const char*>(ptr)).parsed());
+				return true;
+			} catch (...) {
+				return false;
+			}
 		}
 	}
 
@@ -53,14 +62,13 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			: Config(Config::Acquire())
 			, Logger(Misc::Logger::Acquire()) {
 
-			// Never fails as a whole: the getter is optional, and there may be no resolvers.
 			Game::Resolved::TextHooksFunctions functions;
 			if (Game::Resolved::TextHooks.Resolve(functions) != Game::Signatures::ResolveError::Ok)
-				functions = {};
+				return;
 
 			if (functions.CutSceneLanguageGetter) {
 				CutSceneLanguageGetter.emplace("FFXIV::GetCutSceneLanguage", *functions.CutSceneLanguageGetter);
-				// The game's language index is game_language - 1; other voice languages have no lip sync, so the game's own stays.
+				// The game's language index is game_language - 1. Languages without lip sync keep the game's own.
 				Cleanup += CutSceneLanguageGetter->SetHook([this](void* p) -> int {
 					using Languages = RuntimeConfigRepository::ModdingGroup::LanguagesGroup;
 					if (const auto language = Config->Runtime.Modding.Languages.VoiceResourceOverride.Value();
@@ -116,25 +124,17 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 					Logger->Format<LogLevel::Warning>(LogCategory::GameResourceOverrider, "Attempt failed, just returning +2");
 					s = s + 2;
-					static const auto SeStringTester = [](const char8_t* ptr) {
-						try {
-							void(xivres::xivstring(reinterpret_cast<const char*>(ptr)).parsed());
-							return true;
-						} catch (...) {
-							return false;
-						}
-					};
 
 				done:
 					if (error) {
 						auto pass = false;
 						__try {
-							pass = SeStringTester(s);
+							pass = IsValidSeString(s);
 						} __except (EXCEPTION_EXECUTE_HANDLER) {
 						}
 
 						if (pass)
-							Logger->Format<LogLevel::Warning>(LogCategory::GameResourceOverrider, "Rolling with {}", (char*)s);
+							Logger->Format<LogLevel::Warning>(LogCategory::GameResourceOverrider, "Rolling with {}", reinterpret_cast<const char*>(s));
 						else {
 							s = u8"<error>";
 							Logger->Format<LogLevel::Warning>(LogCategory::GameResourceOverrider, "Could not resolve text; displaying <error>");
@@ -145,7 +145,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		}
 
-		/// The text received for the same cell in another language, which is closer than nothing; empty if none.
+		// Falls back to text received for the same cell in another language.
 		const char* ResolveInOtherLanguage(const std::string& general, const char* key) {
 			std::string received;
 			{

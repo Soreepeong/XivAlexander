@@ -14,7 +14,7 @@ using namespace xivres::network;
 struct XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::Implementation {
 	static constexpr int64_t AutoAttackDelayUs = 100000;
 
-
+	mutable std::mutex CooldownGroupsMtx;
 	std::map<uint32_t, CooldownGroup> LastCooldownGroup;
 
 	class SingleConnectionHandler {
@@ -50,7 +50,14 @@ struct XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::Implementati
 			const auto& gameConfig = Config->Game;
 			const auto& runtimeConfig = Config->Runtime;
 
-			Impl.LastCooldownGroup.clear();
+			{
+				const auto lock = std::lock_guard(Impl.CooldownGroupsMtx);
+				for (auto& group : Impl.LastCooldownGroup | std::views::values) {
+					group.TimestampUs = 0;
+					group.DurationUs = UINT64_MAX;
+					group.DriftTrackerUs.Clear();
+				}
+			}
 
 			conn.AddOutgoingFFXIVMessageHandler(this, [&](auto pMessage) {
 				if (pMessage->Type == message_type::Ipc && pMessage->Data.Ipc.Type == ipc_type::InterestedType) {
@@ -211,38 +218,43 @@ struct XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::Implementati
 							auto& actorControlSelf = pMessage->Data.Ipc.Data.S2C_ActorControlSelf;
 
 							if (actorControlSelf.Category == S2C_ActorControlSelfCategory::Cooldown) {
-								// Received cooldown information; try to make the game accept input and process stuff as soon as cooldown expires
+								// Received cooldown information. Try to make the game accept input and process as soon as cooldown expires.
 								const auto& cooldown = actorControlSelf.Cooldown;
-								auto& group = Impl.LastCooldownGroup[cooldown.CooldownGroupId];
 								auto newDriftItem = false;
-								group.Id = cooldown.CooldownGroupId;
+								CooldownGroup* groupPtr = nullptr;
+								{
+									const auto lock = std::lock_guard(Impl.CooldownGroupsMtx);
+									auto& group = Impl.LastCooldownGroup[cooldown.CooldownGroupId];
+									groupPtr = &group;
+									group.Id = cooldown.CooldownGroupId;
 
-								if (!PendingActions.empty() && PendingActions.front().ActionId == cooldown.ActionId) {
-									if (group.DurationUs != UINT64_MAX && group.TimestampUs && PendingActions.front().RequestUs - group.TimestampUs > 0 && PendingActions.front().RequestUs - group.TimestampUs < group.DurationUs * 2) {
-										group.DriftTrackerUs.AddValue(PendingActions.front().RequestUs - group.TimestampUs - group.DurationUs);
-										newDriftItem = true;
-									}
-									group.TimestampUs = PendingActions.front().RequestUs;
+									if (!PendingActions.empty() && PendingActions.front().ActionId == cooldown.ActionId) {
+										if (group.DurationUs != UINT64_MAX && group.TimestampUs && PendingActions.front().RequestUs - group.TimestampUs > 0 && PendingActions.front().RequestUs - group.TimestampUs < group.DurationUs * 2) {
+											group.DriftTrackerUs.AddValue(PendingActions.front().RequestUs - group.TimestampUs - group.DurationUs);
+											newDriftItem = true;
+										}
+										group.TimestampUs = PendingActions.front().RequestUs;
 
-									if (Config->Runtime.FramerateControl.SynchronizeProcessing) {
-										if (group.Id != CooldownGroup::Id_Gcd || !(Config->Runtime.FramerateControl.Lock.Automatic || Config->Runtime.FramerateControl.Lock.Interval)) {
-											if (const auto handler = Impl.App.GetMainThreadTimingHelper())
-												handler->GuaranteePumpBeginCounterAt(PendingActions.front().RequestUs + cooldown.DurationUs());
+										if (Config->Runtime.FramerateControl.SynchronizeProcessing) {
+											if (group.Id != CooldownGroup::Id_Gcd || !(Config->Runtime.FramerateControl.Lock.Automatic || Config->Runtime.FramerateControl.Lock.Interval)) {
+												if (const auto handler = Impl.App.GetMainThreadTimingHelper())
+													handler->GuaranteePumpBeginCounterAt(PendingActions.front().RequestUs + cooldown.DurationUs());
+											}
+										}
+
+										if (runtimeConfig.NetworkTiming.UseHighLatencyMitigationLogging) {
+											Impl.Logger->Format(
+												LogCategory::NetworkTimingHandler,
+												"{:x}: S2C_ActorControlSelf/Cooldown: actionId={:04x} group={:04x} duration={:.02f}s",
+												conn.Socket(),
+												cooldown.ActionId, cooldown.CooldownGroupId,
+												cooldown.DurationF());
 										}
 									}
 
-									if (runtimeConfig.NetworkTiming.UseHighLatencyMitigationLogging) {
-										Impl.Logger->Format(
-											LogCategory::NetworkTimingHandler,
-											"{:x}: S2C_ActorControlSelf/Cooldown: actionId={:04x} group={:04x} duration={:.02f}s",
-											conn.Socket(),
-											cooldown.ActionId, cooldown.CooldownGroupId,
-											cooldown.DurationF());
-									}
+									group.DurationUs = cooldown.DurationUs();
 								}
-
-								group.DurationUs = cooldown.DurationUs();
-								Impl.CallOnCooldownGroupUpdateListener(group.Id, newDriftItem);
+								Impl.CallOnCooldownGroupUpdateListener(*groupPtr, newDriftItem);
 
 							} else if (actorControlSelf.Category == S2C_ActorControlSelfCategory::ActionRejected) {
 								// Oldest action request has been rejected from server.
@@ -428,9 +440,8 @@ struct XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::Implementati
 		Handlers.clear();
 	}
 
-	void CallOnCooldownGroupUpdateListener(uint32_t groupId, bool newDriftItem) const {
-		if (const auto it = LastCooldownGroup.find(groupId); it != LastCooldownGroup.end())
-			This.OnCooldownGroupUpdateListener(it->second, newDriftItem);
+	void CallOnCooldownGroupUpdateListener(const CooldownGroup& group, bool newDriftItem) const {
+		This.OnCooldownGroupUpdateListener(group, newDriftItem);
 	}
 
 	void CallOnActionRequestListener(const ipcs::C2S_ActionRequest& req) const {
@@ -445,5 +456,8 @@ XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::NetworkTimingHandle
 XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::~NetworkTimingHandler() = default;
 
 const XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::CooldownGroup& XivAlexander::Apps::MainApp::Features::NetworkTimingHandler::GetCooldownGroup(uint32_t groupId) const {
-	return m_pImpl->LastCooldownGroup[groupId];
+	static const CooldownGroup Empty{};
+	const auto lock = std::lock_guard(m_pImpl->CooldownGroupsMtx);
+	const auto it = m_pImpl->LastCooldownGroup.find(groupId);
+	return it == m_pImpl->LastCooldownGroup.end() ? Empty : it->second;
 }

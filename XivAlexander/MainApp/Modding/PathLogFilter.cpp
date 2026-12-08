@@ -9,8 +9,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 	PathLogFilter::~PathLogFilter() = default;
 
-	bool PathLogFilter::ShouldLog(const std::string& path, bool replaced, size_t site, const std::string& key) {
-		return Wants(path, replaced) && IsFresh(site, key);
+	bool PathLogFilter::ShouldLog(const std::string& path, bool replaced, size_t site) {
+		return Wants(path, replaced) && IsFresh(site, path);
 	}
 
 	bool PathLogFilter::Wants(const std::string& path, bool replaced) const {

@@ -131,10 +131,9 @@ FontReplacement::ResetScope FontReplacement::FontReplacer::SetSubpixel(SubpixelO
 }
 
 FontReplacement::ResetScope FontReplacement::FontReplacer::SetVerticalSubpixel(FontReplacementVerticalSubpixelRenderer value) {
-	const auto withFreeType = value == FontReplacementVerticalSubpixelRenderer::FreeType;
-	if (withFreeType == m_services->DirectWrite().VerticalWithFreeType())
+	if (value == m_services->DirectWrite().VerticalSubpixelRenderer())
 		return ResetScope::None;
-	m_services->DirectWrite().SetVerticalWithFreeType(withFreeType);
+	m_services->DirectWrite().SetVerticalSubpixelRenderer(value);
 	return IsVertical(m_services->GetSubpixelOrder()) ? ResetScope::Glyphs : ResetScope::None;
 }
 
@@ -144,10 +143,8 @@ void FontReplacement::FontReplacer::Reset(ResetScope scope, std::unique_ptr<Load
 	if (!Includes(scope, ResetScope::Glyphs))
 		return;
 
-	// Nothing of ours refers to the glyphs anymore, and they are freed once the game is done with them.
 	m_layout->Clear();
 	if (Includes(scope, ResetScope::SizedFonts)) {
-		// The game's textures may have gone too.
 		m_placer->ClearAll();
 		m_sized->Clear();
 		m_sized->Fonts().ForgetGameFonts();
@@ -156,7 +153,6 @@ void FontReplacement::FontReplacer::Reset(ResetScope scope, std::unique_ptr<Load
 		m_sized->ReleaseAllGlyphs();
 	}
 
-	// Copies refer to the old atlases' pages until marked stale below.
 	if (Includes(scope, ResetScope::Atlases))
 		m_atlases->Dispose();
 	else

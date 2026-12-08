@@ -9,7 +9,7 @@ namespace XivAlexander::Misc::Hooks {
 
 	using namespace XivAlexander::Game::Signatures;
 
-	/// One write, so other threads see the old or the new value; throws, leaving memory untouched, if the protection can't be changed.
+	// Writes a single value atomically after changing page protection. Throws without modifying memory if protection fails.
 	template<typename T> requires std::is_trivially_copyable_v<T> && (sizeof(T) <= sizeof(uint64_t))
 	void WriteAtomically(void* address, T value, DWORD writableProtect = PAGE_EXECUTE_READWRITE) {
 		const auto& process = Utils::Win32::Process::Current();
@@ -38,7 +38,6 @@ namespace XivAlexander::Misc::Hooks {
 	private:
 		static std::vector<char, Utils::Win32::HeapAllocator<char>> CreateThunkBody(void* this_, void* templateMethod, std::optional<size_t>& functionTable);
 
-		// Where in the thunk its function table entry is, if it has one.
 		std::optional<size_t> m_functionTable;
 		const std::vector<char, Utils::Win32::HeapAllocator<char>> m_impl;
 
@@ -52,23 +51,23 @@ namespace XivAlexander::Misc::Hooks {
 		Binder& operator=(const Binder&) = delete;
 		~Binder();
 
-		template<typename F = void*>
-		[[nodiscard]] F GetBinder() const {
-			return reinterpret_cast<F>(const_cast<void*>(reinterpret_cast<const void*>(&m_impl[0])));
+		template<typename TFunc = void*>
+		[[nodiscard]] TFunc GetBinder() const {
+			return reinterpret_cast<TFunc>(const_cast<void*>(reinterpret_cast<const void*>(m_impl.data())));
 		}
 	};
 
-	// __stdcall only matters to the x86 build, which hooks Win32 API functions alone.
-	template<typename R, typename ...Args>
-	class Function : public Signature<R(__stdcall*)(Args...)> {
+	// Calling convention applies only to x86 Win32 API hooks.
+	template<typename TRet, typename ...TArgs>
+	class Function : public Signature<TRet(__stdcall*)(TArgs...)> {
 	protected:
-		typedef R(__stdcall* FunctionType)(Args...);
+		typedef TRet(__stdcall* FunctionType)(TArgs...);
 
 		FunctionType m_bridge = nullptr;
 		std::function<std::remove_pointer_t<FunctionType>> m_detour = nullptr;
 
-		static R __stdcall DetouredGatewayTemplateFunction(Args...args) {
-			const volatile auto target = reinterpret_cast<Function<R, Args...>*>(Binder::DummyAddress);
+		static TRet __stdcall DetouredGatewayTemplateFunction(TArgs...args) {
+			const volatile auto target = reinterpret_cast<Function<TRet, TArgs...>*>(Binder::DummyAddress);
 			return target->DetouredGateway(args...);
 		}
 
@@ -82,18 +81,17 @@ namespace XivAlexander::Misc::Hooks {
 			if (m_detour)
 				std::abort();
 
-			// If something is still using the bridge, wait for that to finish
 			while (m_hookCounter)
 				Sleep(1);
 
 			*m_destructed = true;
 		}
 
-		virtual R bridge(Args ...args) {
-			return m_bridge(std::forward<Args&>(args)...);
+		virtual TRet bridge(TArgs ...args) {
+			return m_bridge(std::forward<TArgs&>(args)...);
 		}
 
-		virtual R operator()(Args...args) const = 0;
+		virtual TRet operator()(TArgs...args) const = 0;
 
 		[[nodiscard]] virtual bool IsDisableable() const {
 			return true;
@@ -131,26 +129,26 @@ namespace XivAlexander::Misc::Hooks {
 			} };
 		}
 
-		// Keep it virtual; need to deref from template function accepting instance of this class which is a template class
-		virtual R DetouredGateway(Args...args) {
+		// Kept virtual so the copied thunk dispatches to the derived class.
+		virtual TRet DetouredGateway(TArgs...args) {
 			const auto _hookCounterRelease = AcquireHookCounter();
 			if (m_detour)
-				return m_detour(std::forward<Args&>(args)...);
+				return m_detour(std::forward<TArgs&>(args)...);
 			else
-				return bridge(std::forward<Args&>(args)...);
+				return bridge(std::forward<TArgs&>(args)...);
 		}
 
 		virtual void HookEnable() = 0;
 		virtual void HookDisable() = 0;
 	};
 
-	template<typename R, typename ...Args>
-	class PointerFunction : public Function<R, Args...> {
-		using Function<R, Args...>::FunctionType;
+	template<typename TRet, typename ...TArgs>
+	class PointerFunction : public Function<TRet, TArgs...> {
+		using Function<TRet, TArgs...>::FunctionType;
 
 	public:
 		PointerFunction(const char* szName, FunctionType pAddress)
-			: Function<R, Args...>(szName, pAddress) {
+			: Function<TRet, TArgs...>(szName, pAddress) {
 			void* bridge;
 			const auto res = MH_CreateHook(this->m_pAddress, this->m_binder.GetBinder(), &bridge);
 			if (res != MH_OK)
@@ -159,15 +157,15 @@ namespace XivAlexander::Misc::Hooks {
 		}
 
 		~PointerFunction() override {
-			// So the function can be hooked again; the trampoline goes with it, so wait for the calls still in it first.
+			// Drain in-flight calls before removing the MinHook trampoline.
 			MH_DisableHook(this->m_pAddress);
 			while (this->m_hookCounter)
 				Sleep(1);
 			MH_RemoveHook(this->m_pAddress);
 		}
 
-		R operator()(Args...args) const override {
-			return this->m_pAddress(std::forward<Args&>(args)...);
+		TRet operator()(TArgs...args) const override {
+			return this->m_pAddress(std::forward<TArgs&>(args)...);
 		}
 
 	protected:
@@ -183,25 +181,23 @@ namespace XivAlexander::Misc::Hooks {
 	template<typename TFunctionPointer>
 	struct PointerFunctionOfImpl;
 
-	template<typename R, typename ...Args>
-	struct PointerFunctionOfImpl<R(*)(Args...)> {
-		using Type = PointerFunction<R, Args...>;
+	template<typename TRet, typename ...TArgs>
+	struct PointerFunctionOfImpl<TRet(*)(TArgs...)> {
+		using Type = PointerFunction<TRet, TArgs...>;
 	};
 
-	/// Spares spelling out the signature again, e.g. PointerFunctionOf<decltype(Game::SoundVoiceFunctions::Submit)>.
 	template<typename TFunctionPointer>
 	using PointerFunctionOf = typename PointerFunctionOfImpl<std::remove_cvref_t<TFunctionPointer>>::Type;
 
-	/// Redirects one call rel32 through a jump stub within its reach; the displacement is swapped with one locked store, so threads call either target.
+	// Redirects a single call rel32 through a reachable jump stub via an atomic displacement swap.
 	class CallSitePatch {
 		uint8_t* const m_call;
 		const int32_t m_original;
 		int32_t m_redirected{};
-		uint8_t* m_stub{};  // jmp [rip+2]; int3 x2; the destination, 8 byte aligned
-		const bool m_split;  // the displacement spans two cache lines, so it's written with other threads suspended
+		uint8_t* m_stub{};
+		const bool m_split;
 
 	public:
-		/// Throws if it isn't a call rel32.
 		[[nodiscard]] static void* TargetOf(const void* callInstruction);
 
 		CallSitePatch(void* callInstruction, void* destination);
@@ -211,13 +207,13 @@ namespace XivAlexander::Misc::Hooks {
 
 		[[nodiscard]] bool IsRedirected() const;
 
-		/// Nobody patched it over this: it goes to the destination or the original target.
+		// True if the call target still points to the original target or our stub.
 		[[nodiscard]] bool IsRestorable() const;
 
-		/// Unless something else changed it since it was looked at; returns whether it did.
+		// Redirects the call unless modified externally, returning true on success.
 		bool Redirect();
 
-		/// If something else redirected it over this, it may chain to the stub, which is then pointed at the original target and kept.
+		// Restores the call, or retargets and leaks the stub if chained by an external patch.
 		void Restore();
 
 	private:
@@ -226,36 +222,42 @@ namespace XivAlexander::Misc::Hooks {
 		void SetStubDestination(const void* destination);
 	};
 
-	/// Hooks only the call rel32 at callInstruction (the bridge calls its previous target); other callers and inline hooks by other tools are untouched.
-	template<typename R, typename ...Args>
-	class CallSiteFunction : public Function<R, Args...> {
-		using Function<R, Args...>::FunctionType;
+	// Hooks a single call rel32 site without disturbing other callers or inline hooks.
+	template<typename TRet, typename ...TArgs>
+	class CallSiteFunction : public Function<TRet, TArgs...> {
+		using Function<TRet, TArgs...>::FunctionType;
 
 		CallSitePatch m_patch;
 
 	public:
 		CallSiteFunction(const char* szName, void* callInstruction)
-			: Function<R, Args...>(szName, reinterpret_cast<FunctionType>(CallSitePatch::TargetOf(callInstruction)))
+			: Function<TRet, TArgs...>(szName, reinterpret_cast<FunctionType>(CallSitePatch::TargetOf(callInstruction)))
 			, m_patch(callInstruction, this->m_binder.GetBinder()) {
 			this->m_bridge = this->m_pAddress;
 		}
 
-		R operator()(Args...args) const override {
-			return this->m_pAddress(std::forward<Args&>(args)...);
+		~CallSiteFunction() override {
+			m_patch.Restore();
+			while (this->m_hookCounter)
+				Sleep(1);
+		}
+
+		TRet operator()(TArgs...args) const override {
+			return this->m_pAddress(std::forward<TArgs&>(args)...);
 		}
 
 		[[nodiscard]] bool IsDisableable() const final {
 			return m_patch.IsRestorable();
 		}
 
-		/// Whether the call goes to the detour; after SetHook, false if something else changed the call in between.
 		[[nodiscard]] bool IsEnabled() const {
 			return m_patch.IsRedirected();
 		}
 
 	protected:
 		void HookEnable() final {
-			m_patch.Redirect();
+			if (!m_patch.Redirect())
+				throw std::runtime_error(std::format("Failed to redirect call site for {}", this->m_sName));
 		}
 
 		void HookDisable() final {
@@ -263,36 +265,44 @@ namespace XivAlexander::Misc::Hooks {
 		}
 	};
 
-	template<typename R, typename ...Args>
-	class ImportedFunction : public Function<R, Args...> {
-		using Function<R, Args...>::FunctionType;
+	template<typename TRet, typename ...TArgs>
+	class ImportedFunction : public Function<TRet, TArgs...> {
+		using Function<TRet, TArgs...>::FunctionType;
 
 	public:
 		ImportedFunction(const char* szName, const char* szDllName, const char* szFunctionName, uint32_t hintOrOrdinal = 0, HMODULE hModule = nullptr)
-			: Function<R, Args...>(szName, reinterpret_cast<FunctionType>(Utils::Win32::Process::Current().FindImportedFunction(hModule ? hModule : GetModuleHandleW(nullptr), szDllName, szFunctionName, hintOrOrdinal).first)) {
+			: Function<TRet, TArgs...>(szName, reinterpret_cast<FunctionType>(Utils::Win32::Process::Current().FindImportedFunction(hModule ? hModule : GetModuleHandleW(nullptr), szDllName, szFunctionName, hintOrOrdinal).first)) {
 			if (this->m_pAddress)
 				this->m_bridge = static_cast<FunctionType>(*reinterpret_cast<void**>(this->m_pAddress));
 		}
 
 		[[nodiscard]] bool IsDisableable() const final {
+			if (!this->m_pAddress)
+				return true;
 			return *reinterpret_cast<void**>(this->m_pAddress) == this->m_binder.GetBinder()
 				|| *reinterpret_cast<void**>(this->m_pAddress) == this->m_bridge;
 		}
 
-		R operator()(Args...args) const override {
-			return (*reinterpret_cast<FunctionType*>(this->m_pAddress))(std::forward<Args&>(args)...);
+		TRet operator()(TArgs...args) const override {
+			if (!this->m_pAddress)
+				throw std::runtime_error(std::format("Imported function {} not resolved", this->m_sName));
+			return (*reinterpret_cast<FunctionType*>(this->m_pAddress))(std::forward<TArgs&>(args)...);
 		}
 
 	protected:
 		void HookEnable() final {
+			if (!this->m_pAddress)
+				throw std::runtime_error(std::format("Imported function {} not resolved", this->m_sName));
 			WriteAtomically(reinterpret_cast<void*>(this->m_pAddress), this->m_binder.template GetBinder<void*>());
 		}
 
 		void HookDisable() final {
+			if (!this->m_pAddress)
+				return;
 			try {
 				WriteAtomically(reinterpret_cast<void*>(this->m_pAddress), reinterpret_cast<void*>(this->m_bridge));
 			} catch (...) {
-				// Runs from a destructor; the slot stays hooked if it cannot be made writable.
+				// Leave hooked if IAT cannot be made writable during teardown.
 			}
 		}
 	};

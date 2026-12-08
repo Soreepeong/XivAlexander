@@ -22,18 +22,16 @@ void XivAlexander::to_json(nlohmann::json& j, const Language& value) {
 }
 
 void XivAlexander::from_json(const nlohmann::json& it, Language& value) {
-	auto newValueString = xivres::util::unicode::convert<std::wstring>(it.get<std::string>());
-	CharLowerW(&newValueString[0]);
-
 	value = Language::SystemDefault;
-	if (newValueString.empty())
+	if (!it.is_string())
 		return;
 
-	if (newValueString.substr(0, std::min<size_t>(7, newValueString.size())) == L"english")
+	const auto s = it.get<std::string>();
+	if (Utils::StartsWithI(s, "english"))
 		value = Language::English;
-	else if (newValueString.substr(0, std::min<size_t>(6, newValueString.size())) == L"korean")
+	else if (Utils::StartsWithI(s, "korean"))
 		value = Language::Korean;
-	else if (newValueString.substr(0, std::min<size_t>(8, newValueString.size())) == L"japanese")
+	else if (Utils::StartsWithI(s, "japanese"))
 		value = Language::Japanese;
 }
 
@@ -52,14 +50,15 @@ void XivAlexander::to_json(nlohmann::json& j, const ThemeMode& value) {
 }
 
 void XivAlexander::from_json(const nlohmann::json& it, ThemeMode& value) {
-	auto s = xivres::util::unicode::convert<std::wstring>(it.get<std::string>());
-	CharLowerW(&s[0]);
-	if (s.substr(0, 5) == L"light")
+	value = ThemeMode::System;
+	if (!it.is_string())
+		return;
+
+	const auto s = it.get<std::string>();
+	if (Utils::StartsWithI(s, "light"))
 		value = ThemeMode::Light;
-	else if (s.substr(0, 4) == L"dark")
+	else if (Utils::StartsWithI(s, "dark"))
 		value = ThemeMode::Dark;
-	else
-		value = ThemeMode::System;
 }
 
 void XivAlexander::to_json(nlohmann::json& j, const HighLatencyMitigationMode& value) {
@@ -79,18 +78,16 @@ void XivAlexander::to_json(nlohmann::json& j, const HighLatencyMitigationMode& v
 }
 
 void XivAlexander::from_json(const nlohmann::json& it, HighLatencyMitigationMode& value) {
-	auto newValueString = xivres::util::unicode::convert<std::wstring>(it.get<std::string>());
-	CharLowerW(&newValueString[0]);
-
 	value = HighLatencyMitigationMode::SimulateNormalizedRttAndLatency;
-	if (newValueString.empty())
+	if (!it.is_string())
 		return;
 
-	if (newValueString.substr(0, std::min<size_t>(31, newValueString.size())) == L"subtractnormalizedrttandlatency")
+	const auto s = it.get<std::string>();
+	if (Utils::StartsWithI(s, "simulatenormalizedrttandlatency") || Utils::StartsWithI(s, "subtractnormalizedrttandlatency"))
 		value = HighLatencyMitigationMode::SimulateNormalizedRttAndLatency;
-	else if (newValueString.substr(0, std::min<size_t>(11, newValueString.size())) == L"simulatertt")
+	else if (Utils::StartsWithI(s, "simulatertt"))
 		value = HighLatencyMitigationMode::SimulateRtt;
-	else if (newValueString.substr(0, std::min<size_t>(16, newValueString.size())) == L"subtractlatency")
+	else if (Utils::StartsWithI(s, "subtractlatency"))
 		value = HighLatencyMitigationMode::SubtractLatency;
 }
 

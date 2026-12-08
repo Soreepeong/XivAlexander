@@ -1,10 +1,6 @@
 #include "pch.h"
 #include "ChoicesProfile.h"
 
-bool XivAlexander::ChoicesProfile::operator==(const ChoicesProfile& r) const {
-	return Name == r.Name && FileName == r.FileName && Active == r.Active;
-}
-
 void XivAlexander::to_json(nlohmann::json& j, const ChoicesProfile& v) {
 	j = nlohmann::json::object({
 		{"name", v.Name},

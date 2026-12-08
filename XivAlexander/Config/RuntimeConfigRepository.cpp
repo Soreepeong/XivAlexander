@@ -1,13 +1,12 @@
 #include "pch.h"
 #include "Config.h"
 
-#include "Utils/Win32/Process.h"
+#include "Misc/GameInstallationDetector.h"
+#include "Misc/Logger.h"
+#include "Utils/Win32.h"
 #include "Utils/Win32/Resource.h"
 #include "resource.h"
 #include "XivAlexander.h"
-
-#include "Misc/GameInstallationDetector.h"
-#include "Misc/Logger.h"
 
 namespace {
 	const std::map<XivAlexander::Language, WORD> LanguageIdMap{
@@ -150,7 +149,7 @@ void XivAlexander::RuntimeConfigRepository::Migrate(nlohmann::json& config) cons
 			if (const auto it = config.find(from); it != config.end() && it->is_array()) {
 				auto value = nlohmann::json::array();
 				for (const auto& dir : defaults)
-					value.emplace_back(xivres::util::unicode::convert<std::string>(dir.Path.wstring()));
+					value.emplace_back(Utils::ToUtf8(dir.Path));
 				for (auto& dir : *it)
 					value.emplace_back(std::move(dir));
 				*it = std::move(value);
@@ -222,12 +221,12 @@ void XivAlexander::RuntimeConfigRepository::AllowCurrentGameVersion() {
 }
 
 bool XivAlexander::RuntimeConfigRepository::IsVersionSensitiveFeaturesDecided() const {
-	return m_versionSensitiveFeaturesAllowedTemporarily != -1 || IsCurrentGameVersionAllowed();
+	return m_versionSensitiveFeaturesAllowedTemporarily.load() != TemporaryVersionSensitivePolicy::Unspecified || IsCurrentGameVersionAllowed();
 }
 
 bool XivAlexander::RuntimeConfigRepository::AreVersionSensitiveFeaturesAllowed(LogCategory logCategory, const std::string& featureName) const {
 	const auto temporary = m_versionSensitiveFeaturesAllowedTemporarily.load();
-	if (temporary == -1 ? IsCurrentGameVersionAllowed() : temporary != 0)
+	if (temporary == TemporaryVersionSensitivePolicy::Unspecified ? IsCurrentGameVersionAllowed() : temporary == TemporaryVersionSensitivePolicy::Allowed)
 		return true;
 
 	Misc::Logger::Acquire()->Format<LogLevel::Warning>(logCategory, "{} is disabled on this game version.", featureName);
@@ -237,7 +236,7 @@ bool XivAlexander::RuntimeConfigRepository::AreVersionSensitiveFeaturesAllowed(L
 void XivAlexander::RuntimeConfigRepository::DecideVersionSensitiveFeatures(VersionSensitiveFeaturesDecision decision) {
 	switch (decision) {
 		case VersionSensitiveFeaturesDecision::Keep:
-			m_versionSensitiveFeaturesAllowedTemporarily = -1;
+			m_versionSensitiveFeaturesAllowedTemporarily = TemporaryVersionSensitivePolicy::Unspecified;
 			if (IsCurrentGameVersionAllowed())
 				OnVersionSensitiveFeaturesAllowedChange();
 			else
@@ -245,12 +244,12 @@ void XivAlexander::RuntimeConfigRepository::DecideVersionSensitiveFeatures(Versi
 			break;
 
 		case VersionSensitiveFeaturesDecision::KeepTemporarily:
-			m_versionSensitiveFeaturesAllowedTemporarily = 1;
+			m_versionSensitiveFeaturesAllowedTemporarily = TemporaryVersionSensitivePolicy::Allowed;
 			OnVersionSensitiveFeaturesAllowedChange();
 			break;
 
 		case VersionSensitiveFeaturesDecision::DisableTemporarily:
-			m_versionSensitiveFeaturesAllowedTemporarily = 0;
+			m_versionSensitiveFeaturesAllowedTemporarily = TemporaryVersionSensitivePolicy::Denied;
 			OnVersionSensitiveFeaturesAllowedChange();
 			break;
 
@@ -265,7 +264,7 @@ void XivAlexander::RuntimeConfigRepository::DecideVersionSensitiveFeatures(Versi
 			Audio.SoxrResampler.Enabled = false;
 			FontReplacement.Enabled = false;
 
-			m_versionSensitiveFeaturesAllowedTemporarily = -1;
+			m_versionSensitiveFeaturesAllowedTemporarily = TemporaryVersionSensitivePolicy::Unspecified;
 			if (IsCurrentGameVersionAllowed())
 				OnVersionSensitiveFeaturesAllowedChange();
 			else
@@ -285,7 +284,7 @@ std::vector<std::wstring> XivAlexander::RuntimeConfigRepository::GetUiLocalePref
 		if (name.empty())
 			return;
 		for (const auto& existing : res) {
-			if (CompareStringOrdinal(existing.c_str(), static_cast<int>(existing.size()), name.c_str(), static_cast<int>(name.size()), TRUE) == CSTR_EQUAL)
+			if (Utils::EqualsI(existing, name))
 				return;
 		}
 		res.emplace_back(std::move(name));
@@ -313,10 +312,10 @@ std::vector<std::wstring> XivAlexander::RuntimeConfigRepository::GetUiLocalePref
 }
 
 namespace {
-	// The shortest interval within this of the least delay wins: a higher framerate is worth more than 1 ms of a multi-second cooldown.
+	// A higher framerate is worth more than 1 ms of a multi-second cooldown.
 	constexpr uint64_t PreferHigherFramerateWithinUs = 1000;
 
-	// Slack is how late the seeing frame comes; with less than the deviation, a miss costs another interval.
+	// If a frame sees the cooldown before deviation elapses, it may miss and wait another interval.
 	uint64_t LockedCooldownDelayUs(uint64_t slackUs, uint64_t intervalUs, uint64_t maximumRenderIntervalDeviation) {
 		return slackUs < maximumRenderIntervalDeviation ? slackUs + intervalUs : slackUs;
 	}
@@ -357,7 +356,7 @@ uint64_t XivAlexander::RuntimeConfigRepository::CalculateLockFramerateIntervalUs
 }
 
 std::pair<uint64_t, uint64_t> XivAlexander::RuntimeConfigRepository::EstimateLockedCooldownUs(uint64_t cooldownUs, uint64_t intervalUs, uint64_t maximumRenderIntervalDeviation) {
-	// Frames stay on their grid, so deviation doesn't accumulate: at worst the frame that should see the end misses it and the next one does.
+	// Frames stay on a fixed grid so deviation does not accumulate across frames.
 	const auto shortest = cooldownUs + (intervalUs - cooldownUs % intervalUs);
 	return {shortest, cooldownUs + LockedCooldownDelayUs(shortest - cooldownUs, intervalUs, maximumRenderIntervalDeviation)};
 }

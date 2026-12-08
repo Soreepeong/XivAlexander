@@ -6,7 +6,7 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 void FontReplacement::Host::Log(LogLevel level, std::string message) {
-	// Not a static: it would live until DLL detach, where its destructor waits on its thread, which can't exit under the loader lock.
+	// Avoid a static Logger reference whose destructor would join its thread under the loader lock.
 	Misc::Logger::Acquire()->Log(LogCategory::FontReplacement, message, level);
 }
 

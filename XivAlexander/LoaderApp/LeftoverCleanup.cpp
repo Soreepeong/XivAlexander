@@ -20,7 +20,7 @@ namespace {
 		return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT);
 	}
 
-	// A base must be a full path to a folder named XivAlexander; anything else is refused.
+	// Require an absolute XivAlexander folder path.
 	bool IsAcceptableBase(const std::filesystem::path& base) {
 		return base.is_absolute()
 			&& base.has_relative_path()
@@ -37,8 +37,8 @@ namespace {
 		return p.size() == b.size() || p[b.size()] == L'\\' || p[b.size()] == L'/';
 	}
 
-	template<typename Fn>
-	void ForEachChild(const std::filesystem::path& dir, Fn&& fn) {
+	template<typename TFn>
+	void ForEachChild(const std::filesystem::path& dir, TFn&& fn) {
 		WIN32_FIND_DATAW data{};
 		const auto hFind = FindFirstFileExW((dir / L"*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
 		if (hFind == INVALID_HANDLE_VALUE)
@@ -70,7 +70,6 @@ namespace {
 		return MeasureTree(path, data.dwFileAttributes, (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow);
 	}
 
-	// Returns how many entries could not be removed.
 	size_t DeleteTree(const std::filesystem::path& path) {
 		const auto attributes = AttributesOf(path);
 		if (attributes == INVALID_FILE_ATTRIBUTES)
@@ -82,7 +81,7 @@ namespace {
 			return DeleteFileW(path.c_str()) ? 0 : 1;
 
 		size_t left = 0;
-		// A junction or a directory symlink goes as a link; what it points at stays.
+		// Remove directory links directly without recursing into their targets.
 		if (!IsReparsePoint(attributes))
 			ForEachChild(path, [&left](const std::filesystem::path& child, const WIN32_FIND_DATAW&) { left += DeleteTree(child); });
 		if (!RemoveDirectoryW(path.c_str()))
@@ -184,14 +183,14 @@ uint64_t XivAlexander::LoaderApp::LeftoverCleanup::MeasureItem(const Scope& scop
 XivAlexander::LoaderApp::LeftoverCleanup::Result XivAlexander::LoaderApp::LeftoverCleanup::Perform(const Scope& scope, uint32_t items) {
 	Result result;
 	items &= scope.OfferedItems();
-	if (scope.TestOnly || !items)
+	if (!items)
 		return result;
 	if (!IsAcceptableBase(scope.ConfigDir) || !IsAcceptableBase(scope.ProgramDir)) {
 		result.Error = L"Refusing to clean up an unexpected folder.";
 		return result;
 	}
 
-	// Inside a config folder that is itself a link, every path would lead elsewhere; only the link is ours.
+	// Skip children when ConfigDir itself is a reparse point so targets outside it stay untouched.
 	const auto configIsLink = IsReparsePoint(AttributesOf(scope.ConfigDir));
 	const auto checkedDelete = [&](const std::filesystem::path& path, const std::filesystem::path& base) {
 		if (!IsInsideOrSame(path, base)) {
@@ -238,7 +237,6 @@ XivAlexander::LoaderApp::LeftoverCleanup::Result XivAlexander::LoaderApp::Leftov
 		}
 	}
 
-	// Gone only if nothing is left in it.
 	if (!configIsLink)
 		RemoveDirectoryW(scope.ConfigDir.c_str());
 	return result;
@@ -265,83 +263,78 @@ namespace {
 		{LeftoverCleanup::UserContent, IDC_CLEANUP_USERCONTENT, IDC_CLEANUP_USERCONTENT_SIZE, 0, false},
 	};
 
-	struct CleanupDialog {
-		const LeftoverCleanup::Scope& Scope;
-		const Ui::Strings Str;
-		const bool Dark;
-		HWND Hwnd{};
-		Ui::DialogTheme Theme;
-		uint32_t Chosen = 0;
-
-		std::mutex Mtx;
-		std::map<LeftoverCleanup::Item, std::wstring> Measured;
-		std::jthread Measurer;
-
-		CleanupDialog(const LeftoverCleanup::Scope& scope, WORD langId, bool dark)
-			: Scope(scope)
-			, Str(langId)
-			, Dark(dark) {
+	void ShiftControlsUp(HWND hWnd, int shift, std::initializer_list<int> ids) {
+		if (!shift)
+			return;
+		for (const auto id : ids) {
+			if (!id)
+				continue;
+			const auto hControl = GetDlgItem(hWnd, id);
+			RECT rcControl{};
+			GetWindowRect(hControl, &rcControl);
+			MapWindowPoints(nullptr, hWnd, reinterpret_cast<POINT*>(&rcControl), 2);
+			SetWindowPos(hControl, nullptr, rcControl.left, rcControl.top - shift, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 		}
+	}
+
+	class CleanupDialog {
+		const LeftoverCleanup::Scope& m_scope;
+		const Ui::Strings m_str;
+		const bool m_dark;
+		HWND m_hwnd{};
+		Ui::DialogTheme m_theme;
+		HICON m_icon{};
+		uint32_t m_chosen = 0;
+
+		std::mutex m_mtx;
+		std::map<LeftoverCleanup::Item, std::wstring> m_measured;
+		std::jthread m_measurer;
 
 		void OnInit() {
-			SetWindowTextW(GetDlgItem(Hwnd, IDC_CLEANUP_INTRO), Str(Scope.LastInstallation ? IDS_LOADER_CLEANUP_INTRO_ALL : IDS_LOADER_CLEANUP_INTRO_REGION));
-			SetWindowTextW(GetDlgItem(Hwnd, IDC_CLEANUP_PROGRAM_PATH), Scope.ProgramDir.c_str());
+			SetWindowTextW(GetDlgItem(m_hwnd, IDC_CLEANUP_INTRO), m_str(m_scope.LastInstallation ? IDS_LOADER_CLEANUP_INTRO_ALL : IDS_LOADER_CLEANUP_INTRO_REGION));
+			SetWindowTextW(GetDlgItem(m_hwnd, IDC_CLEANUP_PROGRAM_PATH), m_scope.ProgramDir.c_str());
 
-			// Rows not offered are hidden, and the rest move up to close the gaps.
-			const auto offered = Scope.OfferedItems();
+			// Hide unoffered rows and shift subsequent controls up to close the vertical gap.
+			const auto offered = m_scope.OfferedItems();
 			auto shift = 0;
 			for (const auto& row : Rows) {
 				RECT rc{};
-				GetWindowRect(GetDlgItem(Hwnd, row.CheckId), &rc);
-				MapWindowPoints(nullptr, Hwnd, reinterpret_cast<POINT*>(&rc), 2);
+				GetWindowRect(GetDlgItem(m_hwnd, row.CheckId), &rc);
+				MapWindowPoints(nullptr, m_hwnd, reinterpret_cast<POINT*>(&rc), 2);
 				auto rowBottom = rc.bottom;
 				if (row.ExtraId) {
 					RECT rcExtra{};
-					GetWindowRect(GetDlgItem(Hwnd, row.ExtraId), &rcExtra);
-					MapWindowPoints(nullptr, Hwnd, reinterpret_cast<POINT*>(&rcExtra), 2);
+					GetWindowRect(GetDlgItem(m_hwnd, row.ExtraId), &rcExtra);
+					MapWindowPoints(nullptr, m_hwnd, reinterpret_cast<POINT*>(&rcExtra), 2);
 					rowBottom = rcExtra.bottom;
 				}
 				const auto nextTop = rowBottom + (rc.bottom - rc.top) / 3;
 				if (!(offered & row.Item)) {
 					for (const auto id : {row.CheckId, row.SizeId, row.ExtraId}) {
 						if (id)
-							ShowWindow(GetDlgItem(Hwnd, id), SW_HIDE);
+							ShowWindow(GetDlgItem(m_hwnd, id), SW_HIDE);
 					}
 					shift += nextTop - rc.top;
 					continue;
 				}
-				for (const auto id : {row.CheckId, row.SizeId, row.ExtraId}) {
-					if (!id)
-						continue;
-					const auto hControl = GetDlgItem(Hwnd, id);
-					RECT rcControl{};
-					GetWindowRect(hControl, &rcControl);
-					MapWindowPoints(nullptr, Hwnd, reinterpret_cast<POINT*>(&rcControl), 2);
-					SetWindowPos(hControl, nullptr, rcControl.left, rcControl.top - shift, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-				}
-				CheckDlgButton(Hwnd, row.CheckId, row.CheckedByDefault ? BST_CHECKED : BST_UNCHECKED);
-				SetWindowTextW(GetDlgItem(Hwnd, row.SizeId), Str(IDS_LOADER_CLEANUP_CALCULATING));
+				ShiftControlsUp(m_hwnd, shift, {row.CheckId, row.SizeId, row.ExtraId});
+				CheckDlgButton(m_hwnd, row.CheckId, row.CheckedByDefault ? BST_CHECKED : BST_UNCHECKED);
+				SetWindowTextW(GetDlgItem(m_hwnd, row.SizeId), m_str(IDS_LOADER_CLEANUP_CALCULATING));
 			}
 			if (shift) {
-				for (const auto id : {IDC_CLEANUP_NOTE, IDOK, IDCANCEL}) {
-					const auto hControl = GetDlgItem(Hwnd, id);
-					RECT rcControl{};
-					GetWindowRect(hControl, &rcControl);
-					MapWindowPoints(nullptr, Hwnd, reinterpret_cast<POINT*>(&rcControl), 2);
-					SetWindowPos(hControl, nullptr, rcControl.left, rcControl.top - shift, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-				}
+				ShiftControlsUp(m_hwnd, shift, {IDC_CLEANUP_NOTE, IDOK, IDCANCEL});
 				RECT rcWindow{};
-				GetWindowRect(Hwnd, &rcWindow);
-				SetWindowPos(Hwnd, nullptr, 0, 0, rcWindow.right - rcWindow.left, rcWindow.bottom - rcWindow.top - shift, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+				GetWindowRect(m_hwnd, &rcWindow);
+				SetWindowPos(m_hwnd, nullptr, 0, 0, rcWindow.right - rcWindow.left, rcWindow.bottom - rcWindow.top - shift, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 			}
 
-			const auto hIcon = static_cast<HICON>(LoadImageW(Dll::Module(), MAKEINTRESOURCEW(IDI_TRAY_ICON), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
-			SendMessageW(Hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIcon));
-			Ui::CenterOnMonitorOf(Hwnd, GetWindow(Hwnd, GW_OWNER));
-			Theme.Apply(Hwnd, Dark);
+			m_icon = static_cast<HICON>(LoadImageW(Dll::Module(), MAKEINTRESOURCEW(IDI_TRAY_ICON), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+			SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(m_icon));
+			Ui::CenterOnMonitorOf(m_hwnd, GetWindow(m_hwnd, GW_OWNER));
+			m_theme.Apply(m_hwnd, m_dark);
 			UpdateOk();
 
-			Measurer = std::jthread([this, offered](std::stop_token stop) {
+			m_measurer = std::jthread([this, offered](std::stop_token stop) {
 				for (const auto& row : Rows) {
 					if (stop.stop_requested())
 						return;
@@ -349,24 +342,24 @@ namespace {
 						continue;
 					std::wstring text;
 					if (row.Item == LeftoverCleanup::Sessions)
-						text = Str.Format(IDS_LOADER_CLEANUP_SESSIONS_COUNT, LeftoverCleanup::CountSessions(Scope));
+						text = m_str.Format(IDS_LOADER_CLEANUP_SESSIONS_COUNT, LeftoverCleanup::CountSessions(m_scope));
 					else
-						text = Ui::FormatSize(LeftoverCleanup::MeasureItem(Scope, row.Item));
+						text = Ui::FormatSize(LeftoverCleanup::MeasureItem(m_scope, row.Item));
 					{
-						const auto lock = std::lock_guard(Mtx);
-						Measured[row.Item] = std::move(text);
+						const auto lock = std::lock_guard(m_mtx);
+						m_measured[row.Item] = std::move(text);
 					}
-					PostMessageW(Hwnd, WmSizeMeasured, 0, 0);
+					PostMessageW(m_hwnd, WmSizeMeasured, 0, 0);
 				}
 			});
 		}
 
 		void OnMeasured() {
-			const auto lock = std::lock_guard(Mtx);
-			for (const auto& [item, text] : Measured) {
+			const auto lock = std::lock_guard(m_mtx);
+			for (const auto& [item, text] : m_measured) {
 				for (const auto& row : Rows) {
 					if (row.Item == item)
-						SetWindowTextW(GetDlgItem(Hwnd, row.SizeId), text.c_str());
+						SetWindowTextW(GetDlgItem(m_hwnd, row.SizeId), text.c_str());
 				}
 			}
 		}
@@ -374,41 +367,59 @@ namespace {
 		void UpdateOk() {
 			auto any = false;
 			for (const auto& row : Rows)
-				any |= (Scope.OfferedItems() & row.Item) && IsDlgButtonChecked(Hwnd, row.CheckId) == BST_CHECKED;
-			EnableWindow(GetDlgItem(Hwnd, IDOK), any);
+				any |= (m_scope.OfferedItems() & row.Item) && IsDlgButtonChecked(m_hwnd, row.CheckId) == BST_CHECKED;
+			EnableWindow(GetDlgItem(m_hwnd, IDOK), any);
 		}
 
 		bool ConfirmDestructive(uint32_t chosen) const {
-			if (Scope.TestOnly)
-				return true;
-			std::wstring text = Str(IDS_LOADER_CLEANUP_CONFIRM_HEAD);
+			std::wstring text = m_str(IDS_LOADER_CLEANUP_CONFIRM_HEAD);
 			text += L"\r\n";
-			// cache intentionally omitted
+			// Cache is omitted because clearing it is non-destructive.
 			if (chosen & LeftoverCleanup::ProgramFiles)
-				text += L"\r\n- " + Str.Format(IDS_LOADER_CLEANUP_CONFIRM_PROGRAM, Scope.ProgramDir.wstring());
+				text += L"\r\n- " + m_str.Format(IDS_LOADER_CLEANUP_CONFIRM_PROGRAM, m_scope.ProgramDir.wstring());
 			if (chosen & LeftoverCleanup::Sessions)
-				text += L"\r\n- " + std::wstring(Str(IDS_LOADER_CLEANUP_CONFIRM_SESSIONS));
+				text += L"\r\n- " + std::wstring(m_str(IDS_LOADER_CLEANUP_CONFIRM_SESSIONS));
 			if (chosen & LeftoverCleanup::Settings)
-				text += L"\r\n- " + Str.Format(IDS_LOADER_CLEANUP_CONFIRM_SETTINGS, Scope.ConfigDir.wstring());
+				text += L"\r\n- " + m_str.Format(IDS_LOADER_CLEANUP_CONFIRM_SETTINGS, m_scope.ConfigDir.wstring());
 			if (chosen & LeftoverCleanup::UserContent)
-				text += L"\r\n- " + Str.Format(IDS_LOADER_CLEANUP_CONFIRM_USERCONTENT, Scope.ConfigDir.wstring());
+				text += L"\r\n- " + m_str.Format(IDS_LOADER_CLEANUP_CONFIRM_USERCONTENT, m_scope.ConfigDir.wstring());
 			text += L"\r\n\r\n";
-			text += Str(IDS_LOADER_CLEANUP_CONFIRM_TAIL);
-			return MessageBoxW(Hwnd, text.c_str(), Dll::GetGenericMessageBoxTitle(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+			text += m_str(IDS_LOADER_CLEANUP_CONFIRM_TAIL);
+			return MessageBoxW(m_hwnd, text.c_str(), Dll::GetGenericMessageBoxTitle(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
+		}
+
+	public:
+		CleanupDialog(const LeftoverCleanup::Scope& scope, WORD langId, bool dark)
+			: m_scope(scope)
+			, m_str(langId)
+			, m_dark(dark) {
+		}
+
+		~CleanupDialog() {
+			if (m_measurer.joinable()) {
+				m_measurer.request_stop();
+				m_measurer.join();
+			}
+			if (m_icon)
+				DestroyIcon(m_icon);
+		}
+
+		[[nodiscard]] uint32_t Chosen() const {
+			return m_chosen;
 		}
 
 		static INT_PTR CALLBACK DialogProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
 			auto self = reinterpret_cast<CleanupDialog*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
 			if (uMsg == WM_INITDIALOG) {
 				self = reinterpret_cast<CleanupDialog*>(lParam);
-				self->Hwnd = hwnd;
+				self->m_hwnd = hwnd;
 				SetWindowLongPtrW(hwnd, GWLP_USERDATA, lParam);
 				self->OnInit();
 				return TRUE;
 			}
 			if (!self)
 				return FALSE;
-			if (const auto result = self->Theme.HandleMessage(hwnd, uMsg, wParam, lParam))
+			if (const auto result = self->m_theme.HandleMessage(hwnd, uMsg, wParam, lParam))
 				return *result;
 
 			switch (uMsg) {
@@ -419,19 +430,19 @@ namespace {
 				case WM_COMMAND:
 					switch (LOWORD(wParam)) {
 						case IDOK:
-							self->Chosen = 0;
+							self->m_chosen = 0;
 							for (const auto& row : Rows) {
-								if ((self->Scope.OfferedItems() & row.Item) && IsDlgButtonChecked(hwnd, row.CheckId) == BST_CHECKED)
-									self->Chosen |= row.Item;
+								if ((self->m_scope.OfferedItems() & row.Item) && IsDlgButtonChecked(hwnd, row.CheckId) == BST_CHECKED)
+									self->m_chosen |= row.Item;
 							}
-							if ((self->Chosen & ~static_cast<uint32_t>(LeftoverCleanup::Caches)) && !self->ConfirmDestructive(self->Chosen)) {
-								self->Chosen = 0;
+							if ((self->m_chosen & ~static_cast<uint32_t>(LeftoverCleanup::Caches)) && !self->ConfirmDestructive(self->m_chosen)) {
+								self->m_chosen = 0;
 								return TRUE;
 							}
 							EndDialog(hwnd, IDOK);
 							return TRUE;
 						case IDCANCEL:
-							self->Chosen = 0;
+							self->m_chosen = 0;
 							EndDialog(hwnd, IDCANCEL);
 							return TRUE;
 						default:
@@ -441,7 +452,7 @@ namespace {
 					}
 
 				case WM_DESTROY:
-					self->Measurer.request_stop();
+					self->m_measurer.request_stop();
 					return FALSE;
 			}
 			return FALSE;
@@ -452,9 +463,5 @@ namespace {
 uint32_t XivAlexander::LoaderApp::LeftoverCleanup::ShowDialog(HWND hParent, WORD langId, bool dark, const Scope& scope) {
 	CleanupDialog dialog(scope, langId, dark);
 	DialogBoxIndirectParamW(Dll::Module(), Ui::LoadDialogTemplate(IDD_LOADER_CLEANUP, langId), hParent, &CleanupDialog::DialogProc, reinterpret_cast<LPARAM>(&dialog));
-	if (dialog.Measurer.joinable()) {
-		dialog.Measurer.request_stop();
-		dialog.Measurer.join();
-	}
-	return dialog.Chosen;
+	return dialog.Chosen();
 }

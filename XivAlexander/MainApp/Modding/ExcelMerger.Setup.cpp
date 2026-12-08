@@ -7,6 +7,7 @@
 
 #include "Game/CommandLine.h"
 #include "MainApp/Modding/MergedText.h"
+#include "MainApp/Modding/PackSources.h"
 #include "MainApp/Modding/StreamTags.h"
 #include "MainApp/Windows/ProgressPopupWindow.h"
 #include "Misc/GameInstallationDetector.h"
@@ -23,7 +24,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 		using Utils::ToUtf8;
 
-		// Empty if it can't be read.
 		std::string ReadFile(const std::filesystem::path& path) {
 			std::ifstream in(path, std::ios::binary);
 			return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -36,7 +36,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return s;
 		}
 
-		/// ffxivgame.ver, then every exN.ver.
 		std::string DescribeVersions(const std::filesystem::path& gameRoot) {
 			auto res = std::format("{}={}", ToUtf8(canonical(gameRoot)), ReadTextFile(gameRoot / "ffxivgame.ver"));
 			std::error_code ec;
@@ -62,21 +61,19 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			return res;
 		}
 
-		/// The PE header's TimeDateStamp of this DLL, which every build changes.
 		uint32_t BuildStamp() {
 			const auto base = reinterpret_cast<const uint8_t*>(static_cast<HMODULE>(Dll::Module()));
 			const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
 			return reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew)->FileHeader.TimeDateStamp;
 		}
 
-		/// 0 if it can't be read.
 		int64_t LastWriteTicks(const std::filesystem::path& path) {
 			std::error_code ec;
 			const auto time = std::filesystem::last_write_time(path, ec);
 			return ec ? 0 : time.time_since_epoch().count();
 		}
 
-		/// The language the game was started in, as the server knows it.
+		// The language the game was started in, as the server knows it.
 		xivres::game_language DetectClientLanguage() {
 			try {
 				switch (Misc::GameInstallationDetector::GetGameReleaseInfo().Region) {
@@ -108,7 +105,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			std::filesystem::rename(temp, path);
 		}
 
-		// Kept for the session, so that what the game sends can be told apart from the text in it.
 		void PublishMergedText(const xivres::sqpack::reader& target, xivres::game_language baseLanguage, const std::vector<std::shared_ptr<xivres::packed_stream>>& files) {
 			const auto logger = Misc::Logger::Acquire();
 			try {
@@ -139,9 +135,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		const auto& rt = config->Runtime;
 		MergedText::SetCurrent(nullptr);
 
-		std::vector<std::filesystem::path> roots;
-		for (const auto& dir : ToggledPath::EnabledOf(rt.Modding.AdditionalSqpackRootDirectories.Value()))
-			roots.emplace_back(Config::TranslatePath(dir));
+		const auto roots = PackSources::AdditionalGameDirectories(*config);
 		if (roots.empty())
 			return {};
 
@@ -208,7 +202,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 			std::vector<std::shared_ptr<xivres::packed_stream>> result;
 
-			// Step. Use the cache if it was made from the same inputs.
 			try {
 				std::ifstream in(indexPath, std::ios::binary);
 				if (in) {
@@ -237,8 +230,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			progressWindow.UpdateMessage(xivres::util::unicode::convert<std::string>(rt.GetStringRes(IDS_TITLE_MERGINGEXCEL)));
 			progressWindow.UpdateProgress(0, 1);
 			Callbacks callbacks;
-			callbacks.Log = [logger, verbose](bool warning, const std::string& message) {
-				if (warning)
+			callbacks.Log = [logger, verbose](LogSeverity severity, const std::string& message) {
+				if (severity == LogSeverity::Warning)
 					logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks, "[ExcelMerge] {}", message);
 				else if (verbose)
 					logger->Format(LogCategory::VirtualSqPacks, "[ExcelMerge] {}", message);
@@ -257,7 +250,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				xivres::game_language_code(options.BaseLanguage), output.FastPathSheets, output.GeneratedSheets, output.SkippedSheets,
 				std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
 
-			// Step. Store the cache; the key last, so that a partial one is never used.
+			// Write the index file last so a partial cache is never used.
 			try {
 				create_directories(cacheDir);
 				std::error_code ec;

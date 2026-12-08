@@ -13,11 +13,11 @@
 using namespace Dll;
 
 #pragma optimize("", off)
-template<typename...Args>
-xivres::util::on_dtor ShowLazyProgress(bool explicitCancel, const UINT nFormatResId, Args&&...args) {
+template<typename...TArgs>
+xivres::util::on_dtor ShowLazyProgress(bool explicitCancel, const UINT nFormatResId, TArgs&&...args) {
 	const auto format = FindStringResourceEx(Module(), nFormatResId) + 1;
 	auto cont = std::make_shared<bool>(true);
-	auto t = Utils::Win32::Thread(L"UpdateStatus", [explicitCancel, msg = std::vformat(format, std::make_wformat_args(std::forward<Args&>(args)...)), cont]() {
+	auto t = Utils::Win32::Thread(L"UpdateStatus", [explicitCancel, msg = std::vformat(format, std::make_wformat_args(std::forward<TArgs&>(args)...)), cont]() {
 		while (*cont) {
 			if (Dll::MessageBoxF(nullptr, (explicitCancel ? MB_OKCANCEL : MB_OK) | MB_ICONINFORMATION, msg) == (explicitCancel ? IDCANCEL : IDOK)) {
 				if (*cont)
@@ -137,7 +137,6 @@ int XivAlexander::LoaderApp::Actions::Update::Run() {
 }
 
 bool XivAlexander::LoaderApp::Actions::Update::RequiresElevationForUpdate(std::vector<DWORD> excludedPid) {
-	// check if other ffxiv processes else than excludedPid exists, and if they're inaccessible.
 	for (const auto pid : m_args.GetTargetPidList()) {
 		try {
 			if (std::ranges::find(excludedPid, pid) == excludedPid.end())
@@ -217,7 +216,6 @@ int XivAlexander::LoaderApp::Actions::Update::PerformUpdateAndExitIfSuccessful(s
 			throw;
 		}
 	}
-	// TODO: ask user to quit all FFXIV related processes, except the game itself.
 
 	if (!m_args.m_disableAutoRunAs && !Utils::Win32::IsUserAnAdmin() && RequiresElevationForUpdate(prevProcessIds)) {
 		return Utils::Win32::RunProgram({
@@ -242,7 +240,7 @@ int XivAlexander::LoaderApp::Actions::Update::PerformUpdateAndExitIfSuccessful(s
 				try {
 					processPath = Utils::Win32::Process(PROCESS_QUERY_INFORMATION, false, pid).PathOf();
 				} catch (const std::exception&) {
-					// an inaccessible process is unlikely to be xiv-related unless it's antivirus, which would fail the update anyway.
+					// Inaccessible processes are unlikely to be FFXIV-related.
 					continue;
 				}
 			}
@@ -254,7 +252,7 @@ int XivAlexander::LoaderApp::Actions::Update::PerformUpdateAndExitIfSuccessful(s
 							break;
 						hProcess.Terminate(0);
 					} catch (const Utils::Win32::Error& e) {
-						if (e.Code() == ERROR_INVALID_PARAMETER)  // this process already gone
+						if (e.Code() == ERROR_INVALID_PARAMETER)
 							break;
 						if (MessageBoxF(nullptr, MB_OKCANCEL, IDS_UPDATE_PROCESS_KILL_FAILURE, pid, e.what()) == IDCANCEL)
 							return -1;

@@ -47,12 +47,12 @@ namespace XivAlexander::Game::Signatures {
 
 		template<typename T = void>
 		T* begin(size_t matchIndex) const {
-			return static_cast<T*>(const_cast<void*>(static_cast<const void*>(&*m_match[matchIndex].first)));
+			return static_cast<T*>(const_cast<void*>(static_cast<const void*>(m_match[matchIndex].first)));
 		}
 
 		template<typename T = void>
-		void* end(size_t matchIndex) const {
-			return static_cast<T*>(const_cast<void*>(static_cast<const void*>(&*m_match[matchIndex].second)));
+		T* end(size_t matchIndex) const {
+			return static_cast<T*>(const_cast<void*>(static_cast<const void*>(m_match[matchIndex].second)));
 		}
 	};
 
@@ -78,11 +78,11 @@ namespace XivAlexander::Game::Signatures {
 		const srell::regex m_pattern;
 
 	public:
-		template<size_t Length>
-		RegexSignature(const char (&data)[Length])
-			: m_pattern{xivres::util::byte_regex::compile(std::string_view(data, Length - 1))} {}
+		template<size_t TLength>
+		RegexSignature(const char (&data)[TLength])
+			: m_pattern{xivres::util::byte_regex::compile(std::string_view(data, TLength - 1))} {}
 
-		enum LookupFrom {
+		enum class LookupFrom {
 			FromNextByte,
 			FromMatchEnd,
 		};
@@ -125,16 +125,14 @@ namespace XivAlexander::Game::Signatures {
 			[[nodiscard]] Iterator begin() const { return m_first; }
 			[[nodiscard]] std::default_sentinel_t end() const { return {}; }
 
-			[[nodiscard]] MatchCount Count() const;
-
 		private:
 			Iterator m_first;
 		};
 
-		[[nodiscard]] LookupResult Lookup(const void* data, size_t length, LookupFrom lookupFrom = FromMatchEnd) const;
+		[[nodiscard]] LookupResult Lookup(const void* data, size_t length, LookupFrom lookupFrom = LookupFrom::FromMatchEnd) const;
 
 		template<typename T>
-		[[nodiscard]] LookupResult Lookup(std::span<T> data, LookupFrom lookupFrom = FromMatchEnd) const {
+		[[nodiscard]] LookupResult Lookup(std::span<T> data, LookupFrom lookupFrom = LookupFrom::FromMatchEnd) const {
 			return Lookup(data.data(), data.size_bytes(), lookupFrom);
 		}
 
@@ -145,10 +143,10 @@ namespace XivAlexander::Game::Signatures {
 			return MatchAt(data.data(), data.size_bytes(), result);
 		}
 
-		[[nodiscard]] std::pair<ScanResult, MatchCount> LookupUnique(const void* data, size_t length, LookupFrom lookupFrom = FromMatchEnd) const;
+		[[nodiscard]] std::pair<ScanResult, MatchCount> LookupUnique(const void* data, size_t length, LookupFrom lookupFrom = LookupFrom::FromMatchEnd) const;
 
 		template<typename T>
-		[[nodiscard]] std::pair<ScanResult, MatchCount> LookupUnique(std::span<T> data, LookupFrom lookupFrom = FromMatchEnd) const {
+		[[nodiscard]] std::pair<ScanResult, MatchCount> LookupUnique(std::span<T> data, LookupFrom lookupFrom = LookupFrom::FromMatchEnd) const {
 			return LookupUnique(data.data(), data.size_bytes(), lookupFrom);
 		}
 	};

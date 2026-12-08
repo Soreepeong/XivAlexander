@@ -28,6 +28,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		/// Falls back to the folder name, as packs made by some tools have no name.
 		[[nodiscard]] std::string DisplayName() const;
 
+		[[nodiscard]] xivres::textools::metafile ReadMetafile(const xivres::textools::mods_json& entry) const;
+
 		[[nodiscard]] static std::vector<std::string> DisableMarkerNames(const std::string& choicesFileName = {});
 	};
 }

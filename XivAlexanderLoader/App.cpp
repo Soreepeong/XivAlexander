@@ -28,10 +28,10 @@ namespace {
 		return s_hLoaderDll;
 	}
 
-	template<typename T>
-	T LoaderDllFunction(const char* name) {
+	template<typename TFn>
+	TFn LoaderDllFunction(const char* name) {
 		if (const auto pfn = GetProcAddress(LoaderDll(), name))
-			return reinterpret_cast<T>(pfn);
+			return reinterpret_cast<TFn>(pfn);
 		throw Utils::Win32::Error(std::format("GetProcAddress({}, {})", xivres::util::unicode::convert<std::string>(Dll::XivAlexLoaderDll64NameW), name));
 	}
 }

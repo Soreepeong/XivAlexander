@@ -29,7 +29,7 @@ bool XivAlexander::Apps::MainApp::WavDecoder::ParseHeaderInternal(std::span<cons
 			std::memcpy(&wf, peek.data() + offset + 8, sizeof wf);
 			if ((wf.wFormatTag != WAVE_FORMAT_PCM && wf.wFormatTag != WAVE_FORMAT_EXTENSIBLE)
 				|| wf.nChannels == 0
-				|| wf.nChannels > 8
+				|| wf.nChannels > MaxChannelCount
 				|| (wf.wBitsPerSample != 8 && wf.wBitsPerSample != 16
 					&& wf.wBitsPerSample != 24 && wf.wBitsPerSample != 32))
 				return false;

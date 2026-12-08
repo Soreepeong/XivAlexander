@@ -3,7 +3,7 @@
 #include <FontChanger.Presets/Structs.h>
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// On screen, y down: x' = M11 x + M12 y, y' = M21 x + M22 y (FontChanger's screen matrix); a * b applies b, then a.
+	// Screen-space 2x2 matrix (y down) where a * b applies b before a.
 	struct Matrix2x2 {
 		float M11 = 1;
 		float M12 = 0;

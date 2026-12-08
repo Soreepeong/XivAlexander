@@ -12,17 +12,17 @@ namespace XivAlexander::Game {
 		Float = 2,
 	};
 
-	// The voice functions resolve only where the game's submit and init use these limits.
+	// Voice resampling resolves only when init and submit match these limits.
 	constexpr int32_t VoiceMaxQueuedBuffers = 2;
 	constexpr int32_t VoiceMaxChannels = 16;
-	constexpr uint32_t VoiceFailure = 0xFFFFFFFF;  // What the voice functions return on failure. As of 7.56h.
+	constexpr uint32_t VoiceFailure = 0xFFFFFFFF;
 
 	enum class SoundVoiceState : uint32_t {
-		None [[maybe_unused]] = 0,
-		Created [[maybe_unused]] = 1,
-		Stopped [[maybe_unused]] = 2,
-		Playing [[maybe_unused]] = 3,
-		Flushed [[maybe_unused]] = 4,
+		None = 0,
+		Created = 1,
+		Stopped = 2,
+		Playing = 3,
+		Flushed = 4,
 	};
 
 	constexpr SoundVoiceState operator &(SoundVoiceState a, SoundVoiceState b) {
@@ -33,37 +33,27 @@ namespace XivAlexander::Game {
 		return static_cast<SoundVoiceState>(~static_cast<uint32_t>(a));
 	}
 
-	// Size as of 7.56h, only as a bound: the game allocates voices. 64 is how far the vtable is scanned.
+	// Game-allocated sound voice.
 	struct SoundVoice : DynamicVirtualStruct<64, 0xA48> {
 		struct Layout {
 			size_t State{};
 			size_t QueuedBuffers{};
-
-			size_t DestructorSlot{};
-			size_t FlushSlot{};
-			size_t SubmitSlot{};
-			size_t SetMarkerSlot{};
 		};
 
 		[[nodiscard]] SoundVoiceState State(const Layout& layout) const { return Field<SoundVoiceState>(layout.State); }
 		[[nodiscard]] int32_t QueuedBuffers(const Layout& layout) const { return Field<int32_t>(layout.QueuedBuffers); }
 	};
 
-	// Size as of 7.56h, only as a bound: the game allocates callbacks.
+	// Game-allocated sound voice callback.
 	struct SoundVoiceCallback : DynamicVirtualStruct<4, 0x328> {
 		struct Layout {
-			// vtbl[0]: dtor
-			// vtbl[1]: buffer start
-			// vtbl[2]: buffer end
-			// vtbl[3]: marker reached
-
 			size_t EndOfData{};
 		};
 
 		[[nodiscard]] const uint8_t* EndOfData(const Layout& layout) const { return &Field<uint8_t>(layout.EndOfData); }
 	};
 
-	/// What the voice's render reads, and the mix rate it compares its own rate with.
+	/// Voice state offsets and mix rate address read during rendering.
 	struct SoundVoiceRenderInfo {
 		size_t State{};
 		size_t QueuedBuffers{};

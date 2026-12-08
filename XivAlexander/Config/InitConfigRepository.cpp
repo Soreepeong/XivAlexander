@@ -1,8 +1,8 @@
 #include "pch.h"
 #include "Config.h"
 
-#include "Utils/Win32/Process.h"
 #include "Misc/GameInstallationDetector.h"
+#include "Utils/Win32.h"
 
 std::filesystem::path XivAlexander::InitConfigRepository::ResolveConfigStorageDirectoryPath() {
 	if (!Loaded())

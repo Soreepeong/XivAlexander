@@ -40,14 +40,16 @@ LRESULT XivAlexander::Apps::MainApp::Window::MainWindow::WndProc(HWND hwnd, UINT
 		SetMenuStates();
 	} else if (uMsg == WM_DROPFILES) {
 		const auto hDrop = reinterpret_cast<HDROP>(wParam);
+		const auto finishDrop = xivres::util::on_dtor([hDrop] { DragFinish(hDrop); });
 		std::vector<std::filesystem::path> paths;
-		for (UINT i = 0, i_ = DragQueryFileW(hDrop, UINT_MAX, nullptr, 0); i < i_; ++i) {
+		for (UINT i = 0, count = DragQueryFileW(hDrop, UINT_MAX, nullptr, 0); i < count; ++i) {
 			std::wstring buf(static_cast<size_t>(1) + DragQueryFileW(hDrop, i, nullptr, 0), L'\0');
 			buf.resize(DragQueryFileW(hDrop, i, buf.data(), static_cast<UINT>(buf.size())));
 			paths.emplace_back(std::move(buf));
 		}
 
 		InstallMultipleFiles(paths);
+		return 0;
 
 	} else if (uMsg == Features::LoginSessions::ReloadMessage) {
 		const auto loginSessions = m_app.GetLoginSessions();
@@ -57,7 +59,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::MainWindow::WndProc(HWND hwnd, UINT
 		return 1;
 
 	} else if (uMsg == WM_COMMAND && (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL)) {
-		// From the dialog keys: Enter applies what is being typed in the settings.
+		// Apply typed settings text on Enter.
 		if (LOWORD(wParam) == IDOK && m_settingsView)
 			m_settingsView->CommitTypedText();
 		return 0;
@@ -107,7 +109,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::MainWindow::WndProc(HWND hwnd, UINT
 		if (wParam == TimerIdReregisterTrayIcon) {
 			RegisterTrayIcon();
 		} else if (wParam == TimerIdRepaint) {
-			m_settingsView->InvalidateStatus();
+			if (m_settingsView)
+				m_settingsView->InvalidateStatus();
 		} else if (wParam == TimerIdClearCopiedLaunchCommandLine) {
 			ClearCopiedLaunchCommandLine();
 		}
@@ -126,13 +129,24 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnLayout(double zoom, doub
 }
 
 void XivAlexander::Apps::MainApp::Window::MainWindow::OnDestroy() {
+	{
+		std::lock_guard lock(m_lifetime->Mtx);
+		m_lifetime->Window = nullptr;
+	}
 	ClearCopiedLaunchCommandLine();
 	m_triggerUnload();
 
-	if (const auto replaceMusicsProgressWindow = decltype(m_backgroundWorkerProgressWindow)(m_backgroundWorkerProgressWindow))
-		replaceMusicsProgressWindow->Cancel();
-	if (const auto replaceMusicsThread = decltype(m_backgroundWorkerThread)(m_backgroundWorkerThread))
-		replaceMusicsThread.Wait();
+	std::shared_ptr<ProgressPopupWindow> progressWindow;
+	Utils::Win32::Thread workerThread;
+	{
+		std::lock_guard lock(m_backgroundWorkerMtx);
+		progressWindow = m_backgroundWorkerProgressWindow;
+		workerThread = m_backgroundWorkerThread;
+	}
+	if (progressWindow)
+		progressWindow->Cancel();
+	if (workerThread)
+		workerThread.Wait();
 
 	m_runtimeConfigEditor.reset();
 	m_gameConfigEditor.reset();
@@ -164,14 +178,13 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::PaintStatus(HDC hdc, const
 			std::tie(msgPumpMean, msgPumpDev) = handler->GetMessagePumpIntervalTrackerUs().MeanAndDeviation(window);
 			msgPumpCount = handler->GetMessagePumpIntervalTrackerUs().CountFractional(window);
 		}
-		// The profile whose choices are used, as the library picks it: the active one, or else the first.
+		// Pick the active profile, or the first non-empty one.
 		std::wstring ttmpProfile;
 		if (m_app.GetResourceOverrider().IsActive()) {
 			const auto& profiles = m_config->Runtime.Modding.Ttmp.ChoicesFiles.Value();
 			auto it = std::ranges::find_if(profiles, [](const auto& profile) { return profile.Active && !profile.FileName.empty(); });
 			if (it == profiles.end())
 				it = std::ranges::find_if(profiles, [](const auto& profile) { return !profile.FileName.empty(); });
-			// The default profile's name is shown in the UI's language.
 			if (it != profiles.end())
 				ttmpProfile = m_config->Runtime.FormatStringRes(IDS_STATUS_TTMPPROFILE, it->Name == ChoicesProfile::DefaultName
 					? std::wstring(m_config->Runtime.GetStringRes(IDS_SETTINGS_CHOICES_DEFAULTNAME))

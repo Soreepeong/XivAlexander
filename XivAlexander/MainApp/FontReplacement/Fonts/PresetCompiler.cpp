@@ -11,7 +11,6 @@ namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 namespace Presets = FontReplacement::Presets;
 
 namespace {
-	// Unreadable presets read as nullopt, with why in failures.
 	class PresetReader {
 		const std::filesystem::path m_folder;
 		std::vector<std::string>& m_failures;
@@ -29,7 +28,7 @@ namespace {
 			try {
 				const auto path = Presets::Resolve(m_folder, preset);
 
-				// Taken before reading, so that an edit made meanwhile is seen as one.
+				// Record write time before reading so concurrent edits are detected.
 				m_paths.emplace(path, FontReplacement::WatchList::LastWriteOf(path));
 				return m_loaded.emplace(preset, Presets::Load(path)).first->second;
 			} catch (const std::exception& e) {
@@ -43,7 +42,6 @@ namespace {
 			return static_cast<size_t>(std::ranges::count_if(m_loaded | std::views::values, [](const auto& p) { return p.has_value(); }));
 		}
 
-		// Of every preset asked for, read or not, by when each was last written.
 		[[nodiscard]] const std::map<std::filesystem::path, std::optional<std::filesystem::file_time_type>>& Paths() const { return m_paths; }
 	};
 
@@ -110,13 +108,12 @@ namespace {
 		}
 	}
 
-	// Empty if the family is off, so that the game's font stays.
 	Presets::Fonts MakeFamilyFonts(const std::string& family, const XivAlexander::FontReplacementFamily& settings, PresetReader& read, std::vector<std::string>& failures, bool& usesFont) {
 		Presets::Fonts combined;
 		if (!settings.Enabled)
 			return combined;
 
-		// Each source's fonts go under those of the sources after it (the last on top), so they are made from the last and overlaid from the first.
+		// Build top-down so lower sources fit against upper probes, then overlay bottom-up.
 		std::vector<std::optional<Presets::Fonts>> layers(settings.Sources.size());
 		std::vector<const Presets::Fonts*> above;
 		for (auto i = settings.Sources.size(); i-- > 0;) {
@@ -141,7 +138,7 @@ namespace {
 	}
 }
 
-std::pair<std::optional<FontReplacement::FontSettings>, FontReplacement::LoadReport> FontReplacement::PresetCompiler::Compile(const FontRequest& request, bool keepOnFailure) {
+std::pair<std::optional<FontReplacement::FontSettings>, FontReplacement::LoadReport> FontReplacement::PresetCompiler::Compile(const FontRequest& request, FailurePolicy policy) {
 	std::vector<std::string> failures;
 	PresetReader read(request.PresetFolder, failures);
 
@@ -157,7 +154,7 @@ std::pair<std::optional<FontReplacement::FontSettings>, FontReplacement::LoadRep
 	for (const auto& failure : failures)
 		failureText += (failureText.empty() ? "" : "; ") + failure;
 
-	if (keepOnFailure && !failures.empty())
+	if (policy == FailurePolicy::KeepPrevious && !failures.empty())
 		return {std::nullopt, {std::format("Changes not applied ({}); keeping the last loaded", failureText), std::nullopt}};
 
 	std::set<std::string, LessIgnoringCase> presetFamilies;

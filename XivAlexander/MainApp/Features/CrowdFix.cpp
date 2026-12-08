@@ -28,7 +28,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 		using Misc::Hooks::PointerFunctionOf;
 		using Misc::Hooks::WriteAtomically;
 
-		// From FFXIVClientStructs (VisibilityFlags.Model); unlike the other layouts, the game has no single test to read it from. As of 7.56h.
+		// FFXIVClientStructs VisibilityFlags.Model.
 		constexpr uint64_t VisibilityFlagsModel = 1 << 1;
 
 		template<typename T>
@@ -46,7 +46,6 @@ namespace XivAlexander::Apps::MainApp::Features {
 			return reinterpret_cast<TFn>((*static_cast<void* const* const*>(object))[slot]);
 		}
 
-		// Throws if the code cannot be made writable.
 		void WriteCode(void* address, std::span<const uint8_t> bytes) {
 			Utils::Win32::Process::Current().WriteMemory(address, bytes.data(), bytes.size(), true);
 		}
@@ -93,14 +92,14 @@ namespace XivAlexander::Apps::MainApp::Features {
 			FixBase& operator=(const FixBase&) = delete;
 			virtual ~FixBase() = default;
 
-			/// Set once made, before the fix is toggled or updated.
+			// Must be set once after construction before toggling or updating.
 			void SetStateChangeCallback(std::function<void()> fn) {
 				m_onStateChange = std::move(fn);
 			}
 
 			[[nodiscard]] bool Available() const { return m_available; }
 
-			/// Whether the last SetEnabled(true) could not finish yet, because what it needs does not exist yet.
+			// True when enabling is waiting for a game object that does not exist yet.
 			[[nodiscard]] bool Waiting() const { return m_waiting; }
 
 			[[nodiscard]] FixStatus Status() const {
@@ -110,19 +109,18 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 			[[nodiscard]] virtual bool Enabled() const = 0;
 
-			/// Game main thread, before the frame's tasks run.
+			// Called on the game main thread before frame tasks run.
 			virtual void SetEnabled(bool enabled, const FrameState& frame) = 0;
 
-			/// Game main thread, before the frame's tasks run, every frame.
+			// Called on the game main thread each frame before tasks run.
 			virtual void Update(const FrameState& frame) {}
 		};
 
-		/// A fix turned on and off in one step, with nothing to wait for.
 		class ToggledFix : public FixBase {
 		protected:
 			bool m_enabled = false;
 
-			/// Throws, before m_enabled and the status change, if the change could not be made.
+			// Throws on failure so m_enabled and status stay unchanged.
 			virtual void Apply(bool enabled) = 0;
 
 		public:
@@ -148,10 +146,11 @@ namespace XivAlexander::Apps::MainApp::Features {
 			void SetEnabled(bool, const FrameState&) override {}
 		};
 
-		/// DeviceDX11::PostTick's two Kernel::Notifier loops are patched to call only the notifiers that can do work, tracked through Link and Unlink.
+		// Patches DeviceDX11::PostTick notifier loops to run only notifiers tracked as active.
 		class IdleNotifierFilter final : public FixBase {
 			static constexpr auto VerifyInterval = std::chrono::seconds(10);
 			static constexpr size_t CallCodeLength = 24;
+			static constexpr size_t MaxLoopLength = CallCodeLength + 0x7F;
 
 			const std::shared_ptr<Misc::Logger> m_logger;
 			Resolved::SkipIdleNotifiersFunctions m_list;
@@ -175,8 +174,9 @@ namespace XivAlexander::Apps::MainApp::Features {
 				if (!Resolve(Resolved::SkipIdleNotifiers, m_list))
 					return;
 
-				if (m_list.PrePresentLoopLength < CallCodeLength || m_list.PostKickLoopLength < CallCodeLength) {
-					SetStatus(FixState::Unavailable, "the notifier loops are too short to patch");
+				if (m_list.PrePresentLoopLength < CallCodeLength || m_list.PrePresentLoopLength > MaxLoopLength
+					|| m_list.PostKickLoopLength < CallCodeLength || m_list.PostKickLoopLength > MaxLoopLength) {
+					SetStatus(FixState::Unavailable, "unexpected notifier loop length");
 					return;
 				}
 
@@ -187,7 +187,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 			[[nodiscard]] bool Enabled() const override { return !m_prePresentOriginal.empty(); }
 
-			/// The UI draws inside PostTick's Present, so patching from there would rewrite the function that is running.
+			// Runs outside PostTick because patching from Present would overwrite executing code.
 			void SetEnabled(bool enabled, const FrameState&) override {
 				if (!m_available || enabled == Enabled())
 					return;
@@ -198,7 +198,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 					Disable(FixState::Off);
 			}
 
-			/// Periodically re-walks the whole list and drops the patch if the set ever drifted.
+			// Periodically audits the full list and disables the patch if tracking drifts.
 			void Update(const FrameState&) override {
 				if (!Enabled() || std::chrono::steady_clock::now() < m_nextVerify)
 					return;
@@ -207,7 +207,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				size_t missing = 0;
 				size_t stale;
 
-				// No allocations: the walk runs under the game's notifier lock.
+				// Runs under the game's notifier lock without allocating.
 				EnterCriticalSection(m_list.Lock);
 				{
 					size_t found = 0;
@@ -246,7 +246,14 @@ namespace XivAlexander::Apps::MainApp::Features {
 					m_postKickOriginal = WriteCall(m_list.PostKickLoop, m_list.PostKickLoopLength, &CallActivePostKick);
 				} catch (const std::exception& e) {
 					m_logger->Format<LogLevel::Warning>(LogCategory::General, "CrowdFix: idle notifier filter could not patch the notifier loops: {}", e.what());
-					Disable(FixState::Failed, e.what());
+					try {
+						Disable(FixState::Failed, e.what());
+					} catch (const std::exception&) {
+						m_prePresentOriginal.clear();
+						m_postKickOriginal.clear();
+						m_hooks.clear();
+						SetStatus(FixState::Failed, e.what());
+					}
 					return;
 				}
 				m_nextVerify = std::chrono::steady_clock::now() + VerifyInterval;
@@ -296,7 +303,6 @@ namespace XivAlexander::Apps::MainApp::Features {
 					}
 				}
 
-				// a callback we know nothing about
 				return true;
 			}
 
@@ -337,7 +343,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 			void CallActive(size_t slot) {
-				// a callback may link or unlink notifiers
+				// Snapshot because a callback may link or unlink notifiers.
 				m_snapshot.assign(m_active.begin(), m_active.end());
 				for (const auto node : m_snapshot)
 					VirtualFunction<void(*)(void*)>(node, slot)(node);
@@ -351,8 +357,11 @@ namespace XivAlexander::Apps::MainApp::Features {
 				self->CallActive(self->m_list.PostKickSlot);
 			}
 
-			// Stub: call target, jump to the loop end.
+			// Emits a call to target followed by a short jump to the loop end.
 			std::vector<uint8_t> WriteCall(uint8_t* site, size_t length, void(*target)(IdleNotifierFilter*)) {
+				if (length < CallCodeLength || length - CallCodeLength > 0x7F)
+					throw std::out_of_range("notifier loop length out of range for short jump");
+
 				std::vector<uint8_t> original(site, site + length);
 
 				std::vector<uint8_t> code;
@@ -370,8 +379,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		};
 
-		/// Hooks the game's import of a HANDLE-first function only for calls on the given handles; a stub jumps straight to the import for the rest,
-		/// so no other thread can be left blocked inside the detour (and the hook's destructor waiting on it) when it goes away.
+		// Hooks a HANDLE-first import only for matching handles so unrelated threads bypass the detour.
 		class HandleFilteredImport final : public Misc::Hooks::Function<DWORD, HANDLE, DWORD> {
 			using Super = Misc::Hooks::Function<DWORD, HANDLE, DWORD>;
 
@@ -383,14 +391,14 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		public:
-			HandleFilteredImport(const char* szName, const char* szDllName, const char* szFunctionName)
-				: Super(szName, reinterpret_cast<FunctionType>(Utils::Win32::Process::Current().FindImportedFunction(GetModuleHandleW(nullptr), szDllName, szFunctionName, 0).first))
+			HandleFilteredImport(const char* name, const char* dllName, const char* functionName)
+				: Super(name, reinterpret_cast<FunctionType>(Utils::Win32::Process::Current().FindImportedFunction(GetModuleHandleW(nullptr), dllName, functionName, 0).first))
 				, m_stub(ExecutableAllocator()) {
 				if (m_pAddress)
 					m_bridge = *reinterpret_cast<FunctionType*>(m_pAddress);
 			}
 
-			/// Once, before SetHook; the handles are read by the stub in place, so they must outlive it unchanged.
+			// Must be called once before SetHook. The stub reads the handles array in place.
 			void SetHandles(std::span<const HANDLE> handles) {
 				auto& code = m_stub;
 				code.clear();
@@ -432,12 +440,12 @@ namespace XivAlexander::Apps::MainApp::Features {
 				try {
 					WriteAtomically(reinterpret_cast<void*>(m_pAddress), reinterpret_cast<void*>(m_bridge));
 				} catch (...) {
-					// Runs from a destructor; the slot stays hooked if it cannot be made writable.
+					// Best-effort restore from a destructor.
 				}
 			}
 		};
 
-		/// Instead of waking all, a job submit wakes one sleeping worker, and each woken worker wakes the next while work remains (game's own counters).
+		// Wakes one sleeping worker on submit and chains wakeups while queued work remains.
 		class JobWakeChain final : public FixBase {
 			static constexpr int32_t MaxWorkers = 256;  // a larger count is from a pool that is not set up yet
 
@@ -445,7 +453,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			std::optional<PointerFunctionOf<Resolved::JobPoolWakeAllFn>> m_wakeAll;
 			HandleFilteredImport m_wait{"kernel32!WaitForSingleObject", "kernel32.dll", "WaitForSingleObject"};
 
-			// Filled once: the wait hook's stub reads it in place, and threads in it may still do so after the hooks are gone.
+			// Filled once because the wait stub reads it in place, even after unhooking.
 			std::vector<HANDLE> m_workerEvents;
 			void* m_pool{};
 
@@ -475,7 +483,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				if (!enabled) {
 					m_hooks.clear();
 
-					// Sleeping workers are still inside the wait detour; a stock wake-all gets them out.
+					// Wake sleeping workers out of the wait detour.
 					(*m_wakeAll)(m_pool);
 					m_pool = nullptr;
 					SetStatus(FixState::Off);
@@ -504,7 +512,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// Whether the pool's workers all exist: everything the stock wake-all reads, which itself trusts the count.
+			// Checks that all worker threads and events are initialized before hooking.
 			[[nodiscard]] bool PoolReady(const uint8_t* pool) const {
 				const auto& layout = m_functions.Layout;
 				const auto threads = At<uint8_t* const*>(pool, layout.Threads);
@@ -515,7 +523,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				return std::all_of(threads, threads + count, [&layout](const uint8_t* thread) { return thread && At<HANDLE>(thread, layout.ThreadEvent); });
 			}
 
-			/// Wakes at most one sleeping worker. With bumpAwake, running workers also get another pass like the stock code.
+			// Wakes at most one sleeper, optionally bumping already-awake workers.
 			int WakeOne(void* jobPool, bool bumpAwake) const {
 				const auto& layout = m_functions.Layout;
 				const auto threads = At<uint8_t**>(jobPool, layout.Threads);
@@ -531,7 +539,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 					if (current >= layout.ThreadWakeLimit)
 						continue;
 
-					// Further sleepers are left to the chain; awake ones only get bumped by the submitter.
+					// Leave additional sleepers to the wake chain and only bump awake workers on submit.
 					if (current == 0 ? woken > 0 : !bumpAwake)
 						continue;
 
@@ -554,7 +562,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		};
 
-		/// Only the first pose sync walk of a frame is let through; the later ones, from each RenderView, find nothing dirtied in between.
+		// Runs only the first pose sync walk per frame since later RenderView walks find nothing dirty.
 		class SkeletonSyncDedupe final : public ToggledFix {
 			std::optional<PointerFunctionOf<Resolved::SkeletonPoseSyncWalkFn>> m_syncWalk;
 
@@ -595,11 +603,10 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		};
 
-		/// The culling setup's clear of the view visibility table is cut to the highest object slot ever used; slots above it were never written.
+		// Trims the view visibility clear count to the highest object slot ever occupied.
 		class CullingClearTrim final : public ToggledFix {
 			static constexpr int ObjectsPerWord = 32;
 
-			// Checks that the bitmask covers every slot.
 			Resolved::TrimCullingClearFunctions m_clear;
 			int m_highestWord = -1;
 
@@ -628,7 +635,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				if (!mask)
 					return;
 
-				// High water mark: never shrinks, so a slot that ever held an object keeps getting cleared.
+				// High-water mark that never shrinks so previously occupied slots stay cleared.
 				for (auto word = static_cast<int>(m_clear.ObjectMaskWords) - 1; word > m_highestWord; word--) {
 					if (mask[word]) {
 						m_highestWord = word;
@@ -642,10 +649,13 @@ namespace XivAlexander::Apps::MainApp::Features {
 					try {
 						WriteAtomically(m_clear.ClearCount, count);
 					} catch (const std::exception& e) {
-						// The count cannot follow new objects anymore; leave it at full if that still works.
+						// Restore full clear count on write failure if possible.
 						m_enabled = false;
 						SetStatus(FixState::Failed, e.what());
-						WriteAtomically(m_clear.ClearCount, m_clear.FullCount);
+						try {
+							WriteAtomically(m_clear.ClearCount, m_clear.FullCount);
+						} catch (const std::exception&) {
+						}
 						return;
 					}
 					SetStatus(FixState::On, std::format("clearing {} of {} slots", count, m_clear.FullCount));
@@ -653,14 +663,14 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// The culling setup only runs on the main thread too.
+			// Culling setup also runs only on the main thread.
 			void Apply(bool enabled) override {
 				if (!enabled)
 					WriteAtomically(m_clear.ClearCount, m_clear.FullCount);
 			}
 		};
 
-		/// The graphics small-object allocator's backing frees of non-slab blocks happen after the slab check releases its lock, instead of under it.
+		// Moves non-slab backing frees outside the small-object allocator lock.
 		class AllocatorFreeLock final : public ToggledFix {
 			// A wrong layout would hand slab blocks to the backing allocator and corrupt the heap.
 			Resolved::GraphicsAllocatorLayout m_layout;
@@ -705,7 +715,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				VirtualFunction<void(*)(void*, void*)>(backing, m_layout.BackingFreeSlot)(backing, block);
 			}
 
-			/// The original's test; needs the allocator lock, as the chunk table is reallocated when it grows.
+			// Requires the allocator lock because the chunk table reallocates on growth.
 			[[nodiscard]] bool IsSlabBlock(void* allocator, void* block) const {
 				const auto page = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(block) & ~static_cast<uintptr_t>(m_layout.PageMask));
 				const auto index = At<uint32_t>(page, m_layout.PageIndex);
@@ -717,9 +727,9 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		};
 
-		/// Staging blocks freed to the graphics allocator are pooled in power-of-two buckets via its vtable; they stay valid for the original Free after disabling.
+		// Pools freed graphics staging blocks in power-of-two buckets via vtable hooks.
 		class StagingPool final : public FixBase {
-			// Header marker of blocks the backing allocator hands out directly (no size); unvalidated, as that allocator is only known at run time. As of 7.56h.
+			// Backing-allocator direct-block header marker.
 			static constexpr ptrdiff_t DirectMarkerOffset = -0x10;
 			static constexpr uint16_t DirectMarker = 0xFFFF;
 
@@ -766,13 +776,21 @@ namespace XivAlexander::Apps::MainApp::Features {
 				}
 			};
 
-			// The vtable slots are plain function pointers; there is one instance at a time.
+			// Vtable slots are plain function pointers, so only one instance is active.
 			static inline std::atomic<StagingPool*> s_instance;
+			static inline std::atomic<int32_t> s_inFlight{0};
+			static inline std::atomic<AllocFn> s_originalAlloc{};
+			static inline std::atomic<FreeFn> s_originalFree{};
+			static inline std::atomic<TerminateFn> s_originalTerminate{};
 
 			Resolved::PoolStagingBlocksFunctions m_allocatorManager;
 			std::vector<std::unique_ptr<Bucket>> m_buckets;
 
 			void** m_vtable{};
+			bool m_enabled = false;
+			bool m_patchedTerminate = false;
+			bool m_patchedFree = false;
+			bool m_patchedAlloc = false;
 			TerminateFn m_originalTerminate{};
 			AllocFn m_originalAlloc{};
 			FreeFn m_originalFree{};
@@ -792,11 +810,15 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 			~StagingPool() override {
-				if (s_instance == this)
-					s_instance = nullptr;
+				RestoreBestEffort();
+				const auto allocator = m_target.exchange(nullptr);
+				StagingPool* expected = this;
+				s_instance.compare_exchange_strong(expected, nullptr, std::memory_order_seq_cst);
+				WaitForInFlight();
+				Drain(allocator);
 			}
 
-			[[nodiscard]] bool Enabled() const override { return !!m_vtable; }
+			[[nodiscard]] bool Enabled() const override { return m_enabled; }
 
 			void SetEnabled(bool enabled, const FrameState&) override {
 				m_waiting = false;
@@ -805,7 +827,10 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 				if (!enabled) {
 					Restore();
-					Drain();
+					m_enabled = false;
+					const auto allocator = m_target.exchange(nullptr);
+					WaitForInFlight();
+					Drain(allocator);
 					SetStatus(FixState::Off);
 					return;
 				}
@@ -832,13 +857,23 @@ namespace XivAlexander::Apps::MainApp::Features {
 				m_originalAlloc = reinterpret_cast<AllocFn>(table[slots.AllocSlot]);
 				m_originalFree = reinterpret_cast<FreeFn>(table[slots.FreeSlot]);
 				m_blockSize = reinterpret_cast<SizeFn>(table[slots.SizeSlot]);
+				s_originalTerminate.store(m_originalTerminate, std::memory_order_release);
+				s_originalAlloc.store(m_originalAlloc, std::memory_order_release);
+				s_originalFree.store(m_originalFree, std::memory_order_release);
 				m_vtable = table;
 				try {
 					WriteSlot(table, slots.TerminateSlot, &TerminateDetour);
+					m_patchedTerminate = true;
 					WriteSlot(table, slots.FreeSlot, &FreeDetour);
+					m_patchedFree = true;
 					WriteSlot(table, slots.AllocSlot, &AllocDetour);
+					m_patchedAlloc = true;
+					m_enabled = true;
 				} catch (const std::exception& e) {
-					Restore();
+					RestoreBestEffort();
+					const auto target = m_target.exchange(nullptr);
+					WaitForInFlight();
+					Drain(target);
 					SetStatus(FixState::Failed, e.what());
 					return;
 				}
@@ -851,16 +886,41 @@ namespace XivAlexander::Apps::MainApp::Features {
 				WriteAtomically(&table[slot], reinterpret_cast<void*>(function), PAGE_READWRITE);
 			}
 
+			static void WaitForInFlight() {
+				for (int i = 0; s_inFlight.load(std::memory_order_seq_cst) != 0; i++) {
+					if (i < 64)
+						YieldProcessor();
+					else
+						SwitchToThread();
+				}
+			}
+
 			static void* AllocDetour(void* allocator, uint64_t size, uint64_t alignment) {
-				return s_instance.load(std::memory_order_relaxed)->Alloc(allocator, size, alignment);
+				s_inFlight.fetch_add(1, std::memory_order_seq_cst);
+				const auto guard = xivres::util::on_dtor([] { s_inFlight.fetch_sub(1, std::memory_order_release); });
+				if (const auto self = s_instance.load(std::memory_order_seq_cst))
+					return self->Alloc(allocator, size, alignment);
+				if (const auto orig = s_originalAlloc.load(std::memory_order_acquire))
+					return orig(allocator, size, alignment);
+				return nullptr;
 			}
 
 			static void FreeDetour(void* allocator, void* block) {
-				s_instance.load(std::memory_order_relaxed)->Free(allocator, block);
+				s_inFlight.fetch_add(1, std::memory_order_seq_cst);
+				const auto guard = xivres::util::on_dtor([] { s_inFlight.fetch_sub(1, std::memory_order_release); });
+				if (const auto self = s_instance.load(std::memory_order_seq_cst))
+					self->Free(allocator, block);
+				else if (const auto orig = s_originalFree.load(std::memory_order_acquire))
+					orig(allocator, block);
 			}
 
 			static void TerminateDetour(void* allocator) {
-				s_instance.load(std::memory_order_relaxed)->Terminate(allocator);
+				s_inFlight.fetch_add(1, std::memory_order_seq_cst);
+				const auto guard = xivres::util::on_dtor([] { s_inFlight.fetch_sub(1, std::memory_order_release); });
+				if (const auto self = s_instance.load(std::memory_order_seq_cst))
+					self->Terminate(allocator);
+				else if (const auto orig = s_originalTerminate.load(std::memory_order_acquire))
+					orig(allocator);
 			}
 
 			void* Alloc(void* allocator, uint64_t size, uint64_t alignment) {
@@ -882,7 +942,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				if (block && allocator == m_target.load(std::memory_order_relaxed)
 					&& !(reinterpret_cast<uintptr_t>(block) & (PoolAlignment - 1))
 					&& At<uint16_t>(block, DirectMarkerOffset) != DirectMarker) {
-					// Slab element size or requested size; a block goes to the largest class it can hold, or is left alone past twice the top class.
+					// Pool blocks into the largest fitting class up to twice the top class size.
 					const auto size = m_blockSize(allocator, block);
 					if (size >= (1ULL << MinClassShift) && size < (2ULL << MaxClassShift)) {
 						const auto sizeClass = std::min(static_cast<int>(std::bit_width(size)) - 1, MaxClassShift) - MinClassShift;
@@ -896,7 +956,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 			void Terminate(void* allocator) {
 				if (allocator == m_target.load()) {
-					// Everything is about to be released wholesale; forget pooled blocks instead of freeing them.
+					// Drop pooled references because the allocator is releasing everything.
 					m_target = nullptr;
 					for (const auto& bucket : m_buckets)
 						bucket->Clear();
@@ -910,28 +970,53 @@ namespace XivAlexander::Apps::MainApp::Features {
 				if (!m_vtable)
 					return;
 
-				WriteSlot(m_vtable, m_allocatorManager.AllocSlot, m_originalAlloc);
-				WriteSlot(m_vtable, m_allocatorManager.FreeSlot, m_originalFree);
-				WriteSlot(m_vtable, m_allocatorManager.TerminateSlot, m_originalTerminate);
+				if (m_patchedAlloc) {
+					WriteSlot(m_vtable, m_allocatorManager.AllocSlot, m_originalAlloc);
+					m_patchedAlloc = false;
+				}
+				if (m_patchedFree) {
+					WriteSlot(m_vtable, m_allocatorManager.FreeSlot, m_originalFree);
+					m_patchedFree = false;
+				}
+				if (m_patchedTerminate) {
+					WriteSlot(m_vtable, m_allocatorManager.TerminateSlot, m_originalTerminate);
+					m_patchedTerminate = false;
+				}
 				m_vtable = nullptr;
 			}
 
-			void Drain() {
-				const auto allocator = m_target.exchange(nullptr);
+			void RestoreBestEffort() noexcept {
+				if (!m_vtable)
+					return;
+
+				const auto tryRestore = [this](bool& patched, size_t slot, auto original) {
+					if (!patched)
+						return;
+					try {
+						WriteSlot(m_vtable, slot, original);
+						patched = false;
+					} catch (...) {
+					}
+				};
+				tryRestore(m_patchedAlloc, m_allocatorManager.AllocSlot, m_originalAlloc);
+				tryRestore(m_patchedFree, m_allocatorManager.FreeSlot, m_originalFree);
+				tryRestore(m_patchedTerminate, m_allocatorManager.TerminateSlot, m_originalTerminate);
+				if (!m_patchedAlloc && !m_patchedFree && !m_patchedTerminate)
+					m_vtable = nullptr;
+			}
+
+			void Drain(void* allocator) {
 				for (const auto& bucket : m_buckets) {
 					for (void* block; bucket->TryPop(block);) {
 						if (allocator)
 							m_originalFree(allocator, block);
 					}
 				}
-
-				// Blocks still held by the game are genuine allocations and are freed normally later.
 			}
 		};
 
-		/// Minion follow AI is skipped for hidden minions, which Companion::Update still warps back to their owner when too far behind.
+		// Skips follow AI for hidden minions since Companion::Update still warps them when far.
 		class HiddenMinionFreeze final : public ToggledFix {
-			// where Companion::Update reads the render flags
 			size_t m_renderFlagsOffset{};
 			std::optional<PointerFunctionOf<Resolved::CompanionFollowFn>> m_follow;
 
@@ -964,10 +1049,10 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		};
 
-		/// Jumps over job list Prepare's second wait on its manual-reset event (both variants): only Prepare resets the event, so that wait always returns at once.
+		// Skips the redundant second wait on Prepare's manual-reset event.
 		class PrepareWaitSkip final : public ToggledFix {
-			static constexpr uint16_t CallIndirect = 0x15FF;  // FF 15
-			static constexpr uint16_t JumpOver = 0x04EB;  // EB 04: skips the rest of the 6 byte call
+			static constexpr uint16_t CallIndirect = 0x15FF;
+			static constexpr uint16_t JumpOver = 0x04EB;  // Short jump over the remaining 4 bytes of the 6-byte call.
 
 			Resolved::SkipPrepareWaitFunctions m_sites;
 
@@ -977,16 +1062,16 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// Any thread would do: a thread in Prepare runs either the call or the jump.
+			// Atomic 2-byte write so Prepare executes either the original call or the jump.
 			void Apply(bool enabled) override {
 				for (const auto site : {m_sites.ArrayList, m_sites.SingleItemList})
 					WriteAtomically(site, enabled ? JumpOver : CallIndirect);
 			}
 		};
 
-		/// RenderView's single-item BG instancing prep job runs inline at kick time via the list's claim and task functions, leaving the list as a worker would.
+		// Runs RenderView's BG instancing prep job inline at kick time.
 		class BgPrepInline final : public FixBase {
-			/// Queue entry as filled by the job list's describe and read by the workers; the state's size is not read from the game. As of 7.56h.
+			// Queue entry passed between Describe and job workers.
 			struct JobDescriptor {
 				void* Claim;
 				void* Owner;
@@ -1017,7 +1102,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 			[[nodiscard]] bool Enabled() const override { return m_enabled; }
 
-			/// The inline path runs only on the main thread inside RenderView, so it is never in flight here; the stock kick then finds a signaled list.
+			// Inline execution only runs on the main thread inside RenderView, never concurrently with toggling.
 			void SetEnabled(bool enabled, const FrameState& frame) override {
 				m_waiting = false;
 				if (!m_available || enabled == m_enabled)
@@ -1037,7 +1122,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 					return;
 				}
 
-				// What the workers pass to tasks, found the way they find it: through their pool.
+				// Worker task context obtained from the job pool.
 				const auto& pool = m_prep.Pool;
 				const auto jobPool = frame.TaskManager ? static_cast<uint8_t*>(frame.TaskManager) + pool.TaskManagerJobPool : nullptr;
 				const auto threads = jobPool ? At<uint8_t* const*>(jobPool, pool.Threads) : nullptr;
@@ -1063,12 +1148,12 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// Main thread, job workers, the action timeline thread and bone physics all kick: keep the filter cheap.
+			// Hot path called from multiple threads, so keep the fast filter cheap.
 			uint32_t KickDetour(void* taskManager, void* jobList) {
 				if (jobList != m_prepList || taskManager != m_taskManager || GetCurrentThreadId() != m_mainThreadId)
 					return m_kick->bridge(taskManager, jobList);
 
-				// Same job list calls as the kick: item count, prepare (waits for the previous run, resets counters), describe.
+				// Mirrors stock kick sequence (count, prepare, describe).
 				if (!VirtualFunction<uint32_t(*)(void*)>(jobList, m_prep.ListCountSlot)(jobList))
 					return 0;
 
@@ -1076,7 +1161,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				JobDescriptor descriptor{};
 				VirtualFunction<JobDescriptor*(*)(void*, JobDescriptor*)>(jobList, m_prep.ListDescribeSlot)(jobList, &descriptor);
 
-				// Same steps as InnerThread::Run: claim a task, run it with the pool context.
+				// Claims and runs each task with the pool context.
 				const auto& run = m_prep.Run;
 				while (true) {
 					void** argument = nullptr;
@@ -1098,7 +1183,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		};
 
-		/// Both hidden-bar sites of the hotbar update jump over PrepareSlotForRender, whose output is unread for them; a bar shown later is prepared that frame.
+		// Skips PrepareSlotForRender for hidden hotbars until they become visible.
 		class HiddenHotbarSkip final : public ToggledFix {
 			Resolved::SkipHiddenHotbarsFunctions m_sites;
 			uint16_t m_barOriginal{};
@@ -1120,26 +1205,25 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// The hotbar update runs on the main thread too, so the code is never mid-execution while it changes.
+			// Hotbar update runs on the main thread, never concurrently with patching.
 			void Apply(bool enabled) override {
-				// Jumps past the prepare call.
 				const auto jump = static_cast<uint16_t>(0xEB | (m_sites.Length - 2) << 8);
 				WriteAtomically(m_sites.Bar, enabled ? jump : m_barOriginal);
 				WriteAtomically(m_sites.CrossBar, enabled ? jump : m_crossBarOriginal);
 			}
 		};
 
-		/// Each attach depth level of the animation tail runs on the submit's parallel-for group, joined between levels; same-depth skeletons are independent.
+		// Runs each animation tail attach-depth level in parallel on the submit group.
 		class AnimTailParallel final : public ToggledFix {
-			static constexpr int32_t MinParallel = 16;  // smaller depth levels run serially
+			static constexpr int32_t MinParallel = 16;
 
-			// The animation update's tail entries; nothing reads their stride in a way that can be captured. As of 7.56h.
+			// Animation tail entry.
 			struct Entry {
 				void* Skeleton;
 				int32_t Depth;
 			};
 
-			// TailJob is a plain function pointer the workers call; there is one instance at a time.
+			// TailJob is a plain function pointer, so only one instance is active.
 			static inline std::atomic<AnimTailParallel*> s_instance;
 			static inline float s_jobDeltaTime;
 			static inline thread_local bool s_inUpdate;
@@ -1148,7 +1232,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			Resolved::ParallelAnimTailFunctions m_functions;
 			std::optional<PointerFunctionOf<Resolved::AnimationUpdateFn>> m_update;
 			std::optional<PointerFunctionOf<Resolved::AnimationTailFn>> m_tail;
-			// What the group holds when only this thread appends: the append stores through null past the last chunk.
+			// Capacity limit before the game's single-thread append overflows past the last chunk.
 			int32_t m_maxSkeletons{};
 			std::vector<void*> m_mainOnly;
 
@@ -1174,7 +1258,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// The animation update runs on the main thread too, so a toggle never lands inside the tail loop.
+			// Animation update runs on the main thread, never concurrently with toggling.
 			void Apply(bool enabled) override {
 				if (enabled) {
 					m_hooks += m_tail->SetHook([this](void* skeleton, float deltaTime) { TailDetour(skeleton, deltaTime); });
@@ -1191,7 +1275,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				s_inUpdate = false;
 			}
 
-			/// The first tail call of the loop runs the whole sorted batch; the loop's later calls return at once.
+			// First call in the loop runs the whole sorted batch and skips subsequent calls.
 			void TailDetour(void* skeleton, float deltaTime) {
 				if (!s_inUpdate)
 					return m_tail->bridge(skeleton, deltaTime);
@@ -1203,7 +1287,6 @@ namespace XivAlexander::Apps::MainApp::Features {
 				const auto entries = static_cast<const Entry*>(m_functions.Entries);
 				const auto base = *m_functions.SubmitBase;
 				if (count <= 0 || count > m_maxSkeletons || entries[0].Skeleton != skeleton || !base) {
-					// unexpected state: let the stock loop do everything
 					s_inUpdate = false;
 					return m_tail->bridge(skeleton, deltaTime);
 				}
@@ -1237,7 +1320,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				}
 
 				if (jobCount) {
-					// Same sequence as the animation submit: publish the writers' block counts, arm, kick, help, wait, reset.
+					// Mirrors the stock animation submit sequence (flush, arm, kick, help, wait, reset).
 					const auto& layout = m_functions.Group;
 					FlushWriters(group);
 					s_jobDeltaTime = deltaTime;
@@ -1289,7 +1372,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				}
 			}
 
-			/// Leaves every writer without a block, and looking full, so that its next append claims a new one.
+			// Marks every writer full without a block so the next append claims a fresh block.
 			void ResetWriters(uint8_t* group) const {
 				FlushWriters(group);
 				const auto& layout = m_functions.Group;
@@ -1300,9 +1383,9 @@ namespace XivAlexander::Apps::MainApp::Features {
 				}
 			}
 
-			/// Ground ray casts (BG collision) and animation control removals are only done on the main thread.
+			// Ground ray casts and pending control removals must stay on the main thread.
 			[[nodiscard]] bool NeedsMainThread(void* skeleton) const {
-				// The tail's own test, minus its ScheduleManagement check: that only keeps a few more skeletons on the main thread.
+				// Matches the tail's main-thread test without ScheduleManagement.
 				if (const auto ground = At<const void*>(skeleton, m_functions.SkeletonGround); ground && m_functions.GroundRayActive(ground))
 					return true;
 
@@ -1317,24 +1400,32 @@ namespace XivAlexander::Apps::MainApp::Features {
 				return false;
 			}
 
-			/// Job worker or main help loop: one skeleton per item.
+			// Worker callback processing one skeleton per item.
 			static void TailJob(void* context, void** item) {
-				s_instance.load(std::memory_order_relaxed)->m_tail->bridge(*item, s_jobDeltaTime);
+				if (const auto self = s_instance.load(std::memory_order_relaxed))
+					self->m_tail->bridge(*item, s_jobDeltaTime);
 			}
 		};
 
-		/// Camera culling's single character item is split into chunks for its owner and every thread done with its own item; the job only reads its item.
+		// Splits camera culling's single character item into chunks shared with idle workers.
 		class CharacterCullSplit final : public ToggledFix {
 			static constexpr size_t MaxItemSize = 0x80;
 			static constexpr int32_t Chunk = 16;
 
-			/// One character item is in flight at a time: the culling runs one view at a time and joins before returning.
+			enum class CullState : int32_t {
+				Idle,
+				Claiming,
+				Active,
+			};
+
+			// Shared state for the active character cull item.
 			struct Shared {
 				void* CullingManager{};
 				uint8_t Item[MaxItemSize]{};
 				int32_t Total{};
-				std::atomic<int32_t> Next;
-				std::atomic<int32_t> Active;
+				std::atomic<int32_t> Next{0};
+				std::atomic<CullState> State{CullState::Idle};
+				std::atomic<int32_t> Helpers{0};
 			};
 
 			Resolved::SplitCharacterCullingFunctions m_functions;
@@ -1357,8 +1448,18 @@ namespace XivAlexander::Apps::MainApp::Features {
 				m_available = true;
 			}
 
+			~CharacterCullSplit() override {
+				m_hooks.clear();
+				for (int i = 0; m_shared.State.load(std::memory_order_acquire) != CullState::Idle || m_shared.Helpers.load(std::memory_order_acquire) != 0; i++) {
+					if (i < 64)
+						YieldProcessor();
+					else
+						SwitchToThread();
+				}
+			}
+
 		private:
-			/// An owner already inside the detour finishes every chunk, so disabling mid-frame only stops new help.
+			// Disabling stops new help while any active owner still drains its chunks.
 			void Apply(bool enabled) override {
 				if (enabled)
 					m_hooks += m_cullJob->SetHook([this](void* cullingManager, uint8_t* item) { return CullJobDetour(cullingManager, item); });
@@ -1366,22 +1467,36 @@ namespace XivAlexander::Apps::MainApp::Features {
 					m_hooks.clear();
 			}
 
-			/// Job workers and the main thread's help loop.
+			// Runs on job workers and the main thread help loop.
 			int64_t CullJobDetour(void* cullingManager, uint8_t* item) {
-				if (item[0] == m_functions.CharacterItemType && At<uint32_t>(item, m_functions.CountOffset) > Chunk && !m_shared.Active.load()) {
-					std::memcpy(m_shared.Item, item, m_functions.ItemSize);
-					m_shared.CullingManager = cullingManager;
-					m_shared.Total = static_cast<int32_t>(At<uint32_t>(item, m_functions.CountOffset));
-					m_shared.Next = 0;
-					m_shared.Active = 1;
-					Help();
-					m_shared.Active = 0;
-					return 0;
+				if (item[0] == m_functions.CharacterItemType && At<uint32_t>(item, m_functions.CountOffset) > Chunk) {
+					auto expected = CullState::Idle;
+					if (m_shared.State.compare_exchange_strong(expected, CullState::Claiming, std::memory_order_acq_rel)) {
+						std::memcpy(m_shared.Item, item, m_functions.ItemSize);
+						m_shared.CullingManager = cullingManager;
+						m_shared.Total = static_cast<int32_t>(At<uint32_t>(item, m_functions.CountOffset));
+						m_shared.Next.store(0, std::memory_order_relaxed);
+						m_shared.State.store(CullState::Active, std::memory_order_release);
+						Help();
+						m_shared.State.store(CullState::Claiming, std::memory_order_seq_cst);
+						for (int i = 0; m_shared.Helpers.load(std::memory_order_seq_cst) != 0; i++) {
+							if (i < 64)
+								YieldProcessor();
+							else
+								SwitchToThread();
+						}
+						m_shared.State.store(CullState::Idle, std::memory_order_release);
+						return 0;
+					}
 				}
 
 				const auto result = m_cullJob->bridge(cullingManager, item);
-				if (m_shared.Active.load())
-					Help();
+				if (m_shared.State.load(std::memory_order_acquire) == CullState::Active) {
+					m_shared.Helpers.fetch_add(1, std::memory_order_seq_cst);
+					if (m_shared.State.load(std::memory_order_seq_cst) == CullState::Active)
+						Help();
+					m_shared.Helpers.fetch_sub(1, std::memory_order_release);
+				}
 
 				return result;
 			}
@@ -1389,6 +1504,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			void Help() {
 				uint8_t local[MaxItemSize];
 				std::memcpy(local, m_shared.Item, m_functions.ItemSize);
+				const auto cullingManager = m_shared.CullingManager;
 				const auto start = At<uint32_t>(local, m_functions.StartOffset);
 				const auto total = m_shared.Total;
 				while (true) {
@@ -1398,12 +1514,12 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 					At<uint32_t>(local, m_functions.StartOffset) = start + static_cast<uint32_t>(i);
 					At<uint32_t>(local, m_functions.CountOffset) = static_cast<uint32_t>(std::min(Chunk, total - i));
-					m_cullJob->bridge(m_shared.CullingManager, local);
+					m_cullJob->bridge(cullingManager, local);
 				}
 			}
 		};
 
-		/// The cell culling and culling setup tail groups' block help is routed to the engine's existing per-item claim variant, spreading their few items wider.
+		// Routes culling cell and setup block help to the engine's per-item claim variant.
 		class CullPerItemClaim final : public ToggledFix {
 			Resolved::PerItemCullingClaimsFunctions m_groups;
 			std::optional<PointerFunctionOf<Resolved::ParallelForHelpFn>> m_cellHelp;
@@ -1422,7 +1538,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// All threads in a fork-join must use the same claim mode; these groups only run, fully joined, inside rendering, which is not running now.
+			// Safe to toggle at frame start because these fork-join groups only run during rendering.
 			void Apply(bool enabled) override {
 				if (enabled) {
 					m_hooks += m_cellHelp->SetHook([this](void* group) { HelpDetour(group, m_groups.CellGroupOffset, m_groups.CellHelpPerItem, *m_cellHelp); });
@@ -1440,7 +1556,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		};
 
-		/// PostTick's command list gather, copying only used entries and skipping the stable sort when already in key order; output matches the game's exactly.
+		// Copies only used command list entries and skips sorting when already ordered.
 		class GatherUsedBytes final : public ToggledFix {
 			Resolved::GatherUsedCommandsFunctions m_functions;
 			std::optional<PointerFunctionOf<Resolved::CommandListGatherFn>> m_gather;
@@ -1457,7 +1573,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 		private:
-			/// Output is identical either way, so a toggle in the middle of PostTick would be harmless.
+			// Safe to toggle anytime because output matches the stock gather.
 			void Apply(bool enabled) override {
 				if (enabled) {
 					m_hooks += m_gather->SetHook([this](void* device, uint32_t list, uint8_t** cursor, uint32_t* remaining, uint8_t** results, uint32_t* counts, uint32_t* total) {
@@ -1468,7 +1584,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 				}
 			}
 
-			/// Main thread, PostTick, after every producer has been joined.
+			// Runs on the main thread in PostTick after producers join.
 			uint64_t GatherDetour(void* device, uint32_t list, uint8_t** cursor, uint32_t* remaining, uint8_t** results, uint32_t* counts, uint32_t* total) {
 				if (!*cursor)
 					return m_gather->bridge(device, list, cursor, remaining, results, counts, total);
@@ -1479,7 +1595,6 @@ namespace XivAlexander::Apps::MainApp::Features {
 				const auto contextArray = At<uint8_t*>(device, layout.ContextArray);
 				*total = 0;
 				for (uint32_t i = 0; i < contexts; i++) {
-					// first block, write pointer, free slots, blocks
 					const auto descriptor = contextArray + i * layout.ContextSize + layout.Lists + list * layout.ListSize;
 					const auto blocks = At<uint32_t>(descriptor, layout.ListBlocks);
 					counts[i] = 0;
@@ -1518,6 +1633,9 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 			[[nodiscard]] bool IsSorted(const uint8_t* entries, uint32_t count) const {
+				if (count <= 1)
+					return true;
+
 				const auto entrySize = m_functions.Layout.EntrySize;
 				auto previous = At<uint32_t>(entries, 0);
 				for (uint32_t i = 1; i < count; i++) {
@@ -1549,7 +1667,7 @@ struct XivAlexander::Apps::MainApp::Features::CrowdFix::Implementation {
 	std::array<bool, FixCount> Pending{};
 	std::atomic_bool AnyPending = true;
 
-	// Held while fixes are toggled or updated; normally only ever taken by the main thread.
+	// Serializes fix toggles and updates across main thread and teardown.
 	std::mutex ApplyMtx;
 	FrameState Frame;
 	std::atomic<DWORD> MainThreadId{};
@@ -1557,7 +1675,6 @@ struct XivAlexander::Apps::MainApp::Features::CrowdFix::Implementation {
 
 	xivres::util::on_dtor::multi Cleanup;
 
-	// The overall status is settled here, before anything can listen.
 	Implementation(const std::function<bool(Fix)>& initiallyEnabled, std::function<void()> notifyStatusChange)
 		: Logger(Misc::Logger::Acquire())
 		, NotifyStatusChange(std::move(notifyStatusChange)) {
@@ -1580,7 +1697,7 @@ struct XivAlexander::Apps::MainApp::Features::CrowdFix::Implementation {
 		Create<CullPerItemClaim>(Fix::PerItemCullingClaims);
 		Create<GatherUsedBytes>(Fix::GatherUsedCommands);
 
-		// Like CrowdFix's Framework.Update: main thread, before the frame's tasks, so outside DeviceDX11::PostTick, which some fixes patch.
+		// Runs on the main thread before frame tasks and outside DeviceDX11::PostTick.
 		Resolved::FixDriverFunctions driver;
 		if (const auto status = Resolved::FixDriver.Resolve(driver); status != ResolveError::Ok) {
 			Unusable = status.Detail;
@@ -1600,7 +1717,6 @@ struct XivAlexander::Apps::MainApp::Features::CrowdFix::Implementation {
 			AnyPending = true;
 		}
 
-		// Let the main thread undo everything at the start of its next frame, as it does every toggle.
 		if (const auto mainThreadId = MainThreadId.load(); ExecuteAllTasks && mainThreadId && mainThreadId != GetCurrentThreadId()) {
 			for (auto i = 0; i < 100 && AnyPending; i++)
 				Sleep(10);
@@ -1608,14 +1724,13 @@ struct XivAlexander::Apps::MainApp::Features::CrowdFix::Implementation {
 
 		Cleanup.clear();
 
-		// The main thread is on this thread, or is not running frames anymore.
 		{
 			const auto lock = std::lock_guard(ApplyMtx);
 			if (AnyPending.exchange(false))
 				Apply();
 		}
 
-		// Threads may still be inside a detour or patched code; let them leave.
+		// Allow threads still inside detours or patched code to exit.
 		if (EverEnabled)
 			Sleep(200);
 
@@ -1675,12 +1790,11 @@ struct XivAlexander::Apps::MainApp::Features::CrowdFix::Implementation {
 			try {
 				fix.SetEnabled(desired[i], Frame);
 			} catch (const std::exception& e) {
-				// The fixes change their state only once their writes went through.
 				Logger->Format<LogLevel::Warning>(LogCategory::General, "CrowdFix: fix {} could not be turned {}: {}", i, desired[i] ? "on" : "off", e.what());
 			}
 			EverEnabled |= fix.Enabled();
 
-			// The job pool and the graphics allocator may not exist yet right after login; keep retrying until they do.
+			// Keep retrying fixes waiting on game objects not created until after login.
 			if (desired[i] && !fix.Enabled() && fix.Waiting()) {
 				const auto lock = std::lock_guard(DesiredMtx);
 				Pending[i] = true;

@@ -67,7 +67,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				return slot->path_spec().text();
 			}
 
-			// use a future reservation
 			slot->swap_stream(nullptr);
 			poolIt->second[space].emplace_back(std::move(slot));
 			m_held.erase(held);
@@ -99,18 +98,29 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		const auto lock = std::lock_guard(m_mtx);
 
 		const auto packKey = PackKey(requested);
-		const auto key = std::format("{}:{:08x}/{:08x}/{:08x}", packKey, target.path_hash(), target.name_hash(), target.full_path_hash());
-		if (const auto it = m_lent.find(key); it != m_lent.end())
-			return it->second.second->path_spec().text();
-
 		const auto poolIt = m_pools.find(packKey);
+		const auto wanted = static_cast<uint64_t>(stream->size());
+		const auto key = std::format("{}:{:08x}/{:08x}/{:08x}", packKey, target.path_hash(), target.name_hash(), target.full_path_hash());
+		if (const auto it = m_lent.find(key); it != m_lent.end()) {
+			auto& [space, slot] = it->second;
+			if (space >= wanted) {
+				slot->swap_stream(stream);
+				return slot->path_spec().text();
+			}
+
+			slot->swap_stream(nullptr);
+			if (poolIt != m_pools.end())
+				poolIt->second[space].emplace_back(std::move(slot));
+			m_lent.erase(it);
+		}
+
 		if (poolIt == m_pools.end())
 			return {};
 
-		auto [space, slot] = Take(poolIt->second, static_cast<uint64_t>(stream->size()));
+		auto [space, slot] = Take(poolIt->second, wanted);
 		if (!slot) {
 			m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
-				"{}: needs {} bytes in {} and no stand-in is large enough or free", target, stream->size(), packKey);
+				"{}: needs {} bytes in {} and no stand-in is large enough or free", target, wanted, packKey);
 			return {};
 		}
 
@@ -119,6 +129,20 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		m_logger->Format(LogCategory::VirtualSqPacks, "{} lent to {} as {}", target, packKey, path);
 		m_lent.emplace(key, std::make_pair(space, std::move(slot)));
 		return path;
+	}
+
+	bool FutureReservations::HasStandIn(const xivres::path_spec& pathSpec, uint64_t size) const {
+		const auto lock = std::lock_guard(m_mtx);
+		if (const auto held = m_held.find(pathSpec); held != m_held.end() && held->second.first >= size)
+			return true;
+
+		const auto poolIt = m_pools.find(PackKey(pathSpec));
+		if (poolIt == m_pools.end())
+			return false;
+
+		return std::ranges::any_of(poolIt->second, [size](const auto& entry) {
+			return entry.first >= size && !entry.second.empty();
+		});
 	}
 
 	void FutureReservations::Release(const xivres::path_spec& pathSpec) const {

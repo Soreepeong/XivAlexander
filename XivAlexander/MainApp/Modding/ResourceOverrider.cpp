@@ -10,7 +10,6 @@
 #include "MainApp/Modding/TextHooks.h"
 #include "MainApp/Modding/VirtualSqPacks.h"
 #include "Config.h"
-#include "Misc/DebuggerDetectionDisabler.h"
 #include "Misc/Logger.h"
 #include "XivAlexander.h"
 
@@ -18,10 +17,10 @@ struct XivAlexander::Apps::MainApp::Features::Modding::ResourceOverrider::Implem
 	App& App;
 	const std::shared_ptr<Config> Config;
 	const std::shared_ptr<Misc::Logger> Logger;
-	const std::shared_ptr<Misc::DebuggerDetectionDisabler> AntiDebugger;
 	const std::filesystem::path SqpackPath;
 	SqpackRebuildLock IoGate;
 	std::optional<VirtualSqPacks> Sqpacks;
+	std::atomic<const VirtualSqPacks*> ReadySqpacks = nullptr;
 	std::atomic_bool SqpacksFailed = false;
 	std::optional<PathRewriter> Rewriter;
 	std::optional<SqpackFileHooks> FileHooks;
@@ -36,7 +35,6 @@ struct XivAlexander::Apps::MainApp::Features::Modding::ResourceOverrider::Implem
 		: App(app)
 		, Config(Config::Acquire())
 		, Logger(Misc::Logger::Acquire())
-		, AntiDebugger(Misc::DebuggerDetectionDisabler::Acquire())
 		, SqpackPath(Utils::Win32::Process::Current().PathOf().remove_filename() / L"sqpack") {
 
 		if (!Dll::IsLoadedFromEntryPoint())
@@ -51,6 +49,7 @@ struct XivAlexander::Apps::MainApp::Features::Modding::ResourceOverrider::Implem
 		VirtualSqPackInitThread = Utils::Win32::Thread(L"VirtualSqPackInitThread", [this] {
 			try {
 				Sqpacks.emplace(App, SqpackPath, IoGate, static_cast<HANDLE>(StopInitEvent));
+				ReadySqpacks.store(&*Sqpacks, std::memory_order_release);
 			} catch (const std::exception& e) {
 				SqpacksFailed = true;
 				if (StopInitEvent.Wait(0) == WAIT_OBJECT_0)
@@ -68,7 +67,7 @@ struct XivAlexander::Apps::MainApp::Features::Modding::ResourceOverrider::Implem
 				return Sqpacks ? Sqpacks->OpenStream(path) : nullptr;
 			});
 
-			Rewriter.emplace(SqpackPath.parent_path(), Sqpacks);
+			Rewriter.emplace(SqpackPath.parent_path(), ReadySqpacks);
 			LookupHooks.emplace(*Rewriter);
 			TextHooks.emplace();
 		} catch (...) {
@@ -84,7 +83,6 @@ struct XivAlexander::Apps::MainApp::Features::Modding::ResourceOverrider::Implem
 		TextHooks.reset();
 	}
 
-	// The init thread uses the members, so it has to finish before they go.
 	void StopInitThread() {
 		if (!VirtualSqPackInitThread)
 			return;

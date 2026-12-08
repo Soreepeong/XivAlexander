@@ -2,6 +2,7 @@
 
 #include <FontChanger.FixedSizeFont/directwrite_fixed_size_font.h>
 
+#include "Config/FontReplacementConfigs.h"
 #include "MainApp/FontReplacement/Fonts/Enums/SubpixelOrder.h"
 #include "MainApp/FontReplacement/Fonts/Records/RasterGlyph.h"
 #include "MainApp/FontReplacement/Utilities/Matrix2x2.h"
@@ -24,7 +25,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		IDWriteFactory7* m_factory;
 		FreeTypeGlyphRasterizer& m_freeType;
 		SubpixelOrder m_subpixelOrder = SubpixelOrder::None;
-		bool m_verticalWithFreeType = true;
+		FontReplacementVerticalSubpixelRenderer m_verticalRenderer = FontReplacementVerticalSubpixelRenderer::FreeType;
 
 	public:
 		DirectWriteGlyphRasterizer(IDWriteFactory7* factory, FreeTypeGlyphRasterizer& freeType)
@@ -34,14 +35,11 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		DirectWriteGlyphRasterizer(const DirectWriteGlyphRasterizer&) = delete;
 		DirectWriteGlyphRasterizer& operator=(const DirectWriteGlyphRasterizer&) = delete;
 
-		// Game thread, before glyphs are made again.
 		[[nodiscard]] SubpixelOrder GetSubpixelOrder() const { return m_subpixelOrder; }
 		void SetSubpixelOrder(SubpixelOrder order) { m_subpixelOrder = order; }
 
-		// DirectWrite has no ClearType for vertical stripes, so without FreeType it draws them turned a quarter; set on the game thread, before glyphs are
-		// made again.
-		[[nodiscard]] bool VerticalWithFreeType() const { return m_verticalWithFreeType; }
-		void SetVerticalWithFreeType(bool value) { m_verticalWithFreeType = value; }
+		[[nodiscard]] FontReplacementVerticalSubpixelRenderer VerticalSubpixelRenderer() const { return m_verticalRenderer; }
+		void SetVerticalSubpixelRenderer(FontReplacementVerticalSubpixelRenderer value) { m_verticalRenderer = value; }
 
 		// originX is the pen's fraction of a pixel so that a cluster lands where shaping put it, and originY places the baseline for glyph merging.
 		[[nodiscard]] RasterGlyph RasterizeRun(

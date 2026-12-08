@@ -26,7 +26,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		return a = a | b;
 	}
 
-	// Whether scope includes all of what part does.
 	[[nodiscard]] constexpr bool Includes(ResetScope scope, ResetScope part) {
 		return (static_cast<uint32_t>(scope) & static_cast<uint32_t>(part)) == static_cast<uint32_t>(part);
 	}

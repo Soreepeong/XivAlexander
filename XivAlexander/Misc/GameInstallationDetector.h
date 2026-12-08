@@ -54,16 +54,16 @@ namespace XivAlexander::Misc::GameInstallationDetector {
 		bool Shortcuts = true;
 	};
 
-	/// Cheap sources only; nothing here reads signatures. Shortcut scanning needs COM initialized on the calling thread.
+	// Collects candidates without reading signatures; shortcut scanning needs COM initialized on the calling thread.
 	std::vector<InstallationCandidate> CollectCandidates(const CollectOptions& options, std::stop_token stop = {});
 
-	/// Walks up from path to the folder that has game\ffxivgame.ver and game\ffxiv_dx11.exe.
+	// Walks up from path to find a directory containing game\ffxivgame.ver and game\ffxiv_dx11.exe.
 	std::optional<std::filesystem::path> FindRootStructurally(std::filesystem::path path, int maxLevels = 6);
 
-	/// Roots in dir or up to depth levels below it, for a picked parent folder such as "SquareEnix".
+	// Finds installation roots within dir up to depth levels deep.
 	std::vector<std::filesystem::path> FindRootsBelow(const std::filesystem::path& dir, int depth = 2);
 
-	/// Identity of a folder that survives junctions, subst drives, 8.3 names and case; nullopt if it cannot be read.
+	// Folder identity surviving junctions, subst drives, 8.3 names, and casing, or nullopt on error.
 	std::optional<FILE_ID_INFO> GetDirectoryId(const std::filesystem::path& dir);
 
 	enum class ManagedDllKind {
@@ -90,9 +90,8 @@ namespace XivAlexander::Misc::GameInstallationDetector {
 		std::vector<std::filesystem::path> ChainDlls;  // in xivalex.chaindll.*
 		bool HasLeftoverTempFiles = false;
 
-		/// The 64-bit XivAlexander DLL the game will load, if any.
 		[[nodiscard]] const ManagedDll* Installed() const;
-		/// Any XivAlexander DLL, including a stale 32-bit one; what Uninstall can remove.
+		// Returns true for any XivAlexander DLL including stale 32-bit files that Uninstall removes.
 		[[nodiscard]] bool HasAnyXivAlexander() const;
 	};
 
@@ -108,12 +107,12 @@ namespace XivAlexander::Misc::GameInstallationDetector {
 		[[nodiscard]] bool IsSameAs(const FoundInstallation& r) const;
 	};
 
-	/// Reads version and region of a root; never throws for an unknown region, only for a missing game.
+	// Reads version and region, leaving Region as Unspecified if unknown and throwing only if game files are missing.
 	FoundInstallation ResolveInstallation(const std::filesystem::path& root);
 
-	/// Collects, deduplicates by game folder identity, then resolves each root and reports it as soon as it is known.
+	// Collects, deduplicates by folder identity, and streams each resolved installation to onFound.
 	void FindInstallations(const CollectOptions& options, const std::function<void(FoundInstallation)>& onFound, std::stop_token stop = {});
 
-	/// File names of game and launcher programs, lowercase.
+	// Lowercase executable names of supported game and launcher programs.
 	const std::vector<std::wstring>& GameProgramNames();
 }

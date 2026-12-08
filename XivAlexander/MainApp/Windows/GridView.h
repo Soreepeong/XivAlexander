@@ -3,92 +3,93 @@
 #include "Utils/Win32/Closeable.h"
 
 namespace XivAlexander::Apps::MainApp::Window {
-	/// Spreadsheet-like report list view: arrows move the current cell; F2, Enter, a click on it, double click or typing edit it (Enter or leaving
-	/// applies, Esc cancels, Tab applies and moves on); Space or click toggles checkboxes; drag or Ctrl+Up/Down reorders rows.
+	/// Report list view with inline cell editing, checkboxes, and row reordering.
 	class GridView {
 	public:
 		enum class CellKind {
 			ReadOnly,
 			Check,
 			Text,
-			ComboEdit,  // Text, or one of the choices.
-			ComboChoice,  // One of the choices.
+			ComboEdit,
+			ComboChoice,
 		};
 
 		struct Column {
 			std::wstring Title;
 			CellKind Kind = CellKind::Text;
-			int Width = 100;  // At 100% zoom; the fill column takes what is left, but no less than this.
-			bool Fill = false;  // The last column if no column is.
+			int Width = 100;  // Width at 100% zoom, and minimum width for the fill column.
+			bool Fill = false;  // Defaults to the last column if none is set.
 			std::function<std::vector<std::wstring>(size_t row)> GetChoices;
 		};
 
-		/// Row indices are the owner's.
 		struct Source {
 			std::function<size_t()> GetRowCount;
 			std::function<std::wstring(size_t row, size_t column)> GetText;
-			std::function<std::wstring(size_t row, size_t column)> GetEditText;  // What an editor starts with; GetText if none.
+			std::function<std::wstring(size_t row, size_t column)> GetEditText;  // Initial editor text when different from GetText.
 			std::function<bool(size_t row, size_t column)> GetChecked;
-			std::function<bool(size_t row, size_t column)> IsEditable;  // All cells but read-only columns if none.
+			std::function<bool(size_t row, size_t column)> IsEditable;  // Defaults to all non-read-only cells.
 
-			// Return false to refuse; the editor stays, if it can.
+			// Return false to reject the edit.
 			std::function<bool(size_t row, size_t column, const std::wstring& text)> SetText;
 			std::function<void(size_t row, size_t column, bool checked)> SetChecked;
 
-			// Moves a row to be before the row now at the index to (the row count for last). Rows can't be moved if none.
+			// Moves a row to before index `to` (row count means end). Disables reordering when unset.
 			std::function<void(size_t from, size_t to)> MoveRow;
 
-			// A double click on a row, or Enter on a cell that can't be edited; editing the cell if none.
+			// Invoked on row double-click or Enter on non-editable cells. Defaults to editing.
 			std::function<void(size_t row)> Activate;
 
-			// A double click on a cell; true if handled, else as above. If set, a click on the current cell edits it only once it isn't a double click.
+			// Return true if handled. When set, single-click editing waits past the double-click time.
 			std::function<bool(size_t row, size_t column)> DoubleClick;
 
 			std::function<void(size_t row, POINT ptScreen)> ShowContextMenu;
 
-			// Called after the list is done with its own notification.
 			std::function<void(std::optional<size_t> row)> SelectionChanged;
 
-			// Rows may be selected together, with Ctrl and Shift; a check box of a selected row then sets those of all.
+			// Toggling a selected row's checkbox applies to all selected rows.
 			bool MultiSelect = false;
-			// Sets a check box of several rows at once; SetChecked for each if none.
+			// Batch checkbox toggle. Falls back to per-row SetChecked.
 			std::function<void(const std::vector<size_t>& rows, size_t column, bool checked)> SetCheckedRows;
 
-			// A key pressed in the list, not editing; true if handled.
+			// Return true if handled.
 			std::function<bool(UINT vk)> KeyDown;
 
-			// Shown in the middle of the list while it has no rows; call Refresh after it changes.
+			// Empty-state text. Call Refresh after it changes.
 			std::function<std::wstring()> GetEmptyText;
 		};
 
 	private:
 		using Brush = Utils::Win32::Brush;
+		using Theme = Utils::Win32::Closeable<HTHEME, CloseThemeData>;
 
 		const std::vector<Column> m_columns;
 		const Source m_source;
 
-		HWND m_hWnd{};  // Holds the list.
+		HWND m_hWnd{};
 		HWND m_hList{};
 		HFONT m_hFont{};
 		double m_zoom = 1;
 		bool m_dark = false;
 		Brush m_backgroundBrush;
+		Brush m_foregroundBrush;
+		Theme m_buttonTheme;
+		std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 
 		size_t m_row = 0;
 		size_t m_column = 0;
 
 		struct Editor {
 			HWND Window{};
-			HWND Input{};  // Gets the keys: the window, or the edit of an editable combo box.
+			HWND Input{};  // Keyboard target (the editor itself, or the edit child of an editable combo box).
 			size_t Row{};
 			size_t Column{};
 		};
 		std::optional<Editor> m_editor;
 		bool m_endingEdit = false;
-		std::optional<std::pair<size_t, size_t>> m_clickEditCell;  // Edited when the double click time passes.
+		std::optional<std::pair<size_t, size_t>> m_clickEditCell;  // Edited once the double-click timer expires.
 
 		std::optional<size_t> m_dragRow;
-		std::optional<size_t> m_dropBefore;  // Where a dragged row would go: before this row, or last if the row count.
+		std::optional<size_t> m_dropBefore;  // Insertion index for the dragged row (row count means end).
 		bool m_selectionChangePosted = false;
 
 		HWND m_hTip{};
@@ -102,6 +103,7 @@ namespace XivAlexander::Apps::MainApp::Window {
 		~GridView();
 
 		[[nodiscard]] HWND Handle() const { return m_hWnd; }
+		[[nodiscard]] bool IsEditing() const { return m_editor.has_value(); }
 
 		void Refresh();
 
@@ -121,7 +123,12 @@ namespace XivAlexander::Apps::MainApp::Window {
 		enum class EndEditMode {
 			Cancel,
 			Apply,  // Keeps editing if refused.
-			ApplyOrCancel,  // Cancels if refused: the editor is losing the focus.
+			ApplyOrCancel,  // Cancels on refusal when the editor is losing focus.
+		};
+
+		enum class EndDragMode {
+			Cancel,
+			Drop,
 		};
 
 		static LRESULT CALLBACK ListSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR id, DWORD_PTR ref);
@@ -141,7 +148,7 @@ namespace XivAlexander::Apps::MainApp::Window {
 		[[nodiscard]] RECT GetCellRect(size_t row, size_t column) const;
 		[[nodiscard]] std::optional<std::pair<size_t, size_t>> HitTest(POINT ptClient) const;
 		[[nodiscard]] size_t GetDropTarget(POINT ptClient) const;
-		void EndDrag(bool drop);
+		void EndDrag(EndDragMode mode);
 		void UpdateTip(POINT ptClient);
 		void HideTip();
 		[[nodiscard]] size_t GetRowCount() const { return m_source.GetRowCount ? m_source.GetRowCount() : 0; }

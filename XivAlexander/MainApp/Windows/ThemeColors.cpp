@@ -104,29 +104,29 @@ bool XivAlexander::Apps::MainApp::Window::IsDarkModeEnabled(ThemeMode mode) {
 
 namespace {
 	const Utils::Win32::LoadedModule& UxTheme() {
-		static const Utils::Win32::LoadedModule uxTheme(GetModuleHandleW(L"uxtheme.dll"), false);
-		return uxTheme;
+		static const Utils::Win32::LoadedModule s_uxTheme(GetModuleHandleW(L"uxtheme.dll"), false);
+		return s_uxTheme;
 	}
 
 	void AllowDarkModeForWindow(HWND hWnd, bool dark) {
-		if (static const auto pAllowDarkModeForWindow = UxTheme().GetProcAddress<bool (WINAPI*)(HWND, bool)>(133, false))
-			pAllowDarkModeForWindow(hWnd, dark);
+		if (static const auto s_allowDarkModeForWindow = UxTheme().GetProcAddress<bool (WINAPI*)(HWND, bool)>(133, false))
+			s_allowDarkModeForWindow(hWnd, dark);
 	}
 }
 
 void XivAlexander::Apps::MainApp::Window::ApplyDarkModeToWindow(HWND hWnd, bool dark) {
 	const BOOL darkBool = dark ? TRUE : FALSE;
-	if (FAILED(DwmSetWindowAttribute(hWnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &darkBool, sizeof(darkBool))))
+	if (FAILED(DwmSetWindowAttribute(hWnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &darkBool, sizeof(darkBool))))
 		(void)DwmSetWindowAttribute(hWnd, 19, &darkBool, sizeof(darkBool));
 
-	if (static const auto pSetPreferredAppMode = UxTheme().GetProcAddress<DWORD (WINAPI*)(DWORD)>(135, false))
-		pSetPreferredAppMode(dark ? 1 : 0);
+	if (static const auto s_setPreferredAppMode = UxTheme().GetProcAddress<DWORD (WINAPI*)(DWORD)>(135, false))
+		s_setPreferredAppMode(dark ? 1 : 0);
 
 	AllowDarkModeForWindow(hWnd, dark);
 	(void)SetWindowTheme(hWnd, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
 
-	if (static const auto pFlushMenuThemes = UxTheme().GetProcAddress<void (WINAPI*)()>(136, false))
-		pFlushMenuThemes();
+	if (static const auto s_flushMenuThemes = UxTheme().GetProcAddress<void (WINAPI*)()>(136, false))
+		s_flushMenuThemes();
 }
 
 void XivAlexander::Apps::MainApp::Window::ApplyDarkModeToControl(HWND hControl, bool dark) {
@@ -138,11 +138,8 @@ void XivAlexander::Apps::MainApp::Window::ApplyDarkModeToControl(HWND hControl, 
 		(void)SetWindowTheme(hControl, dark ? L"DarkMode_CFD" : nullptr, nullptr);
 	} else if (_wcsicmp(className, WC_TREEVIEWW) == 0) {
 		(void)SetWindowTheme(hControl, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
-	} else if (_wcsicmp(className, WC_BUTTONW) == 0) {
-		if (dark && (GetWindowLongPtrW(hControl, GWL_STYLE) & BS_TYPEMASK) == BS_GROUPBOX && GetWindowTextLengthW(hControl) > 0)
-			(void)SetWindowTheme(hControl, L"", L"");
-		else
-			(void)SetWindowTheme(hControl, dark ? L"DarkMode_Explorer" : nullptr, nullptr);
+	} else if (_wcsicmp(className, WC_BUTTONW) == 0 && dark && (GetWindowLongPtrW(hControl, GWL_STYLE) & BS_TYPEMASK) == BS_GROUPBOX && GetWindowTextLengthW(hControl) > 0) {
+		(void)SetWindowTheme(hControl, L"", L"");
 	} else if (_wcsicmp(className, PROGRESS_CLASSW) == 0) {
 		(void)SetWindowTheme(hControl, nullptr, nullptr);
 	} else {
@@ -161,11 +158,12 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::CustomDrawDarkButton
 	if (_wcsicmp(className, WC_BUTTONW) != 0)
 		return std::nullopt;
 
-	if (GetWindowLongPtrW(hButton, GWL_STYLE) & BS_PUSHLIKE)
+	const auto style = GetWindowLongPtrW(hButton, GWL_STYLE);
+	if (style & BS_PUSHLIKE)
 		return std::nullopt;
 
 	int part;
-	switch (GetWindowLongPtrW(hButton, GWL_STYLE) & BS_TYPEMASK) {
+	switch (style & BS_TYPEMASK) {
 		case BS_CHECKBOX:
 		case BS_AUTOCHECKBOX:
 		case BS_3STATE:
@@ -188,7 +186,7 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::CustomDrawDarkButton
 	if (!hTheme)
 		return std::nullopt;
 
-	// Theme states: unchecked, checked, mixed (checkboxes only), each as normal, hot, pressed, disabled.
+	// Theme states are normal, hot, pressed, disabled per check state (unchecked, checked, mixed).
 	const auto check = Button_GetCheck(hButton);
 	const auto enabled = IsWindowEnabled(hButton);
 	const auto stateOffset = !enabled ? 3 : (nmcd.uItemState & CDIS_SELECTED) ? 2 : (nmcd.uItemState & CDIS_HOT) ? 1 : 0;
@@ -200,12 +198,12 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::CustomDrawDarkButton
 		FillRect(hdc, &rc, hBrush);
 
 	const auto uiState = static_cast<DWORD>(SendMessageW(hButton, WM_QUERYUISTATE, 0, 0));
-	const auto hPrevFont = SelectObject(hdc, reinterpret_cast<HFONT>(SendMessageW(hButton, WM_GETFONT, 0, 0)));
+	const auto hFont = reinterpret_cast<HFONT>(SendMessageW(hButton, WM_GETFONT, 0, 0));
+	const auto hPrevFont = hFont ? SelectObject(hdc, hFont) : nullptr;
 	TEXTMETRICW tm{};
 	GetTextMetricsW(hdc, &tm);
 
-	// Multiline text starts at the top, leaving 1px for the focus rect, with the glyph beside its first line.
-	const auto multiline = (GetWindowLongPtrW(hButton, GWL_STYLE) & BS_MULTILINE) != 0;
+	const auto multiline = (style & BS_MULTILINE) != 0;
 	SIZE glyph{};
 	GetThemePartSize(hTheme, hdc, part, state, nullptr, TS_DRAW, &glyph);
 	const auto glyphTop = multiline ? rc.top + 1 + (static_cast<int>(tm.tmHeight) - glyph.cy) / 2 : rc.top + (rc.bottom - rc.top - glyph.cy) / 2;
@@ -218,7 +216,7 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::CustomDrawDarkButton
 	SetTextColor(hdc, enabled ? colors.GetForeground() : colors.ForegroundWeak);
 	RECT rcText{rcGlyph.right + glyph.cx / 3, rc.top, rc.right, rc.bottom};
 	if (multiline)
-		InflateRect(&rcText, -1, -1);
+		InflateRect(&rcText, -1, -1);  // Reserve 1px for the focus rect.
 	const auto format = (multiline ? DT_WORDBREAK | DT_EDITCONTROL : DT_SINGLELINE | DT_VCENTER) | DT_LEFT | ((uiState & UISF_HIDEACCEL) ? DT_HIDEPREFIX : 0);
 	DrawTextW(hdc, text.c_str(), static_cast<int>(text.size()), &rcText, format);
 
@@ -230,7 +228,8 @@ std::optional<LRESULT> XivAlexander::Apps::MainApp::Window::CustomDrawDarkButton
 		InflateRect(&rcFocus, 1, 1);
 		DrawFocusRect(hdc, &rcFocus);
 	}
-	SelectObject(hdc, hPrevFont);
+	if (hPrevFont)
+		SelectObject(hdc, hPrevFont);
 	return CDRF_SKIPDEFAULT;
 }
 

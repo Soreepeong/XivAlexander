@@ -2,28 +2,18 @@
 
 #include <memory>
 #include <xivres/util.listener_manager.h>
-#include "Utils/NumericStatisticsTracker.h"
-#include "Utils/Win32.h"
 #include "Utils/Win32/Handle.h"
-#include "Utils/Win32/LoadedModule.h"
 
 namespace XivAlexander::Apps::MainApp::Features {
 	class NetworkTimingHandler;
 	class MainThreadTimingHandler;
 	class SocketHook;
-	class PatchCode;
 	class LoginSessions;
 	class CrowdFix;
 }
 
 namespace XivAlexander::Apps::MainApp::Features::Modding {
 	class ResourceOverrider;
-}
-
-namespace XivAlexander::Misc {
-	class DebuggerDetectionDisabler;
-	class Logger;
-	class OpcodeGuesser;
 }
 
 namespace XivAlexander::Apps::MainApp {
@@ -62,7 +52,7 @@ namespace XivAlexander::Apps::MainApp {
 
 		[[nodiscard]] Features::SocketHook& GetSocketHook();
 		[[nodiscard]] Features::Modding::ResourceOverrider& GetResourceOverrider();
-		// Null while off. The settings make and remove these on any thread: keep the pointer only while using it, never across a wait.
+		// Null while off. Keep the pointer only while using it, never across a wait.
 		[[nodiscard]] std::shared_ptr<Features::NetworkTimingHandler> GetNetworkTimingHandler() const;
 		[[nodiscard]] std::shared_ptr<Features::MainThreadTimingHandler> GetMainThreadTimingHelper() const;
 		[[nodiscard]] std::shared_ptr<Features::LoginSessions> GetLoginSessions() const;

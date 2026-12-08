@@ -12,14 +12,12 @@ namespace {
 			if (json.is_object())
 				return json;
 		} catch (...) {
-			// unreadable; start over
 		}
 		return nlohmann::json::object();
 	}
 
-	template<typename T>
-	std::optional<T> FindInRuntimeConfig(const std::filesystem::path& configDir, const char* name) {
-		// Sections are keyed by game; the first one that has the value decides.
+	template<typename TValue>
+	std::optional<TValue> FindInRuntimeConfig(const std::filesystem::path& configDir, const char* name) {
 		const auto json = ReadObject(configDir / L"config.runtime.json");
 		for (const auto& [_, section] : json.items()) {
 			if (!section.is_object())
@@ -27,12 +25,11 @@ namespace {
 			try {
 				if (const auto ui = section.find("Ui"); ui != section.end() && ui->is_object()) {
 					if (const auto it = ui->find(name); it != ui->end() && it->is_string())
-						return it->get<T>();
+						return it->get<TValue>();
 				}
 				if (const auto it = section.find(name); it != section.end() && it->is_string())
-					return it->get<T>();
+					return it->get<TValue>();
 			} catch (...) {
-				// not a valid value
 			}
 		}
 		return std::nullopt;
@@ -56,7 +53,6 @@ XivAlexander::LoaderApp::LoaderSettings XivAlexander::LoaderApp::LoaderSettings:
 			}
 		}
 	} catch (...) {
-		// keep what was read
 	}
 	return settings;
 }

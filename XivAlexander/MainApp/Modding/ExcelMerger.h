@@ -27,13 +27,18 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	/// Provides another regional client's languages for this client's sheets, keeping this client's own cells except localizable strings.
 	class ExcelMerger {
 	public:
+		enum class LogSeverity {
+			Info,
+			Warning,
+		};
+
 		struct Source {
 			std::filesystem::path GameRoot;
 			std::shared_ptr<const xivres::sqpack::reader> Reader;
 		};
 
 		struct Options {
-			// The language the game runs in; rows start from it, and cells kept are kept in it.
+			// The game's running language. Rows start from it, and kept cells stay in it.
 			xivres::game_language BaseLanguage = xivres::game_language::Unspecified;
 			// For pages the base language lacks.
 			std::vector<xivres::game_language> FallbackLanguages;
@@ -66,21 +71,20 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		};
 
 		struct Callbacks {
-			std::function<void(bool warning, const std::string& message)> Log;
+			std::function<void(LogSeverity severity, const std::string& message)> Log;
 			std::function<void(size_t done, size_t total)> Progress;
 			std::function<bool()> Cancelled;
 		};
 
-		/// Decides and produces the files of every sheet; thread-safe readers are read from several threads.
+		/// Decides and generates files for every sheet across worker threads.
 		static Output Run(const xivres::sqpack::reader& target, const std::vector<Source>& sources, const Options& options, const Callbacks& callbacks);
 
-		/// The entry as stored in the reader's data files, under its full path.
 		static std::shared_ptr<xivres::packed_stream> MakePassThroughStream(const xivres::sqpack::reader& reader, const std::string& path);
 
-		/// Name text in the files that differs from the target's in the base language; null when there is none.
+		/// Collects name text differing from the target base language, or null if none.
 		static std::shared_ptr<const MergedText> CollectMergedText(const xivres::sqpack::reader& target, xivres::game_language baseLanguage, const std::vector<std::shared_ptr<xivres::packed_stream>>& files);
 
-		/// Runs the merge for the running client when enabled, using and updating the cache; empty when disabled, cancelled, or failed.
+		/// Runs the merge when enabled using the on-disk cache, returning empty if disabled, cancelled, or failed.
 		static std::vector<std::shared_ptr<xivres::packed_stream>> SetUp(const std::filesystem::path& sqpackPath, Window::ProgressPopupWindow& progressWindow);
 	};
 }

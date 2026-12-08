@@ -14,7 +14,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		using xivres::xivstring;
 		using PayloadType = xivstring::xivpayload_type;
 
-		// Fixed macros of these groups are chat links; any other group is auto-translate.
+		// Fixed macros in these groups are chat links (other groups are auto-translate).
 		constexpr uint32_t LinkGroup = 200;
 		constexpr uint32_t LinkGroupAlternative = 100;
 
@@ -25,13 +25,17 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			Quest = 12,
 		};
 
-		// Item ids in links carry the item's kind and quality.
+		enum class ParamKind {
+			Integer,
+			String,
+		};
+
 		constexpr uint32_t CollectibleItemIdOffset = 500000;
 		constexpr uint32_t HighQualityItemIdOffset = 1000000;
 		constexpr uint32_t EventItemIdStart = 2000000;
 		constexpr uint32_t QuestRowStart = 0x10000;
 
-		// Prefix of object names the game builds for some objects of its own; not part of the sheet text.
+		// Prefix added by the game to some object names, absent from sheet text.
 		constexpr char ObjectNamePrefix = '\\';
 
 		std::atomic<std::shared_ptr<const MergedText>> s_current;
@@ -48,7 +52,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				return static_cast<const xivstring::xivexpr_string&>(*Payload.params().at(i)).value().escaped();
 			}
 
-			/// Arguments not replaced are written back byte for byte.
 			[[nodiscard]] std::string Replaced(const std::map<size_t, std::string>& replacements) const {
 				std::vector<std::unique_ptr<xivstring::xivexpr>> expressions;
 				for (size_t i = 0; i < Payload.params().size(); i++) {
@@ -61,7 +64,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		};
 
-		/// A link of the kinds that carry text, with arguments shaped as the game writes them; nullopt for anything else.
 		std::optional<TextLink> ParseTextLink(std::span<const uint8_t> bytes, const xivstring::macro_info& macro) {
 			if (macro.type != PayloadType::Fixed)
 				return std::nullopt;
@@ -70,12 +72,12 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				const auto& e = link.Payload.params();
 				const auto isText = [&e](size_t i) { return dynamic_cast<const xivstring::xivexpr_string*>(e[i].get()) != nullptr; };
 				const auto isInteger = [&e](size_t i) { return dynamic_cast<const xivstring::xivexpr_uint32*>(e[i].get()) != nullptr; };
-				const auto shaped = [&](std::initializer_list<bool> texts) {
-					if (e.size() != texts.size() + 2)
+				const auto shaped = [&](std::initializer_list<ParamKind> kinds) {
+					if (e.size() != kinds.size() + 2)
 						return false;
 					size_t i = 2;
-					for (const auto text : texts) {
-						if (text ? !isText(i) : !isInteger(i))
+					for (const auto kind : kinds) {
+						if (kind == ParamKind::String ? !isText(i) : !isInteger(i))
 							return false;
 						i++;
 					}
@@ -90,16 +92,16 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				switch (link.Kind) {
 					case LinkKind::Item:
 					case LinkKind::Quest:
-						if (!shaped({false, false, false, false, true}))
+						if (!shaped({ParamKind::Integer, ParamKind::Integer, ParamKind::Integer, ParamKind::Integer, ParamKind::String}))
 							return std::nullopt;
 						break;
 					case LinkKind::ObjectName:
-						if (!shaped({true}))
+						if (!shaped({ParamKind::String}))
 							return std::nullopt;
 						break;
 					case LinkKind::Status:
 						// Only a status link with its name and description given has text.
-						if (!shaped({false, false, true, true}) || link.Integer(3) != 1)
+						if (!shaped({ParamKind::Integer, ParamKind::Integer, ParamKind::String, ParamKind::String}) || link.Integer(3) != 1)
 							return std::nullopt;
 						break;
 					default:
@@ -111,7 +113,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		}
 
-		/// Where the quality marks the game appends to an item name start (private use characters, and a space before them).
+		// Where the quality marks the game appends to an item name start (private use characters, and a space before them).
 		size_t ItemSuffixStart(std::string_view name) {
 			auto end = name.size();
 			while (end >= 3) {
@@ -196,7 +198,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		constexpr size_t ZoneChatTypeOffset = 0x18;
 
 		// The zone server's opcodes change with every patch, so its chat is known by its size alone.
-		const ChatLayout ChatLayouts[]{
+		constexpr ChatLayout ChatLayouts[]{
 			{std::nullopt, 0x420, 0x1A, OutgoingMessageKind::ZoneChat},
 			{uint16_t{0x64}, 0x438, 0x33, OutgoingMessageKind::Tell},
 			{uint16_t{0x65}, 0x408, 0x08, OutgoingMessageKind::Channel},
@@ -269,7 +271,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		if (rank < c.Rank) {
 			c = {std::string(base), rank, false};
 		} else if (rank == c.Rank && c.Base != base) {
-			// Sheets differ in capitalising the same name; the capitalised one reads as a name in chat.
+			// Sheets differ in capitalization, so prefer the capitalized name for chat.
 			if (Utils::EqualsI(c.Base, base)) {
 				if (base.front() >= 'A' && base.front() <= 'Z')
 					c.Base = base;
@@ -337,7 +339,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		std::vector<bool> applied(pieces.size());
 		auto total = text.size();
 		for (size_t i = 0; i < pieces.size(); i++) {
-			if (pieces[i].Replacement && *pieces[i].Replacement != pieces[i].Original && pieces[i].Replacement->size() <= pieces[i].Original.size()) {
+			if (pieces[i].Replacement && pieces[i].Replacement->size() <= pieces[i].Original.size()) {
 				applied[i] = true;
 				total -= pieces[i].Original.size() - pieces[i].Replacement->size();
 			}

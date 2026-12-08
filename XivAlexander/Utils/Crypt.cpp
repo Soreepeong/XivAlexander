@@ -7,7 +7,7 @@ namespace {
 		if (status >= 0)
 			return status;
 
-		LPVOID lpMessageBuffer;
+		LPSTR lpMessageBuffer = nullptr;
 		FormatMessageA(
 			FORMAT_MESSAGE_ALLOCATE_BUFFER |
 			FORMAT_MESSAGE_FROM_SYSTEM |
@@ -17,10 +17,10 @@ namespace {
 			MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US),
 			reinterpret_cast<LPSTR>(&lpMessageBuffer),
 			0,
-			NULL);
-		const auto msg = std::format("{} failed: {} (NTSTATUS 0x{:08X})", operation, lpMessageBuffer, static_cast<uint32_t>(status));
-		LocalFree(lpMessageBuffer);
-		throw std::runtime_error(msg);
+			nullptr);
+		const auto freeBuffer = xivres::util::on_dtor([lpMessageBuffer] { LocalFree(lpMessageBuffer); });
+		const auto detail = lpMessageBuffer ? lpMessageBuffer : "unknown error";
+		throw std::runtime_error(std::format("{} failed: {} (NTSTATUS 0x{:08X})", operation, detail, static_cast<uint32_t>(status)));
 	}
 
 	constexpr uint32_t BlowfishP[18] = {

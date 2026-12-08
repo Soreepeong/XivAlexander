@@ -3,7 +3,7 @@
 #ifndef PCH_H
 #define PCH_H
 
-// The shared XivAlexander sources include "pch.h"; this one carries what the loader app uses.
+// Precompiled header for the loader executable when building shared XivAlexander sources.
 
 #include <algorithm>
 #include <array>
@@ -19,7 +19,6 @@
 #include <format>
 #include <fstream>
 #include <functional>
-#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>

@@ -15,9 +15,11 @@ namespace {
 		int FontSets;
 		int Fonts;
 		int FontCount;
+		int FontSetCount;
 	} s_manager{};
 
 	struct {
+		int StructSize;
 		int ScaledSizeY;
 		int NodeScaleX;
 		int NodeScaleY;
@@ -26,6 +28,8 @@ namespace {
 	} s_set{};
 
 	struct {
+		int StructSize;
+		int MaxTextures;
 		int TextureResourceHandles;
 		int Textures;
 		int KerningCount;
@@ -43,10 +47,9 @@ namespace {
 	} s_font{};
 }
 
-int FontReplacement::GameFontManager::FontSetCount = 0;
-int FontReplacement::GameFontSet::StructSize = 0;
-int FontReplacement::GameFont::StructSize = 0;
-int FontReplacement::GameFont::MaxTextures = 0;
+int FontReplacement::GameFontManager::FontSetCount() {
+	return s_manager.FontSetCount;
+}
 
 FontReplacement::GameFontManager* FontReplacement::GameFontManager::Instance() {
 	const auto stage = GameUi::Stage();
@@ -67,11 +70,11 @@ uint16_t FontReplacement::GameFontManager::FontCount() const {
 
 FontReplacement::GameFontSet* FontReplacement::GameFontManager::LoadedFontSet(int index) const {
 	const auto sets = FontSets();
-	return sets ? reinterpret_cast<GameFontSet*>(reinterpret_cast<uint8_t*>(sets) + static_cast<ptrdiff_t>(index) * GameFontSet::StructSize) : nullptr;
+	return sets ? reinterpret_cast<GameFontSet*>(reinterpret_cast<uint8_t*>(sets) + static_cast<ptrdiff_t>(index) * s_set.StructSize) : nullptr;
 }
 
 FontReplacement::GameFont* FontReplacement::GameFontManager::Font(int index) const {
-	return reinterpret_cast<GameFont*>(reinterpret_cast<uint8_t*>(Fonts()) + static_cast<ptrdiff_t>(index) * GameFont::StructSize);
+	return reinterpret_cast<GameFont*>(reinterpret_cast<uint8_t*>(Fonts()) + static_cast<ptrdiff_t>(index) * s_font.StructSize);
 }
 
 int FontReplacement::GameFontManager::IndexOf(const GameFont* font) const {
@@ -79,25 +82,29 @@ int FontReplacement::GameFontManager::IndexOf(const GameFont* font) const {
 	if (!fonts)
 		return -1;
 	const auto offset = reinterpret_cast<const uint8_t*>(font) - reinterpret_cast<const uint8_t*>(fonts);
-	if (offset < 0 || offset % GameFont::StructSize != 0 || offset / GameFont::StructSize >= FontCount())
+	if (offset < 0 || offset % s_font.StructSize != 0 || offset / s_font.StructSize >= FontCount())
 		return -1;
-	return static_cast<int>(offset / GameFont::StructSize);
+	return static_cast<int>(offset / s_font.StructSize);
 }
 
 void FontReplacement::GameFontManager::Resolve() {
 	GameUi::ResolveStage();
 	const auto manager = ResolveGameCode(Game::Resolved::Fonts::FontManager);
 	s_manager.StageFontManager = ResolveGameCode(Game::Resolved::Fonts::Stage).FontManager;
-	s_manager.FontSets = 0;  // at the start
+	s_manager.FontSets = 0;
 	s_manager.Fonts = manager.Fonts;
 	s_manager.FontCount = manager.FontCount;
-	FontSetCount = manager.FontSetCount;
+	s_manager.FontSetCount = manager.FontSetCount;
 }
 
 void FontReplacement::ResolveGameFontStructs() {
 	GameFontManager::Resolve();
 	GameFontSet::Resolve();
 	GameFont::Resolve();
+}
+
+int FontReplacement::GameFontSet::StructSize() {
+	return s_set.StructSize;
 }
 
 float FontReplacement::GameFontSet::ScaledSizeY() const {
@@ -121,7 +128,7 @@ float& FontReplacement::GameFontSet::CurrentFontSize() {
 }
 
 void FontReplacement::GameFontSet::Resolve() {
-	StructSize = ResolveGameCode(Game::Resolved::Fonts::FontManager).FontSetSize;
+	s_set.StructSize = ResolveGameCode(Game::Resolved::Fonts::FontManager).FontSetSize;
 	const auto set = ResolveGameCode(Game::Resolved::Fonts::FontSet);
 	s_set.ScaledSizeY = set.ScaledSizeY;
 	s_set.NodeScaleX = set.NodeScaleX;
@@ -147,6 +154,14 @@ FontReplacement::GameGlyphMap::Node* FontReplacement::GameGlyphMap::Find(uint32_
 			return nullptr;
 		node = node->Prev;
 	}
+}
+
+int FontReplacement::GameFont::StructSize() {
+	return s_font.StructSize;
+}
+
+int FontReplacement::GameFont::MaxTextures() {
+	return s_font.MaxTextures;
 }
 
 uint32_t& FontReplacement::GameFont::KerningCount() {
@@ -211,7 +226,7 @@ void FontReplacement::GameFont::SetTexture(int index, uintptr_t texture) {
 }
 
 void FontReplacement::GameFont::CopyFrom(const GameFont* source) {
-	std::memcpy(this, source, StructSize);
+	std::memcpy(this, source, s_font.StructSize);
 }
 
 FontReplacement::GameGlyph* FontReplacement::GameFont::FindGlyph(char32_t codepoint) const {
@@ -223,26 +238,21 @@ FontReplacement::GameGlyph* FontReplacement::GameFont::FindGlyph(char32_t codepo
 }
 
 void FontReplacement::GameFont::Resolve() {
-	StructSize = ResolveGameCode(Game::Resolved::Fonts::FontManager).FontSize;
+	s_font.StructSize = ResolveGameCode(Game::Resolved::Fonts::FontManager).FontSize;
 	const auto font = ResolveGameCode(Game::Resolved::Fonts::Font);
-	MaxTextures = font.MaxTextures;
-
-	// At the start, where the code has no displacement to capture.
+	s_font.MaxTextures = font.MaxTextures;
 	s_font.TextureResourceHandles = 0;
 	s_font.Textures = font.Textures;
 	s_font.KerningCount = font.KerningCount;
 	s_font.TextureWidth = font.TextureWidth;
-	s_font.TextureHeight = font.TextureWidth + 2;  // as in the FDT's header
+	s_font.TextureHeight = font.TextureWidth + 2;
 	s_font.Size = font.Size;
-	s_font.LineHeight = font.Size + 4;  // copied from the FDT's header along with Size
+	s_font.LineHeight = font.Size + 4;
 	s_font.Ascent = font.Ascent;
-
 	s_font.GlyphMap = font.GlyphMap;
 	s_font.Secondary = font.Secondary;
 	s_font.SecondaryRatio = font.SecondaryRatio;
 	s_font.TextureCount = font.TextureCount;
 	s_font.Flags = font.Flags;
-
-	// Optional: only changed in copies.
 	s_font.ItalicCorrection = font.XShift.value_or(-1);
 }

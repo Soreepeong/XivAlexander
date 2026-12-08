@@ -1,10 +1,8 @@
 ﻿#include "pch.h"
-#include "Oodle.h"
+#include "Game/Oodle.h"
 #include "Game/SignatureDefinitions.h"
 
 #include <xivres/util.module_relative.h>
-
-#include "XivAlexander.h"
 
 std::string XivAlexander::Game::Oodle::to_string(const OodleNetworkFunctions& value) {
 	using xivres::util::module_relative;
@@ -33,22 +31,21 @@ XivAlexander::Game::Oodle::OodleModule::OodleModule() : ErrorStep("Start") {
 
 XivAlexander::Game::Oodle::OodleModule::~OodleModule() = default;
 
-XivAlexander::Game::Oodle::Oodler::Oodler(const OodleModule& funcs, bool udp)
+XivAlexander::Game::Oodle::Oodler::Oodler(const OodleModule& funcs, Transport transport)
 	: m_funcs(funcs)
-	, m_udp(udp) {
+	, m_transport(transport) {
 
 	if (!m_funcs.ErrorStep.empty())
 		return;
-	m_state.resize(udp ? m_funcs.UdpStateSize() : m_funcs.TcpStateSize());
+	m_state.resize(m_transport == Transport::Udp ? m_funcs.UdpStateSize() : m_funcs.TcpStateSize());
 	m_shared.resize(m_funcs.SharedSize(m_funcs.HtBits));
 	m_window.resize(m_funcs.WindowSize);
 	m_buffer.resize(65536);
 	m_funcs.SharedSetWindow(m_shared.data(), m_funcs.HtBits, m_window.data(), static_cast<int>(m_window.size()));
-	if (udp)
+	if (m_transport == Transport::Udp)
 		m_funcs.UdpTrain(m_state.data(), m_shared.data(), nullptr, nullptr, 0);
 	else
 		m_funcs.TcpTrain(m_state.data(), m_shared.data(), nullptr, nullptr, 0);
-
 }
 
 XivAlexander::Game::Oodle::Oodler::~Oodler() = default;
@@ -57,7 +54,7 @@ std::span<uint8_t> XivAlexander::Game::Oodle::Oodler::Decode(std::span<const uin
 	if (!m_funcs.ErrorStep.empty())
 		throw std::runtime_error("Oodle not initialized");
 	m_buffer.resize(decodedLength);
-	if (m_udp) {
+	if (m_transport == Transport::Udp) {
 		if (!m_funcs.UdpDecode(m_state.data(), m_shared.data(), source.data(), source.size(), m_buffer.data(), decodedLength))
 			throw std::runtime_error("OodleNetwork1UDP_Decode error");
 	} else {
@@ -73,7 +70,7 @@ std::span<uint8_t> XivAlexander::Game::Oodle::Oodler::Encode(std::span<const uin
 	if (m_buffer.size() < MaxEncodedSize(source.size()))
 		m_buffer.resize(MaxEncodedSize(source.size()));
 	size_t size;
-	if (m_udp) {
+	if (m_transport == Transport::Udp) {
 		size = m_funcs.UdpEncode(m_state.data(), m_shared.data(), source.data(), source.size(), m_buffer.data());
 		if (!size)
 			throw std::runtime_error("OodleNetwork1UDP_Encode error");

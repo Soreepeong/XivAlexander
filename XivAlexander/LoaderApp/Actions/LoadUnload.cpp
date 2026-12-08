@@ -48,8 +48,9 @@ void XivAlexander::LoaderApp::Actions::LoadUnload::RunForPid(DWORD pid) {
 
 	switch (loaderAction) {
 		case LoaderAction::Load:
+			return LoadOrUnload(process, Operation::Load);
 		case LoaderAction::Unload:
-			return LoadOrUnload(process, loaderAction == LoaderAction::Load);
+			return LoadOrUnload(process, Operation::Unload);
 	}
 }
 
@@ -58,26 +59,26 @@ bool XivAlexander::LoaderApp::Actions::LoadUnload::IsXivAlexanderLoaded(const Ut
 }
 
 void XivAlexander::LoaderApp::Actions::LoadUnload::Load(DWORD pid) {
-	return LoadOrUnload(OpenProcessForManipulation(pid), true);
+	return LoadOrUnload(OpenProcessForManipulation(pid), Operation::Load);
 }
 
 void XivAlexander::LoaderApp::Actions::LoadUnload::Unload(DWORD pid) {
-	return LoadOrUnload(OpenProcessForManipulation(pid), false);
+	return LoadOrUnload(OpenProcessForManipulation(pid), Operation::Unload);
 }
 
-void XivAlexander::LoaderApp::Actions::LoadUnload::LoadOrUnload(const Utils::Win32::Process& process, bool load) {
-	// Elevation is decided once by the caller; re-running a loader from here could chain without end.
+void XivAlexander::LoaderApp::Actions::LoadUnload::LoadOrUnload(const Utils::Win32::Process& process, Operation operation) {
+	// Elevation is decided once by the caller to avoid re-running the loader in a loop.
 	if (!process.IsProcess64Bits())
 		throw std::runtime_error(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_LOADER_ERROR_LOAD_32BIT) + 1));
 
 	const auto injectedModule = Utils::Win32::InjectedModule(process, m_loaderDllPath);
-	if (!load) {
+	if (operation == Operation::Unload) {
 		if (const auto result = injectedModule.Call("EnableXivAlexander", nullptr, "EnableXivAlexander(0)"); result != 0)
 			throw std::runtime_error(xivres::util::unicode::convert<std::string>(std::vformat(FindStringResourceEx(Module(), IDS_LOADER_ERROR_UNLOAD) + 1, std::make_wformat_args(result))));
 		return;
 	}
 
-	// A failed start leaves nothing running; this must not throw, as the process may have exited meanwhile.
+	// Best-effort cleanup so a failed start leaves nothing running even if the process already exited.
 	const auto disable = [&injectedModule] {
 		try {
 			injectedModule.Call("EnableXivAlexander", nullptr, "EnableXivAlexander(0)");

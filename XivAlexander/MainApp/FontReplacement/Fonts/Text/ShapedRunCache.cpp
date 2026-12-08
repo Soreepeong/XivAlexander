@@ -156,7 +156,7 @@ FontReplacement::GameGlyph* FontReplacement::ShapedRunCache::LookUp(SizedFont& s
 
 std::shared_ptr<const FontReplacement::ShapedRunCache::ShapedRun> FontReplacement::ShapedRunCache::FindRun(
 	AgedMap<RunKey, std::shared_ptr<const ShapedRun>>& runs, const SizedFont& sized, const uint8_t* p, ItalicMode italic, RunKey& key, int& length) {
-	m_shaper.ReadRun(p, italic, false, length);
+	length = m_shaper.FindRunLength(p, italic);
 	key = {HashBytes(p, static_cast<size_t>(length)), length, &sized, italic};
 	if (length == 0)
 		return nullptr;
@@ -176,13 +176,12 @@ std::shared_ptr<const FontReplacement::ShapedRunCache::ShapedRun> FontReplacemen
 	if (length == 0)
 		return nullptr;
 
-	const auto count = m_shaper.ReadRun(p, italic, true, length);
+	const auto count = m_shaper.DecodeRun(p, italic, length);
 	std::vector<GameGlyph*> glyphs(static_cast<size_t>(length));
 	if (count != 0) {
 		try {
 			m_shaper.Shape(sized, p, count, glyphs, italic);
 		} catch (const std::exception& e) {
-			// Cached all null, so that the run's characters are looked up by themselves instead of shaping it again for each.
 			Host::Error("Shaping failed; the run's characters are laid out by themselves: {}", e.what());
 			std::ranges::fill(glyphs, nullptr);
 		}
@@ -200,11 +199,9 @@ std::shared_ptr<const FontReplacement::ShapedRunCache::ShapedRun> FontReplacemen
 	if (length == 0)
 		return nullptr;
 
-	// Measured only, as no size draws these. Every size reads the same bytes, so their advances line up by byte.
 	std::vector<std::vector<int>> advances(sizes.size());
 	for (size_t i = 0; i < sizes.size(); i++) {
-		// Read again for each, as measuring changes what was read.
-		const auto count = m_shaper.ReadRun(p, italic, true, length);
+		const auto count = m_shaper.DecodeRun(p, italic, length);
 		advances[i].assign(static_cast<size_t>(length), Shaper::Missing);
 		if (count == 0)
 			continue;
@@ -212,7 +209,6 @@ std::shared_ptr<const FontReplacement::ShapedRunCache::ShapedRun> FontReplacemen
 		try {
 			m_shaper.Measure(*sizes[i], count, advances[i], italic);
 		} catch (const std::exception& e) {
-			// Cached all null, so that the run's characters are measured by themselves instead of shaping it again for each.
 			Host::Error("Measuring a run at the UI scales failed; its characters are measured by themselves: {}", e.what());
 			advances.back().assign(static_cast<size_t>(length), Shaper::Missing);
 			break;
@@ -225,7 +221,6 @@ std::shared_ptr<const FontReplacement::ShapedRunCache::ShapedRun> FontReplacemen
 	auto furthest = 0.f;
 	auto placed = 0;
 	for (size_t b = 0; b < static_cast<size_t>(length); b++) {
-		// Characters left to the game advance as it looks them up by themselves.
 		if (top[b] == Shaper::Missing)
 			continue;
 		for (size_t i = 0; i < sizes.size(); i++) {
@@ -234,13 +229,12 @@ std::shared_ptr<const FontReplacement::ShapedRunCache::ShapedRun> FontReplacemen
 			furthest = (std::max)(furthest, pens[i]);
 		}
 
-		// A cluster's later characters advance nothing; what the sizes add there goes to the next cluster.
+		// Trailing bytes of a multi-character cluster carry zero advance while pen growth rolls into the next cluster.
 		if (top[b] == 0) {
 			wrap[b] = m_emptyGlyph;
 			continue;
 		}
 
-		// A spacer advances at most 127, and what it can't goes to the next cluster.
 		const auto advance = (std::min)(static_cast<int>(std::ceil(furthest)) - placed, 127);
 		wrap[b] = m_cells.GetSpacer(largest, advance);
 		placed += advance;

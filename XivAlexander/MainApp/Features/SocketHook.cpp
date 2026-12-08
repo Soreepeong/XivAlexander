@@ -54,8 +54,8 @@ public:
 	SingleStream(Misc::Logger& logger, std::string name, const Game::Oodle::OodleModule& oodleModule, bool oodleTcp)
 		: m_logger(logger)
 		, m_name(std::move(name))
-		, m_oodler(oodleModule, !oodleTcp)
-		, m_unoodler(oodleModule, !oodleTcp) {
+		, m_oodler(oodleModule, oodleTcp ? Game::Oodle::Transport::Tcp : Game::Oodle::Transport::Udp)
+		, m_unoodler(oodleModule, oodleTcp ? Game::Oodle::Transport::Tcp : Game::Oodle::Transport::Udp) {
 	}
 
 	SingleStreamWriter Write() {
@@ -141,11 +141,11 @@ public:
 		return m_pending && m_pending->Held;
 	}
 
-	/// Keeps or drops the message a handler held; the next tunnel goes on from the message after it.
-	void ReleaseHeld(bool keep) {
+	// Keeps or drops the held message so the next tunnel resumes at the following message.
+	void ReleaseHeld(HeldOutgoingAction action) {
 		if (!IsHolding())
 			return;
-		if (!keep)
+		if (action == HeldOutgoingAction::Drop)
 			reinterpret_cast<message*>(m_pending->Messages[m_pending->Next].data())->Length = 0;
 		m_pending->Next++;
 		m_pending->Held = false;
@@ -204,10 +204,10 @@ public:
 	}
 
 private:
-	/// Whether the pending bundle went out; false while a handler holds one of its messages.
+	// Returns false while a handler holds a message in the pending bundle.
 	bool FinishPending(SingleStream& target, const TunnelHandler& handler) {
 		auto& pending = *m_pending;
-		// The held message waits for ReleaseHeld; running the handlers again would repeat their effects.
+		// Wait for ReleaseHeld before resuming so handlers are not invoked twice.
 		if (pending.Held)
 			return false;
 		for (; pending.Next < pending.Messages.size(); pending.Next++) {
@@ -278,7 +278,7 @@ private:
 struct XivAlexander::Apps::MainApp::Features::SingleConnection::Implementation {
 	SingleConnection& SingleConnection;
 	SocketHook& SocketHook;
-	bool Detaching = false;
+	std::atomic_bool Detaching = false;
 
 	std::map<size_t, std::vector<MessageMangler>> IncomingHandlers{};
 	std::map<size_t, std::vector<MessageMangler>> OutgoingHandlers{};
@@ -293,15 +293,21 @@ struct XivAlexander::Apps::MainApp::Features::SingleConnection::Implementation {
 	SingleStream SendRaw;
 	SingleStream SendProcessed;
 
+	mutable std::mutex AddressMtx;
 	sockaddr_storage LocalAddress = { AF_UNSPEC };
 	sockaddr_storage RemoteAddress = { AF_UNSPEC };
 
 	xivres::util::on_dtor PingTrackKeeper;
 
-	mutable int IoctlTcpInfoFailureCount = 0;
+	mutable std::atomic<int> IoctlTcpInfoFailureCount{0};
 	uint64_t NextTcpDelaySetAttempt = 0;
 
 	Implementation(Features::SingleConnection& singleConnection, Features::SocketHook& socketHook);
+
+	[[nodiscard]] std::pair<sockaddr_storage, sockaddr_storage> GetAddresses() const {
+		const auto lock = std::lock_guard(AddressMtx);
+		return {LocalAddress, RemoteAddress};
+	}
 
 	void SetTCPDelay() {
 		if (NextTcpDelaySetAttempt > GetTickCount64())
@@ -424,6 +430,7 @@ struct XivAlexander::Apps::MainApp::Features::SocketHook::Implementation {
 	App& App;
 	const DWORD GameMainThreadId;
 	Misc::IcmpPingTracker PingTracker;
+	mutable std::mutex SocketsMtx;
 	std::map<SOCKET, std::unique_ptr<SingleConnection>> Sockets;
 	std::set<SOCKET> NonGameSockets;
 	std::vector<std::pair<uint32_t, uint32_t>> AllowedIpRange;
@@ -481,7 +488,6 @@ struct XivAlexander::Apps::MainApp::Features::SocketHook::Implementation {
 
 		if (addr.sin_family != AF_INET) {
 			SocketHook.m_logger->Format(LogCategory::SocketHook, Config->Runtime.GetLangId(), IDS_SOCKETHOOK_SOCKET_IGNORED_NOT_IPV4, s);
-			NonGameSockets.emplace(s);
 			return TestRemoteAddressResult::RegisterIgnore;
 		}
 
@@ -517,47 +523,88 @@ struct XivAlexander::Apps::MainApp::Features::SocketHook::Implementation {
 	}
 
 	SingleConnection* FindOrCreateSingleConnection(SOCKET s, bool existingOnly = false) {
-		if (const auto found = Sockets.find(s); found != Sockets.end()) {
-			found->second->ResolveAddresses();
-			return found->second.get();
+		SingleConnection* existing = nullptr;
+		{
+			const auto lock = std::lock_guard(SocketsMtx);
+			if (const auto found = Sockets.find(s); found != Sockets.end())
+				existing = found->second.get();
+			else if (SocketHook.m_unloading || existingOnly || NonGameSockets.contains(s))
+				return nullptr;
 		}
-		if (SocketHook.m_unloading
-			|| existingOnly
-			|| NonGameSockets.find(s) != NonGameSockets.end())
-			return nullptr;
+		if (existing) {
+			existing->ResolveAddresses();
+			return existing;
+		}
 
 		switch (TestRemoteAddressAndLog(s)) {
 			case TestRemoteAddressResult::Pass:
 				return nullptr;
-			case TestRemoteAddressResult::RegisterIgnore:
+			case TestRemoteAddressResult::RegisterIgnore: {
+				const auto lock = std::lock_guard(SocketsMtx);
 				NonGameSockets.emplace(s);
 				return nullptr;
+			}
 			case TestRemoteAddressResult::TakeOver:
 				break;
 		}
-		Sockets.emplace(s, std::make_unique<SingleConnection>(SocketHook, s));
-		const auto ptr = Sockets.at(s).get();
+
+		auto conn = std::make_unique<SingleConnection>(SocketHook, s);
+		const auto ptr = conn.get();
+		{
+			const auto lock = std::lock_guard(SocketsMtx);
+			Sockets.emplace(s, std::move(conn));
+		}
 		SocketHook.OnSocketFound(*ptr);
 		return ptr;
 	}
 
-	decltype(Sockets.end()) CleanupSocket(decltype(Sockets.end()) it) {
-		if (it == Sockets.end())
-			return it;
-		SocketHook.OnSocketGone(*it->second);
-		return Sockets.erase(it);
-	}
-
-	decltype(Sockets.end()) CleanupSocket(SOCKET s) {
-		return CleanupSocket(Sockets.find(s));
+	void CleanupSocket(SOCKET s) {
+		SingleConnection* ptr = nullptr;
+		{
+			const auto lock = std::lock_guard(SocketsMtx);
+			if (const auto it = Sockets.find(s); it != Sockets.end())
+				ptr = it->second.get();
+		}
+		if (!ptr)
+			return;
+		SocketHook.OnSocketGone(*ptr);
+		std::unique_ptr<SingleConnection> removed;
+		{
+			const auto lock = std::lock_guard(SocketsMtx);
+			if (const auto it = Sockets.find(s); it != Sockets.end()) {
+				removed = std::move(it->second);
+				Sockets.erase(it);
+			}
+		}
 	}
 };
 
 void XivAlexander::Apps::MainApp::Features::SingleConnection::Implementation::ResolveAddresses() {
 	sockaddr_storage local{}, remote{};
+	bool localChanged = false;
+	bool remoteChanged = false;
+	sockaddr_storage currentLocal{}, currentRemote{};
+
 	socklen_t addrlen = sizeof local;
-	if (0 == getsockname(SingleConnection.m_socket, reinterpret_cast<sockaddr*>(&local), &addrlen) && Utils::CompareSockaddr(&LocalAddress, &local)) {
-		LocalAddress = local;
+	const auto hasLocal = 0 == getsockname(SingleConnection.m_socket, reinterpret_cast<sockaddr*>(&local), &addrlen);
+	addrlen = sizeof remote;
+	const auto hasRemote = 0 == getpeername(SingleConnection.m_socket, reinterpret_cast<sockaddr*>(&remote), &addrlen);
+
+	{
+		const auto lock = std::lock_guard(AddressMtx);
+		if (hasLocal && Utils::CompareSockaddr(&LocalAddress, &local)) {
+			LocalAddress = local;
+			localChanged = true;
+		}
+		if (hasRemote && Utils::CompareSockaddr(&RemoteAddress, &remote)) {
+			RemoteAddress = remote;
+			remoteChanged = true;
+		}
+		currentLocal = LocalAddress;
+		currentRemote = RemoteAddress;
+	}
+
+	if (localChanged) {
 		SocketHook.m_logger->Format(LogCategory::SocketHook, "{:x}: Local={}", SingleConnection.m_socket, Utils::ToString(local));
 
 		// Set TCP delay here because SIO_TCP_SET_ACK_FREQUENCY seems to work only when localAddress is not 0.0.0.0.
@@ -569,18 +616,15 @@ void XivAlexander::Apps::MainApp::Features::SingleConnection::Implementation::Re
 			}
 		}
 	}
-	addrlen = sizeof remote;
-	if (0 == getpeername(SingleConnection.m_socket, reinterpret_cast<sockaddr*>(&remote), &addrlen) && Utils::CompareSockaddr(&RemoteAddress, &remote)) {
-		RemoteAddress = remote;
+	if (remoteChanged)
 		SocketHook.m_logger->Format(LogCategory::SocketHook, "{:x}: Remote={}", SingleConnection.m_socket, Utils::ToString(remote));
-	}
 
-	const auto& local4 = *reinterpret_cast<const sockaddr_in*>(&LocalAddress);
-	const auto& remote4 = *reinterpret_cast<const sockaddr_in*>(&RemoteAddress);
+	const auto& local4 = *reinterpret_cast<const sockaddr_in*>(&currentLocal);
+	const auto& remote4 = *reinterpret_cast<const sockaddr_in*>(&currentRemote);
 	if (local4.sin_family == AF_INET && remote4.sin_family == AF_INET && local4.sin_addr.s_addr && remote4.sin_addr.s_addr && !PingTrackKeeper)
 		PingTrackKeeper = SocketHook.m_pImpl->PingTracker.Track(
-			reinterpret_cast<sockaddr_in*>(&LocalAddress)->sin_addr,
-			reinterpret_cast<sockaddr_in*>(&RemoteAddress)->sin_addr
+			local4.sin_addr,
+			remote4.sin_addr
 		);
 }
 
@@ -624,10 +668,10 @@ bool XivAlexander::Apps::MainApp::Features::SingleConnection::IsHoldingOutgoing(
 	return m_pImpl->SendRaw.IsHolding();
 }
 
-void XivAlexander::Apps::MainApp::Features::SingleConnection::ReleaseHeldOutgoing(bool send) {
+void XivAlexander::Apps::MainApp::Features::SingleConnection::ReleaseHeldOutgoing(HeldOutgoingAction action) {
 	if (!m_pImpl->SendRaw.IsHolding())
 		return;
-	m_pImpl->SendRaw.ReleaseHeld(send);
+	m_pImpl->SendRaw.ReleaseHeld(action);
 	m_pImpl->ProcessSendData();
 	m_pImpl->AttemptSend();
 }
@@ -663,10 +707,11 @@ std::optional<int64_t> XivAlexander::Apps::MainApp::Features::SingleConnection::
 };
 
 const Utils::NumericStatisticsTracker* XivAlexander::Apps::MainApp::Features::SingleConnection::GetPingLatencyTrackerUs() const {
-	if (m_pImpl->LocalAddress.ss_family != AF_INET || m_pImpl->RemoteAddress.ss_family != AF_INET)
+	const auto [localAddr, remoteAddr] = m_pImpl->GetAddresses();
+	if (localAddr.ss_family != AF_INET || remoteAddr.ss_family != AF_INET)
 		return nullptr;
-	const auto& local = *reinterpret_cast<const sockaddr_in*>(&m_pImpl->LocalAddress);
-	const auto& remote = *reinterpret_cast<const sockaddr_in*>(&m_pImpl->RemoteAddress);
+	const auto& local = *reinterpret_cast<const sockaddr_in*>(&localAddr);
+	const auto& remote = *reinterpret_cast<const sockaddr_in*>(&remoteAddr);
 	if (!local.sin_addr.s_addr || !remote.sin_addr.s_addr)
 		return nullptr;
 	return m_pImpl->SocketHook.m_pImpl->PingTracker.GetTrackerUs(local.sin_addr, remote.sin_addr);
@@ -674,7 +719,13 @@ const Utils::NumericStatisticsTracker* XivAlexander::Apps::MainApp::Features::Si
 
 XivAlexander::Apps::MainApp::Features::SocketHook::SocketHook(App & app)
 	: m_logger(Misc::Logger::Acquire())
-	, OnSocketFound([this](const auto& cb) { if (m_pImpl) { for (const auto& val : m_pImpl->Sockets | std::views::values) cb(*val); } }) {
+	, OnSocketFound([this](const auto& cb) {
+		if (!m_pImpl)
+			return;
+		const auto lock = std::lock_guard(m_pImpl->SocketsMtx);
+		for (const auto& val : m_pImpl->Sockets | std::views::values)
+			cb(*val);
+	}) {
 
 	m_hThreadSetupHook = Utils::Win32::Thread(L"SocketHook::SocketHook/WaitGameWindow", [this, &app]() {
 		m_logger->Log(LogCategory::SocketHook, "Waiting for game window to stabilize before setting up redirecting network operations.");
@@ -687,7 +738,7 @@ XivAlexander::Apps::MainApp::Features::SocketHook::SocketHook(App & app)
 			void(Utils::Win32::Thread(L"SocketHook::SocketHook/InitRunner", [this, &app]() {
 				if (!m_pImpl->OodleModule.ErrorStep.empty())
 					m_logger->Format<LogLevel::Warning>(LogCategory::SocketHook, "Oodle signatures could not be found: {}", m_pImpl->OodleModule.ErrorStep);
-			Game::Oodle::Oodler(m_pImpl->OodleModule, false);
+				Game::Oodle::Oodler(m_pImpl->OodleModule, Game::Oodle::Transport::Tcp);
 
 				app.RunOnGameLoop([&]() {
 					try {
@@ -706,7 +757,10 @@ XivAlexander::Apps::MainApp::Features::SocketHook::SocketHook(App & app)
 
 							m_pImpl->CleanupSocket(s);
 							m_logger->Format(LogCategory::SocketHook, "{:x}: API(closesocket)", s);
-							m_pImpl->NonGameSockets.erase(s);
+							{
+								const auto lock = std::lock_guard(m_pImpl->SocketsMtx);
+								m_pImpl->NonGameSockets.erase(s);
+							}
 							return closesocket.bridge(s);
 							}).wrap([&app](auto fn) { app.RunOnGameLoop(std::move(fn)); }));
 
@@ -770,13 +824,18 @@ XivAlexander::Apps::MainApp::Features::SocketHook::SocketHook(App & app)
 									m_pImpl->CleanupSocket(s);
 							}
 
-							for (auto it = m_pImpl->Sockets.begin(); it != m_pImpl->Sockets.end();) {
-								it->second->m_pImpl->AttemptSend();
+							std::vector<std::pair<SOCKET, SingleConnection*>> activeSockets;
+							{
+								const auto lock = std::lock_guard(m_pImpl->SocketsMtx);
+								activeSockets.reserve(m_pImpl->Sockets.size());
+								for (const auto& [sock, conn] : m_pImpl->Sockets)
+									activeSockets.emplace_back(sock, conn.get());
+							}
+							for (const auto& [sock, conn] : activeSockets) {
+								conn->m_pImpl->AttemptSend();
 
-								if (it->second->m_pImpl->CanCompleteDetach())
-									it = m_pImpl->CleanupSocket(it->first);
-								else
-									++it;
+								if (conn->m_pImpl->CanCompleteDetach())
+									m_pImpl->CleanupSocket(sock);
 							}
 
 							return static_cast<int>((readfds ? readfds->fd_count : 0) +
@@ -810,7 +869,12 @@ XivAlexander::Apps::MainApp::Features::SocketHook::~SocketHook() {
 	if (!m_pImpl)
 		return;
 
-	while (!m_pImpl->Sockets.empty()) {
+	while (true) {
+		{
+			const auto lock = std::lock_guard(m_pImpl->SocketsMtx);
+			if (m_pImpl->Sockets.empty())
+				break;
+		}
 		m_pImpl->App.RunOnGameLoop([this]() { ReleaseSockets(); });
 		Sleep(1);
 	}
@@ -820,7 +884,6 @@ XivAlexander::Apps::MainApp::Features::SocketHook::~SocketHook() {
 		SendMessageW(hGameWnd, WM_NULL, 0, 0);
 	}
 	m_pImpl->Cleanup.clear();
-
 }
 
 bool XivAlexander::Apps::MainApp::Features::SocketHook::IsUnloadable() const {
@@ -836,12 +899,12 @@ void XivAlexander::Apps::MainApp::Features::SocketHook::ReleaseSockets() const {
 	if (!m_pImpl)
 		return;
 
+	const auto lock = std::lock_guard(m_pImpl->SocketsMtx);
 	for (const auto& entry : m_pImpl->Sockets) {
-		if (entry.second->m_pImpl->Detaching)
+		if (entry.second->m_pImpl->Detaching.exchange(true))
 			continue;
 
 		m_logger->Format(LogCategory::SocketHook, m_pImpl->Config->Runtime.GetLangId(), IDS_SOCKETHOOK_SOCKET_DETACH, entry.first);
-		entry.second->m_pImpl->Detaching = true;
 	}
 	m_pImpl->NonGameSockets.clear();
 }
@@ -851,9 +914,12 @@ void XivAlexander::Apps::MainApp::Features::SocketHook::ResetAllConnections() co
 		return;
 
 	std::vector<SOCKET> sockets;
-	sockets.reserve(m_pImpl->Sockets.size() + m_pImpl->NonGameSockets.size());
-	std::ranges::copy(m_pImpl->Sockets | std::views::keys, std::back_inserter(sockets));
-	std::ranges::copy(m_pImpl->NonGameSockets, std::back_inserter(sockets));
+	{
+		const auto lock = std::lock_guard(m_pImpl->SocketsMtx);
+		sockets.reserve(m_pImpl->Sockets.size() + m_pImpl->NonGameSockets.size());
+		std::ranges::copy(m_pImpl->Sockets | std::views::keys, std::back_inserter(sockets));
+		std::ranges::copy(m_pImpl->NonGameSockets, std::back_inserter(sockets));
+	}
 
 	for (const auto& entry : sockets) {
 		m_logger->Format(
@@ -869,41 +935,36 @@ std::wstring XivAlexander::Apps::MainApp::Features::SocketHook::Describe() const
 	if (!m_pImpl)
 		return {};
 
-	// Sockets is modified by the game thread without a lock; retry a few times if iteration breaks.
-	for (int attempt = 0; attempt < 5; ++attempt) {
-		try {
-			std::wstring result;
-			for (const auto& entry : m_pImpl->Sockets) {
-				const auto& conn = entry.second;
-				result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_TITLE,
-					entry.first,
-					xivres::util::unicode::convert<std::wstring>(Utils::ToString(conn->m_pImpl->LocalAddress)),
-					xivres::util::unicode::convert<std::wstring>(Utils::ToString(conn->m_pImpl->RemoteAddress)));
+	const auto lock = std::lock_guard(m_pImpl->SocketsMtx);
+	std::wstring result;
+	for (const auto& [sock, conn] : m_pImpl->Sockets) {
+		const auto [localAddr, remoteAddr] = conn->m_pImpl->GetAddresses();
+		result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_TITLE,
+			sock,
+			xivres::util::unicode::convert<std::wstring>(Utils::ToString(localAddr)),
+			xivres::util::unicode::convert<std::wstring>(Utils::ToString(remoteAddr)));
 
-				if (const auto latency = conn->FetchSocketLatencyUs()) {
-					const auto [mean, dev] = conn->SocketLatencyUs.MeanAndDeviation();
-					result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_SOCKET_LATENCY,
-						*latency, conn->SocketLatencyUs.Median(), mean, dev);
-				} else
-					result += m_pImpl->Config->Runtime.GetStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_SOCKET_LATENCY_FAILURE);
+		if (const auto latency = conn->FetchSocketLatencyUs()) {
+			const auto [mean, dev] = conn->SocketLatencyUs.MeanAndDeviation();
+			result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_SOCKET_LATENCY,
+				*latency, conn->SocketLatencyUs.Median(), mean, dev);
+		} else {
+			result += m_pImpl->Config->Runtime.GetStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_SOCKET_LATENCY_FAILURE);
+		}
 
-				if (const auto tracker = conn->GetPingLatencyTrackerUs(); tracker && tracker->Count()) {
-					const auto [mean, dev] = tracker->MeanAndDeviation();
-					result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_PING_LATENCY,
-						tracker->Latest(), tracker->Median(), mean, dev);
-				} else
-					result += m_pImpl->Config->Runtime.GetStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_PING_LATENCY_FAILURE);
+		if (const auto tracker = conn->GetPingLatencyTrackerUs(); tracker && tracker->Count()) {
+			const auto [mean, dev] = tracker->MeanAndDeviation();
+			result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_PING_LATENCY,
+				tracker->Latest(), tracker->Median(), mean, dev);
+		} else {
+			result += m_pImpl->Config->Runtime.GetStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_PING_LATENCY_FAILURE);
+		}
 
-				{
-					const auto [mean, dev] = conn->ApplicationLatencyUs.MeanAndDeviation();
-					result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_RESPONSE_DELAY,
-						conn->ApplicationLatencyUs.Median(), mean, dev);
-				}
-			}
-			return result;
-		} catch (...) {
-			// ignore
+		{
+			const auto [mean, dev] = conn->ApplicationLatencyUs.MeanAndDeviation();
+			result += m_pImpl->Config->Runtime.FormatStringRes(IDS_SOCKETHOOK_SOCKET_DESCRIBE_RESPONSE_DELAY,
+				conn->ApplicationLatencyUs.Median(), mean, dev);
 		}
 	}
-	return {};
+	return result;
 }

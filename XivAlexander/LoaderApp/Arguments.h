@@ -10,14 +10,14 @@ namespace XivAlexander::LoaderApp {
 		ActozSoft,
 		ShengquGames,
 		UserjoyGames,
-		Count_,  // for internal use only
+		Count_,
 	};
 
 	enum class InstallMode : int {
 		D3D,
 		DInput8,
 		Dxgi,
-		Count_,  // for internal use only
+		Count_,
 	};
 
 	class Arguments {
@@ -36,14 +36,12 @@ namespace XivAlexander::LoaderApp {
 		std::wstring m_runProgram;
 		std::wstring m_runProgramArgs;
 
-		// Passed to an elevated child so that it uses the invoking user's folders, not those of the elevating account.
+		// Passed to an elevated child so it uses the invoking user's folders.
 		std::filesystem::path m_configDir;
 		std::filesystem::path m_programDir;
+		std::filesystem::path m_workingDir;
 		bool m_gameFilesOnly = false;
 
-		// For tests: show the cleanup dialog over fake data, or clean up fake folders without a window.
-		bool m_showCleanupDialogTest = false;
-		std::string m_testCleanupItems;
 		bool m_debugUpdate = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000);
 
 		Arguments();

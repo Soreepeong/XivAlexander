@@ -30,10 +30,6 @@ namespace XivAlexander::Game::Signatures {
 		}
 
 		[[nodiscard]] const void* Get() const { return m_pointer; }
-
-		explicit operator bool() const { return !!m_pointer; }
-
-		bool operator==(const Address& r) const = default;
 	};
 
 	[[nodiscard]] std::string to_string(const void* pointer);
@@ -110,7 +106,6 @@ namespace XivAlexander::Game::Signatures {
 		bool operator==(ResolveError code) const { return Code == code; }
 	};
 
-	/// Defined in Game/ResolveContext.h, which only the signature definitions include.
 	class ResolveContext;
 
 	class ComplexSignatureBase {
@@ -128,19 +123,16 @@ namespace XivAlexander::Game::Signatures {
 
 		[[nodiscard]] virtual ResolveStatus Check(const Utils::Win32::LoadedModule& module = Utils::Win32::LoadedModule::MainModule()) const = 0;
 
-		static std::vector<const ComplexSignatureBase*> All();
-
 	protected:
 		using InvokeFn = void(*)(const ComplexSignatureBase& self, ResolveContext& ctx, void* out);
 
-		/// Whatever the resolver throws becomes the returned status.
 		ResolveStatus RunResolver(const Utils::Win32::LoadedModule& module, InvokeFn invoke, void* out) const;
 
 		void LogResolved(const Utils::Win32::LoadedModule& module, const std::string& description) const;
 		void LogFailed(const Utils::Win32::LoadedModule& module, const ResolveStatus& status) const;
 	};
 
-	/// A value derived from the game's code next to its signatures; resolved once per module, keeping the value or failure.
+	/// Signature-resolved value cached per module.
 	template<typename T>
 	class ComplexSignature final : public ComplexSignatureBase {
 		static_assert(Describable<T>, "a complex signature's value must be a pointer, a number, an enum, an optional or vector of those, or have a to_string");

@@ -26,18 +26,12 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 		// With source, r is blank and its pixels are read from the game's texture once placed.
 		GameGlyph* FromRaster(const SizedFont& sized, RasterGlyph r, uint32_t utf8Value, std::optional<GameTextureSource> source = std::nullopt);
-
-		// Pixels of no ink that advance by advance.
 		GameGlyph* Spacer(const SizedFont& sized, int advance, uint32_t utf8Value = 0);
-
-		// nullptr leaves the glyph to the game.
 		GameGlyph* FromCodepoint(SizedFont& sized, uint32_t utf8Value);
 
-		// From the largest of the sized font's game fonts that has it, copied into the atlas because the edge steps by texels of the width all
-		// of a font's textures share, which is the atlas's. nullptr if none has it.
+		// Copies the glyph from the largest candidate game font into the atlas so edge texel steps match.
 		GameGlyph* GameGlyphOf(const SizedFont& sized, uint32_t utf8Value);
 
-		// The game font's own glyph, which has a texture index of the game font's textures.
 		GameGlyph* Convert(const SizedFont& sized, GameFont* font, const GameGlyph* game, uint32_t utf8Value);
 
 	private:

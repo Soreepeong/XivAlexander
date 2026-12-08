@@ -12,7 +12,12 @@ namespace XivAlexander::LoaderApp::Actions {
 		int Run();
 
 	private:
+		enum class Operation {
+			Inject,
+			Cleanup,
+		};
+
 		void HookEntryPoint();
-		void InjectOrCleanup(bool inject);
+		void InjectOrCleanup(Operation operation);
 	};
 }

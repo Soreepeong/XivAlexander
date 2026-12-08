@@ -1,6 +1,6 @@
 #include "Base.h"
 
-// What the C runtime would otherwise provide. Compiled without /GL: the compiler refuses its own helpers in LTCG code.
+// Minimal CRT replacements compiled without /GL because LTCG rejects compiler-emitted helpers.
 
 extern "C" {
 #pragma function(memcpy, memset, memcmp, memmove)

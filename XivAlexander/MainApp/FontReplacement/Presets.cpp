@@ -11,7 +11,7 @@
 namespace Presets = XivAlexander::Apps::MainApp::FontReplacement::Presets;
 
 namespace {
-	// Comments are allowed: FontChanger writes none, but people may.
+	// Allow JSON comments in hand-edited presets.
 	FontChanger::Structs::MultiFontSet ReadPresetFile(const std::filesystem::path& path) {
 		std::ifstream file(path);
 		if (!file)
@@ -36,7 +36,6 @@ std::filesystem::path Presets::Folder(Config& config) {
 }
 
 std::filesystem::path Presets::Resolve(const std::filesystem::path& folder, const std::string& preset) {
-	// An absolute path replaces the folder.
 	return folder / std::filesystem::path(xivres::util::unicode::convert<std::wstring>(preset));
 }
 
@@ -105,7 +104,6 @@ Presets::Fonts Presets::Load(const std::filesystem::path& path) {
 				if (const auto p = std::filesystem::path(xivres::util::unicode::convert<std::wstring>(images.Path)); p.is_relative())
 					images.Path = xivres::util::unicode::convert<std::string>((directory / p).lexically_normal().wstring());
 			}
-			// The name is copied first: the font is moved from.
 			auto name = font->Name;
 			fonts.emplace(std::move(name), std::make_shared<FontChanger::Structs::Font>(std::move(*font)));
 		}
@@ -147,7 +145,7 @@ void Presets::Overlay(Fonts& into, const Fonts& from) {
 			}
 		};
 
-		// The AddNew elements before the top's game font drew over the game's glyphs; as AddAll in reverse, they keep that precedence over the bottom font.
+		// Leading AddNew elements drew over the game font, so reversing them as AddAll preserves their precedence over into.
 		const auto& elements = top->Elements;
 		const auto firstGame = std::ranges::find_if(elements, [](const auto& e) { return e->Source == ElementSourceEnum::Game; });
 		const auto leading = static_cast<size_t>(firstGame - elements.begin());
@@ -156,7 +154,7 @@ void Presets::Overlay(Fonts& into, const Fonts& from) {
 				append(*elements[i], codepoint_merge_mode::AddAll);
 		}
 
-		// A font made from a system font then has its game element (AddNew) fill only gaps, and its Replace elements draw over where their font has the glyph.
+		// Remaining elements keep their merge mode so the game element fills gaps and Replace overrides matching glyphs.
 		for (size_t i = 0; i < elements.size(); i++) {
 			if (i >= leading || elements[i]->MergeMode != codepoint_merge_mode::AddNew)
 				append(*elements[i], elements[i]->MergeMode);

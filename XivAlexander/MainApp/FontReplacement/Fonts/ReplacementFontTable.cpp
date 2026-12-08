@@ -48,14 +48,14 @@ FontReplacement::ReplacementFontTable::~ReplacementFontTable() {
 }
 
 int FontReplacement::ReplacementFontTable::HalfPxOf(float px) {
-	return std::clamp(static_cast<int>(StdRound(px * 2)), MinHalfPx, MaxHalfPx);
+	return std::clamp(static_cast<int>(std::round(px * 2)), MinHalfPx, MaxHalfPx);
 }
 
 void FontReplacement::ReplacementFontTable::ForgetPicked() {
 	const auto manager = GameFontManager::Instance();
 	if (!manager || !manager->FontSets())
 		return;
-	for (auto i = 0; i < GameFontManager::FontSetCount; i++) {
+	for (auto i = 0; i < GameFontManager::FontSetCount(); i++) {
 		const auto set = manager->LoadedFontSet(i);
 		set->CurrentFont() = nullptr;
 		set->CurrentFontSize() = 0;
@@ -114,7 +114,7 @@ FontReplacement::GameFont* FontReplacement::ReplacementFontTable::GetOrCreate(Ga
 		return it->second;
 	}
 
-	const auto copy = static_cast<GameFont*>(std::malloc(GameFont::StructSize));
+	const auto copy = static_cast<GameFont*>(std::malloc(GameFont::StructSize()));
 	if (!copy)
 		throw std::bad_alloc();
 	try {
@@ -125,6 +125,7 @@ FontReplacement::GameFont* FontReplacement::ReplacementFontTable::GetOrCreate(Ga
 		m_byKey.emplace(key, copy);
 		m_madeSizes[original].push_back(halfPx);
 	} catch (...) {
+		m_byKey.erase(key);
 		m_copies.erase(copy);
 		std::free(copy);
 		throw;
@@ -189,28 +190,24 @@ void FontReplacement::ReplacementFontTable::Sync(GameFont* copy, const Replaceme
 	copy->Ascent() = s.Ascent;
 	copy->LineHeight() = s.LineHeight;
 
-	// Neither the narrower-glyph substitution nor the game's kerning pairs apply to these glyphs.
 	copy->Secondary() = nullptr;
 	copy->SecondaryRatio() = 0;
 	copy->KerningCount() = 0;
-
-	// Real italics are spaced by shaping, so no gap after them for sheared glyphs. Measuring reads it from the copy too.
 	copy->SetItalicCorrection(0);
 
-	// The edge and glare shaders step by one texel of this width (it goes into every vertex), which must be the pages'. Claiming a narrower
-	// width widens the edge as many times, and the edge shader takes the step as its radius.
-	const auto width = static_cast<uint16_t>(std::clamp(StdRound(static_cast<float>(s.Atlas->Width()) / m_state.Edge().GetWidth(s.Px)), 256.f, 65535.f));
+	// Claimed width scales the vertex texel step to pass the outline radius to FontEdgePS.
+	const auto width = static_cast<uint16_t>(std::clamp(std::round(static_cast<float>(s.Atlas->Width()) / m_state.Edge().GetWidth(s.Px)), 256.f, 65535.f));
 	copy->TextureWidth() = width;
 	copy->TextureHeight() = width;
 
-	// The game font's textures belong to its resource handles, which the game releases on its own.
 	ApplyPages(copy, *s.Atlas);
 }
 
 void FontReplacement::ReplacementFontTable::ApplyPages(GameFont* copy, const GlyphAtlas& atlas) const {
 	const auto blank = m_blankTexture.Kernel();
 	const auto pages = (std::min)(atlas.PageCount(), GlyphAtlas::MaxTextureSlots());
-	for (auto i = 0; i < GameFont::MaxTextures; i++)
+	const auto maxTextures = GameFont::MaxTextures();
+	for (auto i = 0; i < maxTextures; i++)
 		copy->SetTexture(i, i < pages ? atlas.GetKernelTexture(i) : blank);
-	copy->TextureCount() = static_cast<uint16_t>(GameFont::MaxTextures);
+	copy->TextureCount() = static_cast<uint16_t>(maxTextures);
 }

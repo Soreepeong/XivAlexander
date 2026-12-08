@@ -21,7 +21,7 @@ namespace {
 	using XivAlexander::Apps::MainApp::Features::Modding::MergedText;
 	using XivAlexander::Apps::MainApp::Features::Modding::OutgoingMessageKind;
 
-	// ProcessShellCommandMessage's flag for the form that goes into the packet; the other form is the sender's own log line.
+	// ProcessShellCommandMessage flag for the packet-bound form rather than the local log line.
 	constexpr uint8_t SentForm = 1;
 
 	constexpr DWORD UnansweredDropMs = 20000;
@@ -55,7 +55,7 @@ struct XivAlexander::Apps::MainApp::Features::OutgoingText::Implementation {
 
 	std::optional<Misc::Hooks::PointerFunctionOf<Game::Resolved::ProcessShellCommandMessageFn>> ProcessShellCommandMessage;
 
-	// The game's main thread adds and removes connections; teardown reads them from another.
+	// Protects Connections, Holds, Dialogs, and Alive across the game thread and teardown.
 	std::mutex Mtx;
 	std::map<SOCKET, SingleConnection*> Connections;
 	std::map<SOCKET, uint64_t> Holds;
@@ -111,7 +111,7 @@ struct XivAlexander::Apps::MainApp::Features::OutgoingText::Implementation {
 
 		Cleanup.clear();
 
-		// Held messages are dropped rather than sent: nobody agreed to send them.
+		// Drop held messages on teardown because the user did not approve sending them.
 		App.RunOnGameLoop([this] {
 			std::vector<SingleConnection*> connections;
 			{
@@ -125,7 +125,7 @@ struct XivAlexander::Apps::MainApp::Features::OutgoingText::Implementation {
 				conn->RemoveMessageHandlers(this);
 				if (conn->IsHoldingOutgoing()) {
 					Logger->Format<LogLevel::Warning>(LogCategory::SocketHook, "[OutgoingText] {:x}: dropping the held message, as the check is turned off", conn->Socket());
-					conn->ReleaseHeldOutgoing(false);
+					conn->ReleaseHeldOutgoing(SingleConnection::HeldOutgoingAction::Drop);
 				}
 			}
 		});
@@ -314,7 +314,7 @@ struct XivAlexander::Apps::MainApp::Features::OutgoingText::Implementation {
 		switch (button) {
 			case IdSend:
 				Logger->Format<LogLevel::Warning>(LogCategory::SocketHook, "[OutgoingText] {:x}: sending the held message as is, as chosen", socket);
-				conn->ReleaseHeldOutgoing(true);
+				conn->ReleaseHeldOutgoing(SingleConnection::HeldOutgoingAction::Send);
 				break;
 			case IdDisconnect:
 				Logger->Format<LogLevel::Warning>(LogCategory::SocketHook, "[OutgoingText] {:x}: resetting all connections, as chosen", socket);
@@ -322,7 +322,7 @@ struct XivAlexander::Apps::MainApp::Features::OutgoingText::Implementation {
 				break;
 			default:
 				Logger->Format<LogLevel::Warning>(LogCategory::SocketHook, "[OutgoingText] {:x}: dropping the held message", socket);
-				conn->ReleaseHeldOutgoing(false);
+				conn->ReleaseHeldOutgoing(SingleConnection::HeldOutgoingAction::Drop);
 				break;
 		}
 	}

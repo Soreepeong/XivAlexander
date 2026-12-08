@@ -1,9 +1,7 @@
 #include "pch.h"
 #include "App.h"
 
-#include <XivAlexander/XivAlexander.h>
 #include "Game/CommandLine.h"
-#include "Utils/Win32/InjectedModule.h"
 #include "Utils/Win32/Resource.h"
 
 #include "LoaderApp/Actions/Inject.h"
@@ -64,7 +62,6 @@ namespace {
 			if (obfuscated)
 				return XivAlexander::Game::CommandLine::ToString(params, true);
 		} catch (...) {
-			// pass it on as it is
 		}
 		return args;
 	}
@@ -84,14 +81,16 @@ bool XivAlexander::LoaderApp::RunProgramRetryAfterElevatingSelfAsNecessary(const
 	if (Utils::Win32::IsUserAnAdmin())
 		return false;
 
+	std::vector<std::wstring> elevatedArgs{
+		L"--disable-runas",
+		L"-a", xivres::util::unicode::convert<std::wstring>(LoaderActionToString(LoaderAction::Launcher)),
+		L"-l", L"select",
+		L"--working-dir", dir.wstring(),
+		path.wstring(),
+	};
 	return Utils::Win32::RunProgram({
 		.dir = dir,
-		.args = xivres::util::unicode::convert<std::wstring>(Utils::Win32::ReverseCommandLineToArgv({
-			"--disable-runas",
-			"-a", LoaderActionToString(LoaderAction::Launcher),
-			"-l", "select",
-			path.string()
-		})) + (args.empty() ? L"" : L" " + args),
+		.args = Utils::Win32::ReverseCommandLineToArgv(std::span(elevatedArgs)) + (args.empty() ? L"" : L" " + args),
 		.elevateMode = Utils::Win32::RunProgramParams::Force,
 	});
 }
@@ -175,7 +174,7 @@ public:
 		}
 	}
 
-	// Actions that open other processes; only those use or report SeDebugPrivilege.
+	// Only actions that open other processes use or report SeDebugPrivilege.
 	[[nodiscard]] bool NeedsProcessAccess() const {
 		switch (m_args.m_action) {
 			case LoaderAction::Interactive:
@@ -211,7 +210,6 @@ public:
 					return 0;
 
 				case LoaderAction::Interactive:
-					// The dialog stays unelevated and elevates only the operations that need it.
 					return Actions::Interactive(m_args).Run();
 
 				case LoaderAction::Ask:

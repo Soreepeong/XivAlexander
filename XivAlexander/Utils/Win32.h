@@ -12,14 +12,14 @@ namespace Utils::Win32 {
 	std::wstring TryGetThreadDescription(HANDLE hThread);
 	void SetThreadDescription(HANDLE hThread, const std::wstring& description);
 
-	template <typename ... Args>
-	void SetThreadDescription(HANDLE hThread, const wchar_t* format, Args&& ... args) {
-		SetThreadDescription(hThread, std::vformat(format, std::make_wformat_args(std::forward<Args&>(args)...)));
+	template <typename ... TArgs>
+	void SetThreadDescription(HANDLE hThread, const wchar_t* format, TArgs&& ... args) {
+		SetThreadDescription(hThread, std::vformat(format, std::make_wformat_args(std::forward<TArgs&>(args)...)));
 	}
 
-	template <typename ... Args>
-	void DebugPrint(const wchar_t* format, Args&& ... args) {
-		OutputDebugStringW(std::format(L"{}\n", std::vformat(format, std::make_wformat_args(std::forward<Args&>(args)...))).c_str());
+	template <typename ... TArgs>
+	void DebugPrint(const wchar_t* format, TArgs&& ... args) {
+		OutputDebugStringW(std::format(L"{}\n", std::vformat(format, std::make_wformat_args(std::forward<TArgs&>(args)...))).c_str());
 	}
 
 	int MessageBoxF(HWND hWnd, UINT uType, const wchar_t* lpCaption, const std::wstring& text);
@@ -30,14 +30,14 @@ namespace Utils::Win32 {
 	std::filesystem::path TranslatePath(const std::filesystem::path& path, const std::filesystem::path& relativeTo);
 	std::filesystem::path EnsureDirectory(const std::filesystem::path& path);
 
-	template <typename ... Args>
-	int MessageBoxF(HWND hWnd, UINT uType, const wchar_t* lpCaption, const wchar_t* format, Args&& ... args) {
-		return MessageBoxF(hWnd, uType, lpCaption, std::vformat(format, std::make_wformat_args(std::forward<Args&>(args)...)).c_str());
+	template <typename ... TArgs>
+	int MessageBoxF(HWND hWnd, UINT uType, const wchar_t* lpCaption, const wchar_t* format, TArgs&& ... args) {
+		return MessageBoxF(hWnd, uType, lpCaption, std::vformat(format, std::make_wformat_args(std::forward<TArgs&>(args)...)).c_str());
 	}
 
-	template <typename ... Args>
-	int MessageBoxF(HWND hWnd, UINT uType, const wchar_t* lpCaption, const char* format, Args&& ... args) {
-		return MessageBoxF(hWnd, uType, lpCaption, xivres::util::unicode::convert<std::wstring>(std::vformat(format, std::make_format_args(std::forward<Args&>(args)...))).c_str());
+	template <typename ... TArgs>
+	int MessageBoxF(HWND hWnd, UINT uType, const wchar_t* lpCaption, const char* format, TArgs&& ... args) {
+		return MessageBoxF(hWnd, uType, lpCaption, xivres::util::unicode::convert<std::wstring>(std::vformat(format, std::make_format_args(std::forward<TArgs&>(args)...))).c_str());
 	}
 
 	void SetMenuState(HMENU hMenu, DWORD nMenuId, bool bChecked, bool bEnabled, std::wstring newText = {});
@@ -75,6 +75,7 @@ namespace Utils::Win32 {
 	};
 
 	void ShellExecutePathOrThrow(const std::filesystem::path& path, HWND hwndOwner = nullptr);
+	bool CopyTextToClipboard(HWND hWnd, std::wstring_view text);
 
 	// Needs to be null-terminated, and wstring_view does not guarantee that
 	std::vector<std::wstring> CommandLineToArgs(const std::wstring& = {});
@@ -89,8 +90,6 @@ namespace Utils::Win32 {
 
 	std::vector<DWORD> GetProcessList();
 
-	extern HANDLE g_hDefaultHeap;
-
 	class Error : public std::runtime_error {
 		static int DefaultLanguageId;
 
@@ -102,13 +101,13 @@ namespace Utils::Win32 {
 
 		Error(const _com_error& e);
 
-		template<typename Arg, typename ... Args>
-		Error(const char* format, Arg&& arg1, Args&&...args)
-			: Error(std::vformat(format, std::make_format_args(std::forward<Arg&>(arg1), std::forward<Args&>(args)...))) {
+		template<typename TArg, typename ... TArgs>
+		Error(const char* format, TArg&& arg1, TArgs&&...args)
+			: Error(std::vformat(format, std::make_format_args(std::forward<TArg&>(arg1), std::forward<TArgs&>(args)...))) {
 		}
-		template<typename Arg, typename ... Args>
-		Error(DWORD errorCode, const char* format, Arg&& arg1, Args&&...args)
-			: Error(errorCode, std::vformat(format, std::make_format_args(std::forward<Arg&>(arg1), std::forward<Args&>(args)...))) {
+		template<typename TArg, typename ... TArgs>
+		Error(DWORD errorCode, const char* format, TArg&& arg1, TArgs&&...args)
+			: Error(errorCode, std::vformat(format, std::make_format_args(std::forward<TArg&>(arg1), std::forward<TArgs&>(args)...))) {
 		}
 
 		[[nodiscard]] auto Code() const { return m_nErrorCode; }

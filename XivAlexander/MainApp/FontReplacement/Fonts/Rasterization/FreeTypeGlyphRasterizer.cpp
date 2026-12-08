@@ -40,7 +40,7 @@ FontReplacement::FreeTypeGlyphRasterizer::FreeTypeGlyphRasterizer() {
 	Check(FT_Init_FreeType(&library));
 	m_library.reset(library);
 
-	// Only a library built for ClearType-style rendering has a filter against color fringes; one built for Harmony rendering ignores this.
+	// Ignored on Harmony builds where ClearType LCD filtering is disabled.
 	FT_Library_SetLcdFilter(library, FT_LCD_FILTER_DEFAULT);
 }
 
@@ -60,27 +60,31 @@ FT_FaceRec_* FontReplacement::FreeTypeGlyphRasterizer::Open(IDWriteFontFace* fon
 	if (const auto it = m_faces.find(*file); it != m_faces.end())
 		return it->second.get();
 
-	// Read through a stream of a file opened by its wide path: FT_New_Face takes paths in the ANSI code page.
+	// Open via wide path since FT_New_Face expects ANSI paths.
 	FT_Face face = nullptr;
-	if (FILE* fp; _wfopen_s(&fp, file->first.c_str(), L"rb") == 0 && fp) {
-		_fseeki64(fp, 0, SEEK_END);
-		const auto size = _ftelli64(fp);
-		const auto stream = new FT_StreamRec{};
-		stream->descriptor.pointer = fp;
-		stream->size = static_cast<unsigned long>(size);
-		stream->read = [](FT_Stream s, unsigned long offset, unsigned char* buffer, unsigned long count) -> unsigned long {
-			const auto f = static_cast<FILE*>(s->descriptor.pointer);
-			if (_fseeki64(f, static_cast<__int64>(offset), SEEK_SET))
-				return count ? 0 : 1;
-			return count ? static_cast<unsigned long>(fread(buffer, 1, count, f)) : 0;
-		};
-		stream->close = [](FT_Stream s) {
-			fclose(static_cast<FILE*>(s->descriptor.pointer));
-			delete s;
-		};
-		const FT_Open_Args args{.flags = FT_OPEN_STREAM, .stream = stream};
-		if (FT_Open_Face(m_library.get(), &args, static_cast<FT_Long>(file->second), &face))
-			face = nullptr;
+	if (FILE* fp = nullptr; _wfopen_s(&fp, file->first.c_str(), L"rb") == 0 && fp) {
+		std::unique_ptr<FILE, int(*)(FILE*)> fileGuard(fp, &fclose);
+		if (_fseeki64(fp, 0, SEEK_END) == 0) {
+			if (const auto size = _ftelli64(fp); size >= 0 && static_cast<uint64_t>(size) <= ULONG_MAX) {
+				auto stream = std::make_unique<FT_StreamRec>();
+				stream->descriptor.pointer = fp;
+				stream->size = static_cast<unsigned long>(size);
+				stream->read = [](FT_Stream s, unsigned long offset, unsigned char* buffer, unsigned long count) -> unsigned long {
+					const auto f = static_cast<FILE*>(s->descriptor.pointer);
+					if (_fseeki64(f, static_cast<__int64>(offset), SEEK_SET))
+						return count ? 0 : 1;
+					return count ? static_cast<unsigned long>(fread(buffer, 1, count, f)) : 0;
+				};
+				stream->close = [](FT_Stream s) {
+					fclose(static_cast<FILE*>(s->descriptor.pointer));
+					delete s;
+				};
+				const FT_Open_Args args{.flags = FT_OPEN_STREAM, .stream = stream.release()};
+				fileGuard.release();
+				if (FT_Open_Face(m_library.get(), &args, static_cast<FT_Long>(file->second), &face))
+					face = nullptr;
+			}
+		}
 	}
 	m_faces.emplace(*file, face);
 	return face;
@@ -120,11 +124,8 @@ FontReplacement::RasterGlyph FontReplacement::FreeTypeGlyphRasterizer::Rasterize
 	SetAxes(face, axes);
 	const auto scale = SetSize(face, px);
 	const auto strength = static_cast<FT_Pos>(std::round(embolden * px * 64));
-
-	// Emboldening needs outlines.
 	const auto loadFlags = parameters.LoadFlags | FT_LOAD_TARGET_(parameters.RenderMode) | (strength ? FT_LOAD_NO_BITMAP : 0);
 
-	// Vertical stripes need per-subpixel coverage, hinted as the parameters' mode is.
 	auto renderMode = static_cast<FT_Render_Mode>(parameters.RenderMode);
 	if (IsVertical(m_subpixelOrder) && renderMode != FT_RENDER_MODE_MONO && renderMode != FT_RENDER_MODE_SDF)
 		renderMode = FT_RENDER_MODE_LCD_V;
@@ -141,7 +142,6 @@ FontReplacement::RasterGlyph FontReplacement::FreeTypeGlyphRasterizer::Rasterize
 	pieces.reserve(count);
 	auto x = 0.f;
 	for (uint32_t i = 0; i < count; i++) {
-		// The glyph's origin on screen (y down).
 		const auto lx = x + (offsets ? offsets[i].advanceOffset : 0.f);
 		const auto ly = offsets ? -offsets[i].ascenderOffset : 0.f;
 		const auto gx = originX + transform.M11 * lx + transform.M12 * ly;
@@ -190,7 +190,7 @@ void FontReplacement::FreeTypeGlyphRasterizer::SetAxes(FT_FaceRec_* face, const 
 		std::vector<Axis> axes;
 		if (FT_MM_Var* mm; !FT_Get_MM_Var(face, &mm)) {
 			for (FT_UInt i = 0; i < mm->num_axis; i++) {
-				// FreeType's tags have the first letter highest; DirectWrite's lowest.
+				// Swap FreeType's big-endian tag to DirectWrite's little-endian DWRITE_FONT_AXIS_TAG.
 				const auto& a = mm->axis[i];
 				axes.push_back({_byteswap_ulong(static_cast<uint32_t>(a.tag)), a.minimum, a.def, a.maximum});
 			}

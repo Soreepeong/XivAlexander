@@ -46,13 +46,40 @@ namespace {
 
 	bool Contains(const Loader::PathList& list, const Loader::Str& path) {
 		for (size_t i = 0; i < list.Count; ++i) {
-			if (Loader::IEquals(list.Items[i].c_str(), path.c_str()))
+			if (Loader::IEquals(list.Items[i].CStr(), path.CStr()))
 				return true;
 		}
 		return false;
 	}
 
-	// The configured ChainLoad DLLs of the slot, read once; never this DLL itself, as an entry for the game folder would be.
+	bool IsSystemDllForced() {
+		AcquireSRWLockShared(&s_chainLock);
+		const auto forced = s_useSystemDll;
+		ReleaseSRWLockShared(&s_chainLock);
+		return forced;
+	}
+
+	void SetSystemDllForced() {
+		AcquireSRWLockExclusive(&s_chainLock);
+		s_useSystemDll = true;
+		ReleaseSRWLockExclusive(&s_chainLock);
+	}
+
+	bool IsDllIgnored(const Loader::Str& path) {
+		AcquireSRWLockShared(&s_chainLock);
+		const auto ignored = Contains(s_ignoreDlls, path);
+		ReleaseSRWLockShared(&s_chainLock);
+		return ignored;
+	}
+
+	void IgnoreDll(const Loader::Str& path) {
+		AcquireSRWLockExclusive(&s_chainLock);
+		if (!Contains(s_ignoreDlls, path))
+			s_ignoreDlls.Add(path);
+		ReleaseSRWLockExclusive(&s_chainLock);
+	}
+
+	// Read a slot's ChainLoad DLLs once, excluding this proxy DLL to prevent self-recursion.
 	void CopyChainLoadDlls(size_t slot, Loader::PathList& out) {
 		using namespace Loader;
 		AcquireSRWLockExclusive(&s_chainLock);
@@ -61,7 +88,7 @@ namespace {
 			PathList read;
 			ReadChainLoadDlls(Slots[slot].ConfigName, Slots[slot].LegacyConfigName, read);
 			for (size_t i = 0; i < read.Count; ++i) {
-				if (!SameFile(read.Items[i].c_str(), g_modulePath))
+				if (!SameFile(read.Items[i].CStr(), g_modulePath))
 					s_chain[slot].Add(read.Items[i]);
 			}
 			read.Reset();
@@ -73,7 +100,7 @@ namespace {
 
 	FARPROC LoadPinned(const Loader::Str& path, const char* name, Loader::Str& error) {
 		using namespace Loader;
-		const auto hModule = LoadLibraryW(path.c_str());
+		const auto hModule = LoadLibraryW(path.CStr());
 		if (!hModule) {
 			error = LastErrorText(L"LoadLibraryW");
 			return nullptr;
@@ -86,14 +113,14 @@ namespace {
 		return pfn;
 	}
 
-	// Calls the function in each configured DLL in order and returns what the last one returned; the system DLL is last.
+	// Invoke the target export across ChainLoad DLLs in order, ending with the System32 DLL.
 	template<typename TFn, typename TCallback>
 	HRESULT ChainCall(size_t slot, const char* functionName, const TCallback& cb) {
 		using namespace Loader;
 		const auto systemDll = Join(SystemDirectory(), Slots[slot].DllNameW);
 
 		PathList list;
-		if (!s_useSystemDll)
+		if (!IsSystemDllForced())
 			CopyChainLoadDlls(slot, list);
 		if (!list.Count)
 			list.Add(systemDll);
@@ -102,7 +129,7 @@ namespace {
 			const auto dll = list.Items[i];
 			const auto isLast = i == list.Count - 1;
 
-			if (Contains(s_ignoreDlls, dll)) {
+			if (IsDllIgnored(dll)) {
 				if (isLast && !Contains(list, systemDll))
 					list.Add(systemDll);
 				continue;
@@ -122,15 +149,15 @@ namespace {
 			const auto text = Format(
 				L"Failed to load {}.\nReason: {}\n\nPress Abort to exit.\nPress Retry to keep on loading.\nPress Ignore to skip right ahead to system DLL.",
 				dll, error);
-			switch (ShowMessageBox(FindGameMainWindow(), text.c_str(), MB_ICONWARNING | MB_ABORTRETRYIGNORE)) {
+			switch (ShowMessageBox(FindGameMainWindow(), text.CStr(), MB_ICONWARNING | MB_ABORTRETRYIGNORE)) {
 				case IDRETRY: {
-					s_ignoreDlls.Add(dll);
+					IgnoreDll(dll);
 					list.Reset();
 					return ChainCall<TFn>(slot, functionName, cb);
 				}
 
 				case IDIGNORE:
-					s_useSystemDll = true;
+					SetSystemDllForced();
 					list.Reset();
 					list.Add(systemDll);
 					i = static_cast<size_t>(-1);
@@ -143,9 +170,9 @@ namespace {
 
 		list.Reset();
 		const auto text = Format(L"Failed to load any of the possible {}. Aborting.", Slots[slot].DllNameW);
-		ShowMessageBox(FindGameMainWindow(), text.c_str(), MB_ICONERROR);
+		ShowMessageBox(FindGameMainWindow(), text.CStr(), MB_ICONERROR);
 		TerminateProcess(GetCurrentProcess(), static_cast<UINT>(-1));
-		ExitProcess(static_cast<UINT>(-1));
+		return E_FAIL;
 	}
 
 	bool IsOwn(const void* p) {
@@ -155,13 +182,12 @@ namespace {
 	}
 }
 
-// What an export resolves to when neither a ChainLoad DLL nor System32 has it, so that importers still bind.
+// Placeholder target so imports remain valid when no chained or System32 DLL provides an export.
 extern "C" HRESULT XA_ProxyNotImplemented() {
 	return E_NOTIMPL;
 }
 
-// Called by the stubs in ProxyExports.asm on their first call. Only the DLL this one stands in for gets real targets;
-// it would never be asked for another one's functions.
+// Resolves a forwarded export for the proxied slot on first call from ProxyExports.asm.
 extern "C" void* XA_ProxyResolve(uint32_t index) {
 	using namespace Loader;
 	const auto& entry = XivAlexander::EntryPoint::ProxyExports::Exports[index];
@@ -172,7 +198,7 @@ extern "C" void* XA_ProxyResolve(uint32_t index) {
 		CopyChainLoadDlls(slot, candidates);
 		candidates.Add(Join(SystemDirectory(), Slots[slot].DllNameW));
 		for (size_t i = 0; i < candidates.Count && !target; ++i) {
-			const auto hModule = LoadLibraryW(candidates.Items[i].c_str());
+			const auto hModule = LoadLibraryW(candidates.Items[i].CStr());
 			if (!hModule)
 				continue;
 			PinModule(hModule);
@@ -198,12 +224,12 @@ void Loader::AttachAsProxyIfApplicable(bool staticLoad) {
 	}
 	if (!s_proxySlot || !staticLoad)
 		return;
-	if (!IEquals(FileNameOf(ProcessImagePath(GetCurrentProcess()).c_str()), GameExecutableName))
+	if (!IEquals(FileNameOf(ProcessImagePath(GetCurrentProcess()).CStr()), GameExecutableName))
 		return;
 	if (IsEnvironmentVariableSet(L"XIVALEXANDER_DISABLE"))
 		return;
 
-	// Nothing can be loaded under the loader lock; this resumes at the game's entry point instead.
+	// Defer feature initialization until entry point because LoadLibrary is unsafe under the loader lock.
 	Str error;
 	if (const auto params = static_cast<InjectEntryPointParameters*>(PatchEntryPoint(GetCurrentProcess(), error)))
 		params->LoadedAsProxy = true;
@@ -215,11 +241,11 @@ void Loader::InitializeAsProxyBeforeEntryPoint() {
 	if (!s_proxySlot)
 		return;
 
-	// The DLLs this one stands in front of get to initialize before the game does, as they would have in its place.
+	// Pre-initialize ChainLoad DLLs before the game runs, matching direct loading behavior.
 	PathList chain;
 	CopyChainLoadDlls(static_cast<size_t>(s_proxySlot - Slots), chain);
 	for (size_t i = 0; i < chain.Count; ++i) {
-		if (const auto hModule = LoadLibraryW(chain.Items[i].c_str()))
+		if (const auto hModule = LoadLibraryW(chain.Items[i].CStr()))
 			PinModule(hModule);
 		else
 			DebugPrint(L"Cannot load {}: {}", chain.Items[i], LastErrorText(L"LoadLibraryW"));

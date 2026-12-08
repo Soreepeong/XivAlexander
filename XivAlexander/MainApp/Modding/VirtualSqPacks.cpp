@@ -1,4 +1,4 @@
-﻿#include "pch.h"
+#include "pch.h"
 #include "MainApp/Modding/VirtualSqPacks.h"
 
 #include "MainApp/Modding/ExcelMerger.h"
@@ -69,7 +69,6 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 			progressWindow.Show(std::chrono::milliseconds(5000));
 			progressWindow.UpdateMessage(xivres::util::unicode::convert<std::string>(Config->Runtime.GetStringRes(IDS_TITLE_DISCOVERINGFILES)));
 
-			// Forward the owner's cancel request to the progress window, which the scan polls.
 			HANDLE hCancelWait = nullptr;
 			if (hCancelEvent && !RegisterWaitForSingleObject(&hCancelWait, hCancelEvent, [](void* hProgressCancelEvent, BOOLEAN) {
 				SetEvent(static_cast<HANDLE>(hProgressCancelEvent));
@@ -99,7 +98,9 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 					"{}: no next read estimation available", pathSpec);
 			}
 		});
-		Queue.Start(BuilderCount, [this](Pack& pack) { BuildPack(pack); });
+		Queue.Start(BuilderCount,
+			[this](Pack& pack) { BuildPack(pack); },
+			[this](Pack& pack) { ApplyToPacks({&pack}, false); });
 
 		Cleanup += Config->Runtime.Modding.MuteVoice.Battle.OnChange([this] { ReflectUsedEntries(); });
 		Cleanup += Config->Runtime.Modding.MuteVoice.Cm.OnChange([this] { ReflectUsedEntries(); });
@@ -130,8 +131,6 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 
 		pack.Views.emplace(creator.export_to_views(false, DataViewBuffer, creator.DatName.starts_with("0c")));
 		pack.Creator.reset();
-
-		ApplyToPacks({&pack}, false);
 	}
 
 	std::shared_ptr<xivres::stream> GetOriginalEntry(const xivres::path_spec& pathSpec) const {
@@ -144,17 +143,14 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 		if (const auto it = replacements->find(pathSpec); it != replacements->end())
 			return std::make_shared<xivres::unpacked_stream>(it->second.Stream);
 
-		auto it = views->HashOnlyEntries.find(pathSpec);
-		if (it == views->HashOnlyEntries.end()) {
-			it = views->FullPathEntries.find(pathSpec);
-			if (it == views->FullPathEntries.end())
-				throw std::out_of_range("entry not found");
-		}
+		const auto entry = views->find_entry(pathSpec);
+		if (!entry || !entry->base_stream() || entry->base_stream()->get_packed_type() == xivres::packed::type::placeholder)
+			throw std::out_of_range("entry not found");
 
-		return std::make_shared<xivres::unpacked_stream>(it->second.base_stream());
+		return std::make_shared<xivres::unpacked_stream>(entry->base_stream());
 	}
 
-	struct ReflectUsedEntriesTempData {
+	struct ApplyTempData {
 		std::map<xivres::path_spec, std::tuple<xivres::sqpack::generator::entry_info*, std::shared_ptr<const xivres::packed_stream>, std::string>, xivres::path_spec::AllHashComparator> Replacements;
 		std::map<std::string, xivres::ex_skeleton_table_file> Est;
 		std::optional<xivres::equipment_and_gimmick_parameter_file> Eqp;
@@ -166,22 +162,18 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 
 	void ReflectUsedEntries() {
 		const auto pause = GamePause(App);
-
-		// Step. Wait until ReadFile stops, and keep it stopped until done
 		const auto resumeIo = RebuildLock.Hold();
 
 		const auto lock = PackQueue::ApplyLock(Queue);
 		ApplyToPacks(Queue.Built(), true);
 
-		// Step. Flush caches if any
 		if (DataViewBuffer)
 			DataViewBuffer->flush();
 
 		Sqpacks.OnTtmpSetsChanged();
 	}
 
-	/// Moved directories need their data files kept closed, so reads stop and builders are locked out; then all packs are reapplied, dropping old streams.
-	/// \param change Sets changed once it changed anything, even if it throws afterwards.
+	// Stops reads and builders so moved files stay closed, then reapplies all packs.
 	void ChangeTtmpLayout(const std::function<void(bool& changed)>& change) {
 		auto changed = false;
 		std::exception_ptr error;
@@ -210,28 +202,27 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 
 	void ApplyToPacks(const std::set<const Pack*>& packs, bool reconcileTtmpFiles) {
 		const auto lock = PackQueue::ApplyLock(Queue);
-		ReflectUsedEntriesTempData tempData;
+		ApplyTempData tempData;
 
 		const auto packOf = [this, &packs](const xivres::path_spec& pathSpec) -> const Pack* {
 			const auto pack = Queue.Find(pathSpec);
 			return pack && packs.contains(pack) ? pack : nullptr;
 		};
 
-		// Step. Find replacement files
 		for (const auto pack : packs) {
 			if (!pack->Views)
 				continue;
-			auto& view = const_cast<xivres::sqpack::generator::sqpack_views&>(*pack->Views);
+			const auto& view = *pack->Views;
 
 			auto& applied = AppliedReplacementFiles[pack];
 			for (const auto& pathSpec : applied)
-				ReflectUsedEntries_FindPlaceholders(view, tempData, pathSpec);
+				FindPlaceholders(view, tempData, pathSpec);
 			applied.clear();
 
 			const auto replacementFiles = Sources.GetReplacementFiles(pack->Key, pack->IndexPath);
 			for (const auto& [pathSpec, file] : *replacementFiles) {
 				applied.emplace_back(pathSpec);
-				ReflectUsedEntries_FindPlaceholders(view, tempData, pathSpec);
+				FindPlaceholders(view, tempData, pathSpec);
 				if (const auto it = tempData.Replacements.find(pathSpec); it != tempData.Replacements.end()) {
 					std::get<1>(it->second) = file.Stream;
 					std::get<2>(it->second) = std::format("Replacement file {}", Utils::ToUtf8(file.File));
@@ -241,22 +232,18 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 			}
 		}
 
-		// Step. Find voices to enable or disable
-		if (const auto soundPack = Queue.Find(SqpackPath / L"ffxiv/070000.win32.index2"); soundPack && packs.contains(soundPack) && soundPack->Views) {
-			const auto voBattle = xivres::path_spec::hash("sound/voice/vo_battle");
-			const auto voCm = xivres::path_spec::hash("sound/voice/vo_cm");
-			const auto voEmote = xivres::path_spec::hash("sound/voice/vo_emote");
-			const auto voLine = xivres::path_spec::hash("sound/voice/vo_line");
+		if (const auto soundPack = Queue.Find(SqpackPath / L"ffxiv/070000.win32.index2"); EmptyScd && soundPack && packs.contains(soundPack) && soundPack->Views) {
+			const auto& voice = PackSources::VoiceDirectories();
 			for (const auto& entry : soundPack->Views->Entries) {
 				const auto provider = entry;
 				const auto& pathSpec = provider->path_spec();
-				if (pathSpec.path_hash() == voBattle || pathSpec.path_hash() == voCm || pathSpec.path_hash() == voEmote || pathSpec.path_hash() == voLine)
+				if (std::ranges::find(voice.All, pathSpec.path_hash()) != voice.All.end())
 					tempData.Replacements.try_emplace(pathSpec, provider, std::shared_ptr<xivres::packed_stream>(), std::string());
 
-				if ((pathSpec.path_hash() == voBattle && Config->Runtime.Modding.MuteVoice.Battle)
-					|| (pathSpec.path_hash() == voCm && Config->Runtime.Modding.MuteVoice.Cm)
-					|| (pathSpec.path_hash() == voEmote && Config->Runtime.Modding.MuteVoice.Emote)
-					|| (pathSpec.path_hash() == voLine && Config->Runtime.Modding.MuteVoice.Line))
+				if ((pathSpec.path_hash() == voice.Battle && Config->Runtime.Modding.MuteVoice.Battle)
+					|| (pathSpec.path_hash() == voice.Cm && Config->Runtime.Modding.MuteVoice.Cm)
+					|| (pathSpec.path_hash() == voice.Emote && Config->Runtime.Modding.MuteVoice.Emote)
+					|| (pathSpec.path_hash() == voice.Line && Config->Runtime.Modding.MuteVoice.Line))
 					std::get<1>(tempData.Replacements.at(pathSpec)) = std::make_shared<xivres::stream_as_packed_stream>(pathSpec, EmptyScd);
 			}
 		}
@@ -266,7 +253,6 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 				return;
 			TtmpSet& ttmp = *nestedTtmp.Ttmp;
 
-			// Step. Find placeholders to adjust
 			ttmp.ForEachEntryInterruptible(false, [&](const auto& entry) {
 				const auto entryPathSpec = xivres::path_spec(entry.FullPath);
 				const auto pack = packOf(entryPathSpec);
@@ -275,22 +261,26 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 						Logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks, "Failed to find the sqpack file {} belongs to", entry.FullPath);
 					return true;
 				}
-				auto& view = const_cast<xivres::sqpack::generator::sqpack_views&>(*pack->Views);
+				const auto& view = *pack->Views;
 
 				if (!entry.is_textools_metadata()) {
-					ReflectUsedEntries_FindPlaceholders(view, tempData, entry.FullPath);
+					FindPlaceholders(view, tempData, entry.FullPath);
 				} else {
-					const auto& ttmpd = ttmp.DataStream;
-					const auto metadata = xivres::textools::metafile(entry.FullPath, xivres::unpacked_stream(std::make_shared<xivres::stream_as_packed_stream>(entry.FullPath, std::shared_ptr<const xivres::stream>(ttmpd->substream(entry.ModOffset, entry.ModSize)))));
-					ReflectUsedEntries_FindPlaceholders(view, tempData, metadata.TargetImcPath);
-					ReflectUsedEntries_FindPlaceholders(view, tempData, xivres::textools::metafile::EqpPath);
-					ReflectUsedEntries_FindPlaceholders(view, tempData, xivres::textools::metafile::GmpPath);
-					if (const auto estPath = xivres::textools::metafile::ex_skeleton_table_path(metadata.EstType))
-						ReflectUsedEntries_FindPlaceholders(view, tempData, estPath);
-					if (const auto eqdpedit = metadata.get_span<xivres::textools::metafile::equipment_deformer_parameter_entry>(xivres::textools::metafile::meta_types::Eqdp); !eqdpedit.empty()) {
-						for (const auto& v : eqdpedit) {
-							ReflectUsedEntries_FindPlaceholders(view, tempData, xivres::textools::metafile::equipment_deformer_parameter_path(metadata.ItemType, v.RaceCode));
+					try {
+						const auto metadata = ttmp.ReadMetafile(entry);
+						FindPlaceholders(view, tempData, metadata.TargetImcPath);
+						FindPlaceholders(view, tempData, xivres::textools::metafile::EqpPath);
+						FindPlaceholders(view, tempData, xivres::textools::metafile::GmpPath);
+						if (const auto estPath = xivres::textools::metafile::ex_skeleton_table_path(metadata.EstType))
+							FindPlaceholders(view, tempData, estPath);
+						if (const auto eqdpedit = metadata.get_span<xivres::textools::metafile::equipment_deformer_parameter_entry>(xivres::textools::metafile::meta_types::Eqdp); !eqdpedit.empty()) {
+							for (const auto& v : eqdpedit) {
+								FindPlaceholders(view, tempData, xivres::textools::metafile::equipment_deformer_parameter_path(metadata.ItemType, v.RaceCode));
+							}
 						}
+					} catch (const std::exception& e) {
+						Logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
+							"[{}] {}: failed to read metadata: {}", ttmp.DisplayName(), entry.FullPath, e.what());
 					}
 				}
 
@@ -298,33 +288,30 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 			});
 		});
 
-		// Step. Let go of modpacks no longer there, once what they replaced is known to be put back
+		// Release deleted modpacks only after their replaced entries are queued for reset.
 		if (reconcileTtmpFiles)
 			Library.ReconcileFiles();
 
-		// Step. Set new replacements
 		Library.Root()->Traverse(true, [&](NestedTtmp& nestedTtmp) {
 			if (nestedTtmp.Ttmp && nestedTtmp.Ttmp->Allocated) {
 				nestedTtmp.Ttmp->ForEachEntry(true, [&](const auto& entry) {
 					if (packOf(xivres::path_spec(entry.FullPath)))
-						ReflectUsedEntries_SetReplacementsFromTtmpEntry(tempData, *nestedTtmp.Ttmp, entry);
+						SetReplacementsFromTtmpEntry(tempData, *nestedTtmp.Ttmp, entry);
 				});
 			}
 		});
 
-		// Step. Replace metadata files
 		for (const auto& [path, data] : tempData.Est)
-			ReflectUsedEntries_SetFromBuffer(tempData, path, data.data());
+			SetFromBuffer(tempData, path, data.data());
 		if (tempData.Eqp)
-			ReflectUsedEntries_SetFromBuffer(tempData, xivres::textools::metafile::EqpPath, tempData.Eqp->data_bytes());
+			SetFromBuffer(tempData, xivres::textools::metafile::EqpPath, tempData.Eqp->data_bytes());
 		if (tempData.Gmp)
-			ReflectUsedEntries_SetFromBuffer(tempData, xivres::textools::metafile::GmpPath, tempData.Gmp->data_bytes());
+			SetFromBuffer(tempData, xivres::textools::metafile::GmpPath, tempData.Gmp->data_bytes());
 		for (const auto& [path, data] : tempData.Imc)
-			ReflectUsedEntries_SetFromBuffer(tempData, path, data.data());
+			SetFromBuffer(tempData, path, data.data());
 		for (const auto& [eqdpKey, data] : tempData.Eqdp)
-			ReflectUsedEntries_SetFromBuffer(tempData, xivres::textools::metafile::equipment_deformer_parameter_path(eqdpKey.first, eqdpKey.second), data.data());
+			SetFromBuffer(tempData, xivres::textools::metafile::equipment_deformer_parameter_path(eqdpKey.first, eqdpKey.second), data.data());
 
-		// Step. Apply replacements
 		for (const auto& pathSpec : tempData.Replacements | std::views::keys) {
 			auto& [place, newEntry, description] = tempData.Replacements.at(pathSpec);
 			if (!description.empty()) {
@@ -349,84 +336,84 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 		Reservations.SetUnplaced(packKeys, std::move(tempData.Unplaced));
 	}
 
-	void ReflectUsedEntries_FindPlaceholders(
-		xivres::sqpack::generator::sqpack_views& view,
-		ReflectUsedEntriesTempData& tempData,
+	void FindPlaceholders(
+		const xivres::sqpack::generator::sqpack_views& view,
+		ApplyTempData& tempData,
 		const xivres::path_spec& pathSpec
 	) {
-		auto entryIt = view.HashOnlyEntries.find(pathSpec);
-		if (entryIt == view.HashOnlyEntries.end()) {
-			entryIt = view.FullPathEntries.find(pathSpec);
-			if (entryIt == view.FullPathEntries.end())
-				return;
-		}
+		const auto provider = view.find_entry(pathSpec);
+		if (!provider)
+			return;
 
-		const auto provider = &entryIt->second;
 		provider->update_path_spec(pathSpec);
 		tempData.Replacements.try_emplace(pathSpec, provider, std::shared_ptr<xivres::packed_stream>(), std::string());
 	}
 
-	void ReflectUsedEntries_SetReplacementsFromTtmpEntry(
-		ReflectUsedEntriesTempData& tempData,
+	void SetReplacementsFromTtmpEntry(
+		ApplyTempData& tempData,
 		TtmpSet& ttmp,
 		const xivres::textools::mods_json& entry
 	) {
-		if (entry.is_textools_metadata()) {
-			const auto& ttmpd = ttmp.DataStream;
-			const auto metadata = xivres::textools::metafile(entry.FullPath, xivres::unpacked_stream(std::make_shared<xivres::stream_as_packed_stream>(entry.FullPath, std::shared_ptr<const xivres::stream>(ttmpd->substream(entry.ModOffset, entry.ModSize)))));
-			metadata.apply_image_change_data_edits([&]() -> xivres::image_change_data::file& {
-				const auto imcPath = metadata.TargetImcPath;
-				if (const auto it = tempData.Imc.find(imcPath); it == tempData.Imc.end())
-					return tempData.Imc[imcPath] = xivres::image_change_data::file(*GetOriginalEntry(metadata.SourceImcPath));
-				else
-					return it->second;
-			});
-			metadata.apply_equipment_deformer_parameter_edits([&](auto type, auto race) -> xivres::equipment_deformer_parameter_file& {
-				const auto key = std::make_pair(type, race);
-				if (const auto it = tempData.Eqdp.find(key); it == tempData.Eqdp.end()) {
-					auto& eqdp = tempData.Eqdp[key] = xivres::equipment_deformer_parameter_file(*GetOriginalEntry(xivres::textools::metafile::equipment_deformer_parameter_path(type, race)));
-					eqdp.expand_or_collapse(true);
-					return eqdp;
-				} else
-					return it->second;
-			});
-			if (metadata.has_equipment_parameter_edits()) {
-				if (!tempData.Eqp)
-					tempData.Eqp = xivres::equipment_and_gimmick_parameter_file(*GetOriginalEntry(xivres::textools::metafile::EqpPath)).expand_or_collapse(true);
-				metadata.apply_equipment_parameter_edits(*tempData.Eqp);
-			}
-			if (metadata.has_gimmick_parameter_edits()) {
-				if (!tempData.Gmp)
-					tempData.Gmp = xivres::equipment_and_gimmick_parameter_file(*GetOriginalEntry(xivres::textools::metafile::GmpPath)).expand_or_collapse(true);
-				metadata.apply_gimmick_parameter_edits(*tempData.Gmp);
-			}
+		try {
+			if (entry.is_textools_metadata()) {
+				const auto metadata = ttmp.ReadMetafile(entry);
+				metadata.apply_image_change_data_edits([&]() -> xivres::image_change_data::file& {
+					const auto imcPath = metadata.TargetImcPath;
+					if (const auto it = tempData.Imc.find(imcPath); it == tempData.Imc.end())
+						return tempData.Imc[imcPath] = xivres::image_change_data::file(*GetOriginalEntry(metadata.SourceImcPath));
+					else
+						return it->second;
+				});
+				metadata.apply_equipment_deformer_parameter_edits([&](auto type, auto race) -> xivres::equipment_deformer_parameter_file& {
+					const auto key = std::make_pair(type, race);
+					if (const auto it = tempData.Eqdp.find(key); it == tempData.Eqdp.end()) {
+						auto& eqdp = tempData.Eqdp[key] = xivres::equipment_deformer_parameter_file(*GetOriginalEntry(xivres::textools::metafile::equipment_deformer_parameter_path(type, race)));
+						eqdp.expand_or_collapse(true);
+						return eqdp;
+					} else
+						return it->second;
+				});
+				if (metadata.has_equipment_parameter_edits()) {
+					if (!tempData.Eqp)
+						tempData.Eqp = xivres::equipment_and_gimmick_parameter_file(*GetOriginalEntry(xivres::textools::metafile::EqpPath)).expand_or_collapse(true);
+					metadata.apply_equipment_parameter_edits(*tempData.Eqp);
+				}
+				if (metadata.has_gimmick_parameter_edits()) {
+					if (!tempData.Gmp)
+						tempData.Gmp = xivres::equipment_and_gimmick_parameter_file(*GetOriginalEntry(xivres::textools::metafile::GmpPath)).expand_or_collapse(true);
+					metadata.apply_gimmick_parameter_edits(*tempData.Gmp);
+				}
 
-			const auto estPath = xivres::textools::metafile::ex_skeleton_table_path(metadata.EstType);
-			if (estPath) {
-				if (const auto it = tempData.Est.find(estPath); it == tempData.Est.end())
-					metadata.apply_ex_skeleton_table_edits(tempData.Est[estPath] = xivres::ex_skeleton_table_file(*GetOriginalEntry(estPath)));
-				else
-					metadata.apply_ex_skeleton_table_edits(it->second);
-			}
-		} else {
-			auto packed = std::make_shared<xivres::stream_as_packed_stream>(
-				entry.FullPath,
-				std::shared_ptr<const xivres::stream>(ttmp.DataStream->substream(entry.ModOffset, entry.ModSize))
-			);
+				const auto estPath = xivres::textools::metafile::ex_skeleton_table_path(metadata.EstType);
+				if (estPath) {
+					if (const auto it = tempData.Est.find(estPath); it == tempData.Est.end())
+						metadata.apply_ex_skeleton_table_edits(tempData.Est[estPath] = xivres::ex_skeleton_table_file(*GetOriginalEntry(estPath)));
+					else
+						metadata.apply_ex_skeleton_table_edits(it->second);
+				}
+			} else {
+				auto packed = std::make_shared<xivres::stream_as_packed_stream>(
+					entry.FullPath,
+					std::shared_ptr<const xivres::stream>(ttmp.DataStream->substream(entry.ModOffset, entry.ModSize))
+				);
 
-			const auto entryIt = tempData.Replacements.find(entry.FullPath);
-			if (entryIt == tempData.Replacements.end()) {
-				tempData.Unplaced.insert_or_assign(entry.FullPath, std::move(packed));
-				return;
-			}
+				const auto entryIt = tempData.Replacements.find(entry.FullPath);
+				if (entryIt == tempData.Replacements.end()) {
+					tempData.Unplaced.insert_or_assign(entry.FullPath, std::move(packed));
+					return;
+				}
 
-			std::get<1>(entryIt->second) = std::move(packed);
-			std::get<2>(entryIt->second) = ttmp.DisplayName();
+				std::get<1>(entryIt->second) = std::move(packed);
+				std::get<2>(entryIt->second) = ttmp.DisplayName();
+			}
+		} catch (const std::exception& e) {
+			Logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
+				"[{}] {}: failed to apply entry: {}", ttmp.DisplayName(), entry.FullPath, e.what());
 		}
 	}
 
-	void ReflectUsedEntries_SetFromBuffer(
-		ReflectUsedEntriesTempData& tempData,
+	void SetFromBuffer(
+		ApplyTempData& tempData,
 		const std::string& path,
 		const std::vector<uint8_t>& data
 	) {
@@ -439,27 +426,30 @@ struct XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Implement
 		auto merged = std::make_shared<xivres::memory_stream>(data);
 		merged->emplace_tag<SourceNoteTag>("metadata from modpacks");
 		std::get<1>(entryIt->second) = std::make_shared<xivres::passthrough_packed_stream<xivres::standard_passthrough_packer>>(path, std::move(merged));
-		// std::get<1>(entryIt->second) = std::make_shared<xivres::placeholder_packed_stream>(path, std::make_shared<xivres::memory_stream>(data));
 		std::get<2>(entryIt->second) = "Metadata";
 	}
 
 	void CheckTtmpAllocation(TtmpSet& item) {
 		item.Allocated = item.ForEachEntryInterruptible(false, [&](const auto& entry) {
+			if (entry.is_textools_metadata())
+				return true;
+
 			const auto pathSpec = xivres::path_spec(entry.FullPath);
 			const auto pack = Queue.Find(pathSpec);
-			const auto views = pack ? Queue.EnsureBuilt(*pack) : nullptr;
+			if (!pack)
+				return true;
+			const auto views = Queue.EnsureBuilt(*pack);
 			if (!views)
 				return false;
 
-			auto entryIt = views->HashOnlyEntries.find(pathSpec);
-			if (entryIt == views->HashOnlyEntries.end()) {
-				entryIt = views->FullPathEntries.find(pathSpec);
-				if (entryIt == views->FullPathEntries.end()) {
-					return false;
-				}
-			}
+			if (const auto entryInfo = views->find_entry(pathSpec);
+				entryInfo
+				&& entry.ModSize >= 0
+				&& static_cast<uint64_t>(entry.ModSize) <= static_cast<uint64_t>((std::numeric_limits<std::streamsize>::max)())
+				&& entryInfo->can_take(static_cast<std::streamsize>(entry.ModSize)))
+				return true;
 
-			return entryIt->second.size() >= entry.ModSize;
+			return Reservations.HasStandIn(pathSpec, entry.ModSize);
 		});
 	}
 };
@@ -497,31 +487,30 @@ std::shared_ptr<xivres::stream> XivAlexander::Apps::MainApp::Features::Modding::
 		if (pathType == Implementation::PathTypeInvalid)
 			return nullptr;
 
+		const auto pack = m_pImpl->Queue.Find(index2File);
+		const auto views = pack ? m_pImpl->Queue.EnsureBuilt(*pack) : nullptr;
+		if (!views)
+			return nullptr;
+
 		std::shared_ptr<xivres::stream> stream;
-		for (auto& [packIndexPath, pack] : m_pImpl->Queue.All()) {
-			if ((exists(indexFile) && equivalent(packIndexPath, indexFile))
-				|| (exists(index2File) && equivalent(packIndexPath, index2File))) {
-				const auto views = m_pImpl->Queue.EnsureBuilt(pack);
-				if (!views)
-					break;
-
-				switch (pathType) {
-					case Implementation::PathTypeIndex:
-						stream = views->Index1;
-						break;
-
-					case Implementation::PathTypeIndex2:
-						stream = views->Index2;
-						break;
-
-					default:
-						if (pathType < 0 || static_cast<size_t>(pathType) >= views->Data.size())
-							throw std::runtime_error("invalid #");
-						stream = views->Data[pathType];
-				}
+		switch (pathType) {
+			case Implementation::PathTypeIndex:
+				stream = views->Index1;
 				break;
-			}
+
+			case Implementation::PathTypeIndex2:
+				stream = views->Index2;
+				break;
+
+			default:
+				if (pathType < 0 || static_cast<size_t>(pathType) >= views->Data.size())
+					throw std::runtime_error("invalid #");
+				stream = views->Data[pathType];
+				break;
 		}
+
+		if (!stream)
+			return nullptr;
 
 		m_pImpl->Logger->Format<LogLevel::Info>(LogCategory::VirtualSqPacks,
 			"Taking control of {}/{} (parent: {}/{}, type: {})",
@@ -541,10 +530,7 @@ std::shared_ptr<xivres::stream> XivAlexander::Apps::MainApp::Features::Modding::
 bool XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::EntryExists(const xivres::path_spec& pathSpec) const {
 	const auto pack = m_pImpl->Queue.Find(pathSpec);
 	const auto views = pack ? m_pImpl->Queue.EnsureBuilt(*pack) : nullptr;
-	if (!views)
-		return false;
-	return views->HashOnlyEntries.find(pathSpec) != views->HashOnlyEntries.end()
-		|| (pathSpec.has_original() && views->FullPathEntries.find(pathSpec) != views->FullPathEntries.end());
+	return views && views->find_entry(pathSpec) != nullptr;
 }
 
 std::string XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::DescribeEntrySource(const xivres::path_spec& pathSpec) const {
@@ -570,10 +556,6 @@ std::string XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::Desc
 	if (const auto modpack = source.find_tag<ModpackNameTag>())
 		text = text.empty() ? modpack->Value : std::format("{} ({})", modpack->Value, text);
 	return text;
-}
-
-std::shared_ptr<xivres::stream> XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::GetOriginalEntry(const xivres::path_spec& pathSpec) const {
-	return m_pImpl->GetOriginalEntry(pathSpec);
 }
 
 std::string XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::FindFutureReservationFor(const xivres::path_spec& pathSpec) const {
@@ -604,12 +586,12 @@ std::unique_lock<std::recursive_mutex> XivAlexander::Apps::MainApp::Features::Mo
 	return m_pImpl->Queue.Lock();
 }
 
-void XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::AddNewTtmp(const std::filesystem::path& ttmplPath, bool reflectImmediately, Window::ProgressPopupWindow& progressWindow) {
+void XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::AddNewTtmp(const std::filesystem::path& ttmplPath, bool reflectImmediately) {
 	m_pImpl->Queue.EnsureAllBuilt();
 
 	{
 		const auto lock = LockTtmps();
-		const auto added = m_pImpl->Library.Add(ttmplPath, progressWindow);
+		const auto added = m_pImpl->Library.Add(ttmplPath);
 		if (!added)
 			return;
 
@@ -656,7 +638,7 @@ std::vector<std::filesystem::path> XivAlexander::Apps::MainApp::Features::Moddin
 }
 
 void XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::RenameTtmp(const std::shared_ptr<NestedTtmp>& item, const std::wstring& newName) {
-	// Refuse the obviously wrong without pausing the game; the library checks again once everything is stopped.
+	// Reject invalid names before pausing the game. The library rechecks once paused.
 	{
 		const auto lock = LockTtmps();
 		m_pImpl->Library.ValidateRename(*item, newName);
@@ -667,10 +649,16 @@ void XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::RenameTtmp(
 }
 
 void XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::MoveTtmps(const std::vector<std::shared_ptr<NestedTtmp>>& items, const std::filesystem::path& folderDir) {
+	struct OrdinalLessI {
+		bool operator()(const std::wstring& l, const std::wstring& r) const {
+			return CompareStringOrdinal(l.data(), static_cast<int>(l.size()), r.data(), static_cast<int>(r.size()), TRUE) == CSTR_LESS_THAN;
+		}
+	};
+
 	std::vector<std::shared_ptr<NestedTtmp>> toMove;
 	{
 		const auto lock = LockTtmps();
-		std::set<std::wstring> names;
+		std::set<std::wstring, OrdinalLessI> names;
 		for (const auto& item : items) {
 			if (!item || std::ranges::find(toMove, item) != toMove.end())
 				continue;
@@ -683,9 +671,7 @@ void XivAlexander::Apps::MainApp::Features::Modding::VirtualSqPacks::MoveTtmps(c
 
 			m_pImpl->Library.ValidateMove(*item, folderDir);
 
-			auto name = item->Path.filename().wstring();
-			std::ranges::transform(name, name.begin(), [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
-			if (!names.insert(std::move(name)).second) {
+			if (!names.insert(item->Path.filename().wstring()).second) {
 				throw std::invalid_argument(m_pImpl->Config->Runtime.FormatStringResUtf8(IDS_TTMP_ERROR_DUPLICATENAMES,
 					item->Path.filename().wstring()));
 			}

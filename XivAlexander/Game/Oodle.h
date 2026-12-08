@@ -3,10 +3,13 @@
 #include <cinttypes>
 #include <span>
 #include <string>
-#include <type_traits>
 #include <vector>
 
 namespace XivAlexander::Game::Oodle {
+	enum class Transport : uint8_t {
+		Tcp,
+		Udp,
+	};
 	struct OodleNetworkFunctions {
 		size_t(*SharedSize)(int htbits) {};
 		void(*SharedSetWindow)(void* data, int htbits, void* window, int windowSize) {};
@@ -40,14 +43,14 @@ namespace XivAlexander::Game::Oodle {
 	class Oodler {
 		const OodleModule& m_funcs;
 
-		bool m_udp;
+		Transport m_transport;
 		std::vector<uint8_t> m_state;
 		std::vector<uint8_t> m_shared;
 		std::vector<uint8_t> m_window;
 		std::vector<uint8_t> m_buffer;
 
 	public:
-		Oodler(const OodleModule& funcs, bool udp);
+		Oodler(const OodleModule& funcs, Transport transport);
 		Oodler(const Oodler&) = delete;
 		Oodler(Oodler&&) = default;
 		Oodler& operator=(const Oodler&) = delete;

@@ -1,19 +1,15 @@
 #include "pch.h"
 #include "Misc/Hooks.h"
 
-#include <tlhelp32.h>
-
 std::vector<char, Utils::Win32::HeapAllocator<char>> XivAlexander::Misc::Hooks::Binder::CreateThunkBody(void* this_, void* templateMethod, std::optional<size_t>& functionTable) {
 	static Utils::Win32::HeapAllocator<char> allocator(HEAP_CREATE_ENABLE_EXECUTE);
 
 	auto source = static_cast<const char*>(templateMethod);
 
-	/*
-	 * Extremely compiler implementation specific! May break anytime. Shouldn't be too difficult to fix though.
-	 */
+	// Compiler-dependent layout assumptions follow.
 
 #ifdef _DEBUG
-	while (*source == '\xE9') {  // JMP in case the program's compiled in Debug mode
+	while (*source == '\xE9') {  // Follow Debug-mode incremental-link JMP thunks.
 		const auto displacement = *reinterpret_cast<const int*>(source + 1);
 		source += 5 + displacement;
 	}
@@ -61,7 +57,6 @@ std::vector<char, Utils::Win32::HeapAllocator<char>> XivAlexander::Misc::Hooks::
 			&& operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER
 			&& operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY
 			&& operands[1].mem.base == ZYDIS_REGISTER_RIP) {
-			// lea
 			uint64_t resultAddress = 0;
 			ZydisCalcAbsoluteAddress(&instruction, &operands[1],
 				reinterpret_cast<size_t>(source) + offset, &resultAddress);
@@ -113,7 +108,7 @@ std::vector<char, Utils::Win32::HeapAllocator<char>> XivAlexander::Misc::Hooks::
 	}
 
 	std::memcpy(std::search(
-		&body[0], &body[0] + body.size(),
+		body.data(), body.data() + body.size(),
 		reinterpret_cast<const char*>(&Binder::DummyAddress), reinterpret_cast<const char*>(&Binder::DummyAddress + 1)
 	), &this_, sizeof this_);
 
@@ -122,12 +117,11 @@ std::vector<char, Utils::Win32::HeapAllocator<char>> XivAlexander::Misc::Hooks::
 	for (const auto& [pos, ptr] : replacementJumps) {
 		const auto displacement = static_cast<uint32_t>(body.size() - 4 - pos);
 		static_assert(sizeof displacement == 4);
-		std::memcpy(&body[pos], &displacement, sizeof displacement);
+		std::memcpy(body.data() + pos, &displacement, sizeof displacement);
 		body.insert(body.end(), reinterpret_cast<const char*>(&ptr), reinterpret_cast<const char*>(&ptr + 1));
 	}
 
-	// The thunk starts as a copy of the template method, so the method's unwind info describes it, letting stack walks pass through hooks.
-	// Only plain unwind info whose prologue was copied unchanged is used; otherwise the thunk goes without, as a wrong entry is worse.
+	// Copy plain prologue unwind info for stack unwinding through hooks.
 	DWORD64 imageBase;
 	if (const auto entry = RtlLookupFunctionEntry(reinterpret_cast<DWORD64>(source), &imageBase, nullptr);
 		entry && imageBase + entry->BeginAddress == reinterpret_cast<DWORD64>(source) && !(entry->UnwindData & 1)) {
@@ -153,9 +147,9 @@ std::vector<char, Utils::Win32::HeapAllocator<char>> XivAlexander::Misc::Hooks::
 
 #elif INTPTR_MAX == INT32_MAX
 	for (const auto& [pos, ptr] : replacementJumps) {
-		const auto displacement = ptr - pos - 4 - reinterpret_cast<size_t>(&body[0]);
+		const auto displacement = ptr - pos - 4 - reinterpret_cast<size_t>(body.data());
 		static_assert(sizeof displacement == 4);
-		std::memcpy(&body[pos], &displacement, sizeof displacement);
+		std::memcpy(body.data() + pos, &displacement, sizeof displacement);
 	}
 #endif
 
@@ -222,7 +216,7 @@ void XivAlexander::Misc::Hooks::WndProcFunction::HookDisable() {
 namespace {
 	constexpr size_t CallSiteStubSize = 16;
 
-	// Within a call rel32's reach of address (±2 GB), from the nearest free regions, looking down first.
+	// Allocates executable stub memory within +/-2 GB call rel32 reach, searching downward first.
 	uint8_t* AllocateNear(const void* address, size_t size) {
 		SYSTEM_INFO si;
 		GetSystemInfo(&si);
@@ -246,7 +240,6 @@ namespace {
 				if (const auto res = tryAt(p))
 					return res;
 			} else {
-				// skip the rest of that allocation
 				p = alignDown(reinterpret_cast<uintptr_t>(mbi.AllocationBase));
 			}
 		}
@@ -266,7 +259,7 @@ namespace {
 }
 
 namespace {
-	/// Suspended threads stop between instructions, so none sees a partly written one; the returned handles need resuming and closing.
+	// Suspends other threads at instruction boundaries so callers must not heap-allocate until resumed.
 	std::vector<HANDLE> SuspendOtherThreads() {
 		std::vector<DWORD> ids;
 		if (const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0); snapshot != INVALID_HANDLE_VALUE) {
@@ -278,13 +271,12 @@ namespace {
 			CloseHandle(snapshot);
 		}
 
-		// Nothing may allocate once a thread is suspended, as it may hold the heap's lock.
 		std::vector<HANDLE> suspended;
 		suspended.reserve(ids.size());
 		for (const auto id : ids) {
 			if (const auto thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, id)) {
 				if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
-					// SuspendThread returns before the thread stops; this waits for it.
+					// Ensure the thread has actually halted before proceeding.
 					CONTEXT context{.ContextFlags = CONTEXT_CONTROL};
 					GetThreadContext(thread, &context);
 					suspended.push_back(thread);
@@ -306,7 +298,7 @@ void* XivAlexander::Misc::Hooks::CallSitePatch::TargetOf(const void* callInstruc
 XivAlexander::Misc::Hooks::CallSitePatch::CallSitePatch(void* callInstruction, void* destination)
 	: m_call(static_cast<uint8_t*>(callInstruction))
 	, m_original(*reinterpret_cast<const int32_t*>(m_call + 1))
-	// A locked store split across cache lines may not be atomic everywhere.
+	// Displacements spanning two cache lines require thread suspension for atomicity.
 	, m_split((reinterpret_cast<uintptr_t>(m_call + 1) & 63) > 60) {
 	void(TargetOf(m_call));
 
@@ -354,7 +346,7 @@ void XivAlexander::Misc::Hooks::CallSitePatch::Restore() {
 	if (!m_stub || Current() == m_original || Exchange(m_redirected, m_original))
 		return;
 
-	// Patched over by something that may call the stub: keep it, going where the call went before.
+	// An external hook may still jump through this stub, so retarget it and leak cleanly.
 	SetStubDestination(m_call + 5 + m_original);
 	m_stub = nullptr;
 }
@@ -385,7 +377,7 @@ bool XivAlexander::Misc::Hooks::CallSitePatch::Exchange(int32_t from, int32_t to
 }
 
 void XivAlexander::Misc::Hooks::CallSitePatch::SetStubDestination(const void* destination) {
-	// Runs from the destructor, so a failure leaves the stub as it is instead of throwing; it stays executable for threads inside it.
+	// Runs during destruction, so keep the stub executable and ignore failure.
 	DWORD oldProtect;
 	if (!VirtualProtect(m_stub, CallSiteStubSize, PAGE_EXECUTE_READWRITE, &oldProtect))
 		return;

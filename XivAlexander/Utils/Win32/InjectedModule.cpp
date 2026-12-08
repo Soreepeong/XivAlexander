@@ -32,7 +32,7 @@ Utils::Win32::InjectedModule& Utils::Win32::InjectedModule::operator=(const Inje
 
 	Clear();
 
-	m_rpModule = r.m_hProcess ? r.m_hProcess.LoadModule(m_path) : nullptr;
+	m_rpModule = r.m_hProcess ? r.m_hProcess.LoadModule(r.m_path) : nullptr;
 	m_path = r.m_path;
 	m_hProcess = r.m_hProcess;
 	return *this;
@@ -41,6 +41,8 @@ Utils::Win32::InjectedModule& Utils::Win32::InjectedModule::operator=(const Inje
 Utils::Win32::InjectedModule& Utils::Win32::InjectedModule::operator=(InjectedModule&& r) noexcept {
 	if (&r == this)
 		return *this;
+
+	Clear();
 
 	m_path = std::move(r.m_path);
 	m_hProcess = std::move(r.m_hProcess);
@@ -78,8 +80,7 @@ void Utils::Win32::InjectedModule::Clear() {
 				m_hProcess.UnloadModule(m_rpModule);
 			}
 		} catch (const std::exception&) {
-
-			// suppress error if the process is already dead
+			// Ignore cleanup failure if the target process has already exited.
 			if (WaitForSingleObject(m_hProcess, 0) == WAIT_TIMEOUT)
 				throw;
 		}

@@ -47,10 +47,10 @@ namespace XivAlexander::Apps::MainApp::Window {
 
 	void ApplyDarkModeToWindow(HWND hWnd, bool dark);
 
-	/// Themed group boxes draw black text regardless, so dark mode leaves them unthemed; checkboxes/radios with text need CustomDrawDarkButton.
+	// Dark mode leaves titled group boxes unthemed so their text is not drawn black. Checkboxes and radios with text need CustomDrawDarkButton.
 	void ApplyDarkModeToControl(HWND hControl, bool dark);
 
-	/// Dark-mode NM_CUSTOMDRAW for checkboxes/radios with text, filled with the parent's WM_CTLCOLORBTN brush; nullopt for anything else.
+	// Dark-mode NM_CUSTOMDRAW for checkboxes and radios with text, filled with the parent's WM_CTLCOLORBTN brush. Returns std::nullopt otherwise.
 	std::optional<LRESULT> CustomDrawDarkButton(const NMCUSTOMDRAW& nmcd);
 
 	std::optional<LRESULT> HandleDarkModeWindowMessage(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam);

@@ -12,7 +12,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	class DirectWriteServices;
 	class OutlineFaceSource;
 
-	// Port of xivres glyph_merging_fixed_size_font, drawn by FontChanger.FixedSizeFont; glyph IDs are codepoints.
 	class MergedGlyphFaceSource final : public BitmapFaceSource {
 		class BaseFont;
 

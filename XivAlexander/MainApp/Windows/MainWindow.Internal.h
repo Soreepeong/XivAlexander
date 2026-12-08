@@ -1,6 +1,6 @@
 #pragma once
 
-// Shared by the MainWindow.*.cpp parts; not included by MainWindow.h.
+// Shared by MainWindow.*.cpp. Not included by MainWindow.h.
 
 namespace XivAlexander::Apps::MainApp::Window {
 	enum : UINT {

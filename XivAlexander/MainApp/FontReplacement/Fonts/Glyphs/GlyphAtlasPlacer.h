@@ -6,10 +6,8 @@
 namespace XivAlexander::Apps::MainApp::FontReplacement {
 	class ReplacementFontTable;
 
-	// Puts a glyph's pixels in its atlas when it is drawn, reads those of glyphs copied from the game's fonts at Present, and makes room in
-	// full atlases.
+	// Allocates atlas rects on draw, queues game-texture glyph reads for Present, and recycles full planes.
 	class GlyphAtlasPlacer {
-		// When an atlas is full, its least recently drawn plane is reused, at most this often.
 		static constexpr uint64_t EvictIntervalMs = 1000;
 
 		GlyphStore& m_store;
@@ -27,21 +25,15 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		GlyphAtlasPlacer(const GlyphAtlasPlacer&) = delete;
 		GlyphAtlasPlacer& operator=(const GlyphAtlasPlacer&) = delete;
 
-		// A glyph that finds no room draws nothing this time, at the same advance, and room is made at the next Present.
-		// A glyph whose plane was reused is placed again here, showing in this frame, so that text baked now keeps it.
+		// Places or re-places glyph in its atlas (drawing blank until the next Present if the atlas is full).
 		GameGlyph* WithPixels(GameGlyph* glyph, uint64_t frame);
 
-		// At Present, after this frame's glyphs were placed.
 		void ReadGameGlyphs();
 
-		// At Present, after this frame's text was laid out. The planes' glyphs are placed again as they are drawn. Returns whether a plane was
-		// reused.
+		// Recycles the least recently drawn plane on full atlases at Present and returns true if any plane was reused.
 		bool EvictFull();
 
-		// The glyphs waiting for their pixels are drawn blank.
 		void Clear();
-
-		// Also forgets the textures read, which the game may have let go.
 		void ClearAll();
 
 	private:

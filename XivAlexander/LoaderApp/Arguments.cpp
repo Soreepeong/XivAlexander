@@ -9,6 +9,13 @@
 
 using namespace Dll;
 
+namespace {
+	bool MatchesPrefixI(std::wstring_view a, std::wstring_view b) {
+		const auto len = std::min(a.size(), b.size());
+		return Utils::EqualsI(a.substr(0, len), b.substr(0, len));
+	}
+}
+
 XivAlexander::LoaderApp::Arguments::Arguments()
 	: argp("XivAlexanderLoader") {
 
@@ -20,16 +27,10 @@ XivAlexander::LoaderApp::Arguments::Arguments()
 		.action([](const std::string& val_) {
 			if (val_.empty())
 				return LoaderAction::Interactive;
-			auto valw = xivres::util::unicode::convert<std::wstring>(val_);
-			CharLowerW(&valw[0]);
-			auto val = xivres::util::unicode::convert<std::string>(valw);
+			const auto val = xivres::util::unicode::convert<std::wstring>(val_);
 			for (size_t i = 0; i < static_cast<size_t>(LoaderAction::Count_); ++i) {
-				const auto compare = std::string(LoaderActionToString(static_cast<LoaderAction>(i)));
-				auto equal = true;
-				for (size_t j = 0; equal && j < val.length() && j < compare.length(); ++j) {
-					equal = val[j] == compare[j];
-				}
-				if (equal)
+				const auto compare = xivres::util::unicode::convert<std::wstring>(LoaderActionToString(static_cast<LoaderAction>(i)));
+				if (MatchesPrefixI(val, compare))
 					return static_cast<LoaderAction>(i);
 			}
 			throw std::runtime_error("invalid LoaderAction");
@@ -40,34 +41,33 @@ XivAlexander::LoaderApp::Arguments::Arguments()
 		.nargs(1)
 		.default_value(LauncherType::Auto)
 		.action([](const std::string& val_) {
-			auto val = xivres::util::unicode::convert<std::wstring>(val_);
-			CharLowerW(&val[0]);
-			const auto matches = [&val](std::wstring_view compare) {
-				for (size_t j = 0; j < val.length() && j < compare.length(); ++j)
-					if (val[j] != compare[j])
-						return false;
-				return true;
-			};
-
+			const auto val = xivres::util::unicode::convert<std::wstring>(val_);
 			for (size_t i = 0; i < static_cast<size_t>(LauncherType::Count_); ++i) {
-				auto compare = xivres::util::unicode::convert<std::wstring>(argparse::details::repr(static_cast<LauncherType>(i)));
-				CharLowerW(&compare[0]);
-				if (matches(compare))
+				const auto compare = xivres::util::unicode::convert<std::wstring>(argparse::details::repr(static_cast<LauncherType>(i)));
+				if (MatchesPrefixI(val, compare))
 					return static_cast<LauncherType>(i);
 			}
 
-			// names used before the launchers were named after their publishers
+			// Legacy region aliases used before publisher names were adopted.
 			for (const auto& [alias, type] : std::initializer_list<std::pair<std::wstring_view, LauncherType>>{
 					{L"international", LauncherType::SquareEnix},
 					{L"korean", LauncherType::ActozSoft},
 					{L"chinese", LauncherType::ShengquGames},
 				}) {
-				if (matches(alias))
+				if (MatchesPrefixI(val, alias))
 					return type;
 			}
 
-			if (val[0] == L'e' || val[0] == L'd' || val[0] == L'g' || val[0] == L'f' || val[0] == L'j')
-				return LauncherType::SquareEnix;
+			if (!val.empty()) {
+				switch (std::towlower(val.front())) {
+					case L'e':
+					case L'd':
+					case L'g':
+					case L'f':
+					case L'j':
+						return LauncherType::SquareEnix;
+				}
+			}
 
 			throw std::runtime_error(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_ERROR_INVALID_LAUNCHER_TYPE) + 1));
 		});
@@ -77,16 +77,10 @@ XivAlexander::LoaderApp::Arguments::Arguments()
 		.nargs(1)
 		.default_value(InstallMode::D3D)
 		.action([](const std::string& val_) {
-			auto val = xivres::util::unicode::convert<std::wstring>(val_);
-			CharLowerW(&val[0]);
+			const auto val = xivres::util::unicode::convert<std::wstring>(val_);
 			for (size_t i = 0; i < static_cast<size_t>(InstallMode::Count_); ++i) {
-				auto compare = xivres::util::unicode::convert<std::wstring>(argparse::details::repr(static_cast<InstallMode>(i)));
-				CharLowerW(&compare[0]);
-
-				auto equal = true;
-				for (size_t j = 0; equal && j < val.length() && j < compare.length(); ++j)
-					equal = val[j] == compare[j];
-				if (equal)
+				const auto compare = xivres::util::unicode::convert<std::wstring>(argparse::details::repr(static_cast<InstallMode>(i)));
+				if (MatchesPrefixI(val, compare))
 					return static_cast<InstallMode>(i);
 			}
 
@@ -101,7 +95,6 @@ XivAlexander::LoaderApp::Arguments::Arguments()
 		.default_value(false)
 		.implicit_value(true);
 
-	// internal use
 	argp.add_argument("--handle-instead-of-pid")
 		.help(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_HELP_INTERNAL_USE_ONLY) + 1))
 		.required()
@@ -117,19 +110,15 @@ XivAlexander::LoaderApp::Arguments::Arguments()
 		.required()
 		.nargs(1)
 		.default_value(std::string());
-	argp.add_argument("--game-files-only")
-		.help(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_HELP_INTERNAL_USE_ONLY) + 1))
-		.default_value(false)
-		.implicit_value(true);
-	argp.add_argument("--show-cleanup-dialog-test")
-		.help(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_HELP_INTERNAL_USE_ONLY) + 1))
-		.default_value(false)
-		.implicit_value(true);
-	argp.add_argument("--test-cleanup")
+	argp.add_argument("--working-dir")
 		.help(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_HELP_INTERNAL_USE_ONLY) + 1))
 		.required()
 		.nargs(1)
 		.default_value(std::string());
+	argp.add_argument("--game-files-only")
+		.help(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_HELP_INTERNAL_USE_ONLY) + 1))
+		.default_value(false)
+		.implicit_value(true);
 	argp.add_argument("--wait-process")
 		.help(xivres::util::unicode::convert<std::string>(FindStringResourceEx(Module(), IDS_HELP_INTERNAL_USE_ONLY) + 1))
 		.required()
@@ -153,7 +142,7 @@ void XivAlexander::LoaderApp::Arguments::Parse() {
 		LocalFree(szArgList);
 	}
 
-	// prevent argparse from taking over --help
+	// Prevent argparse from intercepting --help.
 	if (std::find(args.begin() + 1, args.end(), std::string("-h")) != args.end()
 		|| std::find(args.begin() + 1, args.end(), std::string("-help")) != args.end()) {
 		m_help = true;
@@ -169,9 +158,8 @@ void XivAlexander::LoaderApp::Arguments::Parse() {
 	m_disableAutoRunAs = argp.get<bool>("--disable-runas");
 	m_configDir = xivres::util::unicode::convert<std::wstring>(argp.get<std::string>("--config-dir"));
 	m_programDir = xivres::util::unicode::convert<std::wstring>(argp.get<std::string>("--program-dir"));
+	m_workingDir = xivres::util::unicode::convert<std::wstring>(argp.get<std::string>("--working-dir"));
 	m_gameFilesOnly = argp.get<bool>("--game-files-only");
-	m_showCleanupDialogTest = argp.get<bool>("--show-cleanup-dialog-test");
-	m_testCleanupItems = argp.get<std::string>("--test-cleanup");
 	if (const auto waitHandle = argp.get<Utils::Win32::Process>("--wait-process"))
 		waitHandle.Wait();
 
@@ -188,23 +176,25 @@ void XivAlexander::LoaderApp::Arguments::Parse() {
 				m_runProgramArgs = xivres::util::unicode::convert<std::wstring>(Utils::Win32::ReverseCommandLineToArgv(std::span(targets.begin() + 1, targets.end())));
 			}
 
-			// Only these take process IDs or path suffixes; for the others the targets are a program path and its arguments.
+			// Other actions treat targets as a program path and its arguments.
 			const auto targetsAreProcesses = m_action == LoaderAction::Ask || m_action == LoaderAction::Load || m_action == LoaderAction::Unload;
-			for (const auto& target : targetsAreProcesses ? targets : std::vector<std::string>{}) {
-				size_t idx = 0;
-				DWORD pid = 0;
+			if (targetsAreProcesses) {
+				for (const auto& target : targets) {
+					size_t idx = 0;
+					DWORD pid = 0;
 
-				try {
-					pid = std::stoi(target, &idx);
-				} catch (const std::invalid_argument&) {
-				} catch (const std::out_of_range&) {
-				}
-				if (idx != target.length()) {
-					auto buf = xivres::util::unicode::convert<std::wstring>(target);
-					CharLowerW(&buf[0]);
-					m_targetSuffix.emplace(std::move(buf));
-				} else {
-					m_targetPids.insert(pid);
+					try {
+						pid = std::stoi(target, &idx);
+					} catch (const std::invalid_argument&) {
+					} catch (const std::out_of_range&) {
+					}
+					if (idx != target.length()) {
+						auto buf = xivres::util::unicode::convert<std::wstring>(target);
+						CharLowerW(buf.data());
+						m_targetSuffix.emplace(std::move(buf));
+					} else {
+						m_targetPids.insert(pid);
+					}
 				}
 			}
 		}

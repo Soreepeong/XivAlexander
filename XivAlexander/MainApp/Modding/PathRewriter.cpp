@@ -1,11 +1,12 @@
 #include "pch.h"
 #include "MainApp/Modding/PathRewriter.h"
 
+#include "MainApp/Modding/MergedText.h"
 #include "MainApp/Modding/VirtualSqPacks.h"
 #include "Config.h"
 
 namespace XivAlexander::Apps::MainApp::Features::Modding {
-	PathRewriter::PathRewriter(std::filesystem::path gamePath, const std::optional<VirtualSqPacks>& sqpacks)
+	PathRewriter::PathRewriter(std::filesystem::path gamePath, const std::atomic<const VirtualSqPacks*>& sqpacks)
 		: m_config(Config::Acquire())
 		, m_sqpacks(sqpacks)
 		, m_speakers(std::move(gamePath)) {}
@@ -13,10 +14,12 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	PathRewriter::~PathRewriter() = default;
 
 	std::string PathRewriter::DescribeSource(const std::string& path) const {
-		return m_sqpacks ? m_sqpacks->DescribeEntrySource(xivres::path_spec(path)) : std::string();
+		const auto* sqpacks = m_sqpacks.load(std::memory_order_acquire);
+		return sqpacks ? sqpacks->DescribeEntrySource(xivres::path_spec(path)) : std::string();
 	}
 
 	std::string PathRewriter::Rewrite(const std::string& original, std::string& description) const {
+		const auto* sqpacks = m_sqpacks.load(std::memory_order_acquire);
 		auto name = original;
 		std::string replacedFrom;
 		const auto rules = m_config->Runtime.Modding.PathReplacements.Snapshot();
@@ -52,13 +55,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		}
 
-		const auto toLower = [](const std::string& s) {
-			auto val = xivres::util::unicode::convert<std::wstring>(s);
-			CharLowerW(val.data());
-			return xivres::util::unicode::convert<std::string>(val);
-		};
-		const auto nameLower = toLower(name);
-		const auto extLower = toLower(ext);
+		const auto nameLower = xivres::util::unicode::convert<std::string>(name, &xivres::util::unicode::lower);
+		const auto extLower = xivres::util::unicode::convert<std::string>(ext, &xivres::util::unicode::lower);
 
 		auto overrideLanguage = xivres::game_language::Unspecified;
 		if (extLower == ".scd") {
@@ -69,17 +67,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		}
 
 		if (overrideLanguage != xivres::game_language::Unspecified) {
-			static constexpr xivres::game_language AllLanguages[]{
-				xivres::game_language::Japanese, xivres::game_language::English,
-				xivres::game_language::German, xivres::game_language::French,
-				xivres::game_language::ChineseSimplified, xivres::game_language::ChineseTraditional,
-				xivres::game_language::Korean, xivres::game_language::TraditionalChinese,
-			};
 			const auto targetLanguageCode = xivres::game_language_code(overrideLanguage);
 
 			std::string newName;
 			if (nameLower.starts_with("ui/uld/logo")) {
-				// do nothing, as overriding this often freezes the game
+				// Overriding the logo often freezes the game.
 			} else {
 				for (const auto lang : AllLanguages) {
 					const auto languageCode = xivres::game_language_code(lang);
@@ -101,7 +93,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					}
 				}
 			}
-			if (!newName.empty() && name != newName && m_sqpacks && m_sqpacks->EntryExists(std::format("{}{}", newName, ext))) {
+			if (!newName.empty() && name != newName && sqpacks && sqpacks->EntryExists(std::format("{}{}", newName, ext))) {
 				auto newStr = std::format("{}{}{}", newName, ext, rest);
 				description = std::format("{} => {}", original, newStr);
 				return newStr;
@@ -111,8 +103,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		if (!replacedFrom.empty()) {
 			auto newStr = std::format("{}{}{}", name, ext, rest);
 			if (newStr != original) {
-				if (m_sqpacks && rest.empty()) {
-					if (auto standIn = m_sqpacks->ReserveCrossSqpack(original, newStr); !standIn.empty()) {
+				if (sqpacks && rest.empty()) {
+					if (auto standIn = sqpacks->ReserveCrossSqpack(original, newStr); !standIn.empty()) {
 						description = std::format("{} => {} (as {})", replacedFrom, newStr, standIn);
 						return standIn;
 					}
@@ -123,9 +115,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			}
 		}
 
-		if (m_sqpacks) {
+		if (sqpacks) {
 			auto resolved = std::format("{}{}{}", name, ext, rest);
-			if (auto rsv = m_sqpacks->FindFutureReservationFor(resolved); !rsv.empty()) {
+			if (auto rsv = sqpacks->FindFutureReservationFor(resolved); !rsv.empty()) {
 				description = std::format("{} => {}", replacedFrom.empty() ? original : replacedFrom, rsv);
 				return rsv;
 			}

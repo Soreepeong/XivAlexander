@@ -2,6 +2,7 @@
 #include "MainApp/FontReplacement/Game/LineBreaker.h"
 
 #include <icu.h>
+#include <xivres/util.unicode.h>
 #include <xivres/xivstring.h>
 
 #include "MainApp/FontReplacement/Fonts/FontReplacer.h"
@@ -15,11 +16,7 @@ namespace {
 		return {p, std::strlen(reinterpret_cast<const char*>(p))};
 	}
 
-	// The game counts icon macros as characters.
-	constexpr uint8_t IconMacro = 0x12;
-	constexpr uint8_t Icon2Macro = 0x1E;
-
-	// The game turns the NonBreakingSpace and Hyphen macros into these bytes in the words it splits.
+	// Pre-converted NonBreakingSpace and Hyphen macro bytes.
 	constexpr uint8_t NonBreakingSpaceChar = 0x1D;
 	constexpr uint8_t HyphenChar = 0x1E;
 }
@@ -73,7 +70,7 @@ uint32_t FontReplacement::LineBreaker::SplitWordDetour(uintptr_t wrapper, int wi
 	} catch (const std::exception& e) {
 		Host::Error("Splitting a word failed: {}", e.what());
 
-		// The game's split can take over only at a word's first split, as later ones index the table it built then.
+		// Later splits of a word cannot fall back to the original table.
 		if (!first) {
 			const auto fit = m_fitUnits(wrapper, measuredWord, width, *reinterpret_cast<const int*>(wrapper + m_maxUnitsOffset) - *reinterpret_cast<const int*>(wrapper + m_usedUnitsOffset), nullptr);
 			return fit <= 0 ? (lineStart ? 1u : 0u) : static_cast<uint32_t>(fit);
@@ -114,7 +111,7 @@ uint32_t FontReplacement::LineBreaker::Split(uintptr_t wrapper, int width, const
 
 	auto best = lastEndAtOrBefore(m_wrapAfter, fit);
 
-	// At the start of a line something has to go on it: the whole clusters that fit, or the first cluster.
+	// Force at least one cluster at line start when no break fits.
 	if (best == 0 && lineStart) {
 		best = lastEndAtOrBefore(m_clusterEnd, fit);
 		for (auto k = fit + 1; best == 0 && k <= count; k++) {
@@ -126,7 +123,7 @@ uint32_t FontReplacement::LineBreaker::Split(uintptr_t wrapper, int width, const
 			best = count;
 	}
 
-	// Macros (colours and the like) right after the break stay with the line they follow, as in the game's split.
+	// Keep trailing zero-width macros on the current line.
 	while (best > 0 && best < count && m_units[best].IsMacro)
 		best++;
 
@@ -176,8 +173,7 @@ void FontReplacement::LineBreaker::Decode(const uint8_t* word) {
 			const auto macro = xivres::xivstring::read_macro(rest);
 			if (!macro)
 				break;
-			const auto type = static_cast<uint8_t>(macro->type);
-			const auto icon = type == IconMacro || type == Icon2Macro;
+			const auto icon = macro->type == xivres::xivstring::xivpayload_type::Icon || macro->type == xivres::xivstring::xivpayload_type::Icon2;
 			if (icon)
 				m_text.push_back(L'\xFFFC');
 			m_units.push_back({!icon, static_cast<int>(m_text.size())});
@@ -197,12 +193,7 @@ void FontReplacement::LineBreaker::Decode(const uint8_t* word) {
 			rune = U'\xFFFD';
 		}
 
-		if (rune < 0x10000) {
-			m_text.push_back(static_cast<wchar_t>(rune));
-		} else {
-			m_text.push_back(static_cast<wchar_t>(0xD800 + ((rune - 0x10000) >> 10)));
-			m_text.push_back(static_cast<wchar_t>(0xDC00 + ((rune - 0x10000) & 0x3FF)));
-		}
+		xivres::util::unicode::convert_from_codepoint(m_text, rune);
 		m_units.push_back({false, static_cast<int>(m_text.size())});
 		i += n;
 	}

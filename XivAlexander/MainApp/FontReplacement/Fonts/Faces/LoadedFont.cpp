@@ -1,7 +1,7 @@
 #include "pch.h"
 #include "MainApp/FontReplacement/Fonts/Faces/LoadedFont.h"
 
-#include <FontChanger.Presets/FontsFromSystemFont.h>
+#include <xivres/util.unicode.h>
 
 #include "MainApp/FontReplacement/FontStructs.h"
 #include "MainApp/FontReplacement/Host.h"
@@ -15,11 +15,22 @@
 #include "MainApp/FontReplacement/Fonts/Faces/Sources/Nominal/MergedGlyphFaceSource.h"
 #include "MainApp/FontReplacement/Fonts/Faces/Sources/OutlineFaceSource.h"
 #include "MainApp/FontReplacement/Fonts/Text/SystemFallbackFonts.h"
+#include "Utils/StringUtils.h"
 
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 using FontChanger::Structs::FontElement;
 using FontChanger::Structs::ElementSourceEnum;
 using namespace FontChanger::FixedSizeFont;
+
+namespace {
+	std::string LowerAscii(std::string s) {
+		for (auto& c : s) {
+			if (c >= 'A' && c <= 'Z')
+				c = static_cast<char>(c - 'A' + 'a');
+		}
+		return s;
+	}
+}
 
 FontReplacement::LoadedFont::LoadedFont(
 	DirectWriteServices& services, std::shared_ptr<const FontChanger::Structs::Font> def, bool systemFallback, SystemFallbackFonts& fallbackFonts, std::shared_ptr<FaceSourceCache> sources)
@@ -78,7 +89,6 @@ void FontReplacement::LoadedFont::Prepare() {
 	try {
 		OpenFittingProbes();
 	} catch (const std::exception&) {
-		// GetFittedFallback tries again, and logs why.
 	}
 }
 
@@ -155,7 +165,7 @@ std::optional<FontReplacement::RasterGlyph> FontReplacement::LoadedFont::TryRast
 }
 
 std::shared_ptr<FontReplacement::IFaceSource> FontReplacement::LoadedFont::CreateSource(const FontElement& def) {
-	// FontChanger's game font elements name a family read from the game's files; those made here name none and mean the replaced font.
+	// An unnamed Game element refers to the replaced runtime font rather than an FDT file.
 	if (def.Source == ElementSourceEnum::Game && def.Lookup.FamilyName.empty())
 		return nullptr;
 
@@ -251,15 +261,7 @@ FontReplacement::LoadedFontElement* FontReplacement::LoadedFont::FindAssigned(st
 }
 
 FontReplacement::LoadedFontElement* FontReplacement::LoadedFont::GetFallbackElement(std::span<const char32_t> grapheme) {
-	std::wstring text;
-	for (const auto c : grapheme) {
-		if (c >= 0x10000) {
-			text.push_back(static_cast<wchar_t>(0xD800 + ((c - 0x10000) >> 10)));
-			text.push_back(static_cast<wchar_t>(0xDC00 + ((c - 0x10000) & 0x3FF)));
-		} else {
-			text.push_back(static_cast<wchar_t>(c));
-		}
-	}
+	const auto text = xivres::util::unicode::convert<std::wstring>(std::u32string_view(grapheme.data(), grapheme.size()));
 
 	const auto primary = m_primary ? &m_primary->Def() : nullptr;
 	const auto baseFamily = primary ? std::string_view(primary->Lookup.FamilyName) : std::string_view(SystemFallbackFonts::DefaultBaseFamily);
@@ -274,10 +276,7 @@ FontReplacement::LoadedFontElement* FontReplacement::LoadedFont::GetFallbackElem
 			return it->get();
 	}
 
-	// Private-use characters, and fonts that aren't a game font's, keep DirectWrite's scale.
-	auto name = lookup.FamilyName;
-	std::ranges::transform(name, name.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
-	const auto key = std::make_tuple(std::move(name), static_cast<int>(lookup.Weight), static_cast<int>(lookup.Stretch), static_cast<int>(lookup.Style), scale);
+	const auto key = std::make_tuple(LowerAscii(lookup.FamilyName), static_cast<int>(lookup.Weight), static_cast<int>(lookup.Stretch), static_cast<int>(lookup.Style), scale);
 	auto it = m_fallbackElements.find(key);
 	if (it == m_fallbackElements.end()) {
 		FontElement def;
@@ -288,7 +287,6 @@ FontReplacement::LoadedFontElement* FontReplacement::LoadedFont::GetFallbackElem
 		if (primary)
 			def.RendererSpecific.DirectWrite = primary->RendererSpecific.DirectWrite;
 
-		// Rendered as the fallback font's own bitmaps and gasp table want at its size, not as the primary element's.
 		if (const auto info = FontChanger::FontsFromSystemFont::FontInfo::Open(lookup.FamilyName, lookup.Weight, lookup.Stretch, lookup.Style))
 			def.RendererSpecific.DirectWrite.RenderMode = FontChanger::FontsFromSystemFont::GetRenderMode(*info, def.Size);
 		auto source = CreateSource(def);
@@ -300,9 +298,7 @@ FontReplacement::LoadedFontElement* FontReplacement::LoadedFont::GetFallbackElem
 }
 
 const std::vector<std::unique_ptr<FontReplacement::LoadedFontElement>>& FontReplacement::LoadedFont::GetFittedFallback(const FontChanger::Structs::LookupStruct& lookup) {
-	auto name = lookup.FamilyName;
-	std::ranges::transform(name, name.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
-	const auto key = std::make_tuple(std::move(name), static_cast<int>(lookup.Weight), static_cast<int>(lookup.Stretch), static_cast<int>(lookup.Style));
+	const auto key = std::make_tuple(LowerAscii(lookup.FamilyName), static_cast<int>(lookup.Weight), static_cast<int>(lookup.Stretch), static_cast<int>(lookup.Style));
 	if (const auto it = m_fittedFallback.find(key); it != m_fittedFallback.end())
 		return it->second;
 
@@ -327,7 +323,7 @@ const std::vector<std::unique_ptr<FontReplacement::LoadedFontElement>>& FontRepl
 
 float FontReplacement::LoadedFont::GetGameSize() const {
 	const auto names = GameFontTable::FontNamesOf(Presets::FamilyOf(m_def->Name));
-	const auto game = std::ranges::find_if(names, [this](const auto& f) { return _stricmp(f.first.c_str(), m_def->Name.c_str()) == 0; });
+	const auto game = std::ranges::find_if(names, [this](const auto& f) { return Utils::EqualsI(f.first, m_def->Name); });
 	return game == names.end() ? 0.f : (std::max)(0.f, game->second);
 }
 

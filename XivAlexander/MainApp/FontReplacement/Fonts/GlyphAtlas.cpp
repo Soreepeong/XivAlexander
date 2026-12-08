@@ -7,10 +7,9 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// The edge and outline passes sample a texel around a glyph.
+	// 1-texel border around each glyph for edge and outline sampling.
 	constexpr int Padding = 1;
 
-	// Planes are the R, G, B and A channels.
 	constexpr int Bgra8888ChannelOffsets[]{2, 1, 0, 3};
 	constexpr int Bgra4444ChannelShifts[]{8, 4, 0, 12};
 
@@ -30,14 +29,13 @@ int FontReplacement::GlyphAtlas::BgraOffset(int plane) {
 	return Bgra8888ChannelOffsets[plane];
 }
 
-FontReplacement::GlyphAtlas::Page::Page(int width, int height, bool format4444)
+FontReplacement::GlyphAtlas::Page::Page(int width, int height, AtlasTextureFormat format)
 	: Width(width)
 	, Height(height)
-	, Texture(width, height, format4444)
-	, Shadow(static_cast<size_t>(width) * (format4444 ? 2 : 4) * height)
+	, Texture(width, height, format)
+	, Shadow(static_cast<size_t>(width) * (format == AtlasTextureFormat::Bgra4444 ? 2 : 4) * height)
 	, DirtyLeft(width)
 	, DirtyTop(height) {
-	// The texture's contents are undefined until written, so the cleared copy is uploaded once.
 	MarkDirty(0, 0, width, height);
 }
 
@@ -55,7 +53,7 @@ void FontReplacement::GlyphAtlas::Page::ClearDirty() {
 }
 
 int FontReplacement::GlyphAtlas::MaxTextureSlots() {
-	return GameFont::MaxTextures - 1;
+	return GameFont::MaxTextures() - 1;
 }
 
 FontReplacement::GlyphAtlas::GlyphAtlas(int width, int height, int maxPages, std::string name, bool subpixel, AtlasTextureFormat format)
@@ -63,8 +61,8 @@ FontReplacement::GlyphAtlas::GlyphAtlas(int width, int height, int maxPages, std
 	, m_height(height)
 	, m_name(std::move(name))
 	, m_subpixel(subpixel)
-	, m_format4444(format == AtlasTextureFormat::Bgra4444)
-	, m_bytesPerPixel(m_format4444 ? 2 : 4)
+	, m_format(format)
+	, m_bytesPerPixel(m_format == AtlasTextureFormat::Bgra4444 ? 2 : 4)
 	, m_maxPages(std::clamp(maxPages, 1, (std::max)(1, MaxTextureSlots())))
 	, m_current(FirstPlane())
 	, m_frontier(FirstPlane() + PlaneStep()) {
@@ -80,7 +78,7 @@ void FontReplacement::GlyphAtlas::Dispose() {
 }
 
 void FontReplacement::GlyphAtlas::SetChannel(uint8_t* texel, int plane, uint8_t value) const {
-	if (!m_format4444) {
+	if (m_format != AtlasTextureFormat::Bgra4444) {
 		texel[BgraOffset(plane)] = value;
 		return;
 	}
@@ -240,7 +238,7 @@ bool FontReplacement::GlyphAtlas::TryEnsurePages(int count) {
 
 	while (PageCount() < count) {
 		const auto added = PageCount();
-		m_pages.push_back(std::make_unique<Page>(m_width, m_height, m_format4444));
+		m_pages.push_back(std::make_unique<Page>(m_width, m_height, m_format));
 		if (!m_context)
 			m_context = GetImmediateContext(m_pages[0]->Texture.Resource());
 		Host::Information("Added {} atlas page {} of {} ({} x {})", m_name, added + 1, m_maxPages, m_width, m_height);

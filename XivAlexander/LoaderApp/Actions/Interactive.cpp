@@ -165,19 +165,21 @@ namespace {
 	}
 
 	struct LaunchInfo {
-		std::wstring Args;  // the command line without the program
+		std::wstring Args;  // Command line without the executable path.
 		std::filesystem::path Dir;
 	};
 
-	// Offsets into the x64 PEB and RTL_USER_PROCESS_PARAMETERS, which winternl.h does not expose.
+	// Offsets into x64 PEB and RTL_USER_PROCESS_PARAMETERS, which winternl.h does not expose.
 	std::optional<LaunchInfo> ReadLaunchInfo(DWORD pid) {
 		using NtQueryInformationProcessFn = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
-		const auto query = reinterpret_cast<NtQueryInformationProcessFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+		static const auto query = reinterpret_cast<NtQueryInformationProcessFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
 		const auto hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
 		if (!query || !hProcess)
 			return std::nullopt;
 		try {
 			const auto process = Utils::Win32::Process(hProcess, true);
+			if (!process.IsProcess64Bits())
+				return std::nullopt;
 			PROCESS_BASIC_INFORMATION pbi{};
 			if (query(hProcess, ProcessBasicInformation, &pbi, sizeof pbi, nullptr) < 0 || !pbi.PebBaseAddress)
 				return std::nullopt;
@@ -215,7 +217,7 @@ namespace {
 		return search.Found;
 	}
 
-	// Which XivAlexander, if any, a running game has; without access, its control window tells.
+	// Reads loaded modules to identify XivAlexander state, falling back to its control window when access is denied.
 	void ProbeLoadedState(ProcessRow& row) {
 		const auto hProcess = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, row.Pid);
 		if (hProcess) {
@@ -239,7 +241,6 @@ namespace {
 							return;
 						}
 					} catch (...) {
-						// no version information; not ours
 					}
 				}
 				if (loaded) {
@@ -247,14 +248,12 @@ namespace {
 					try {
 						row.Detail = xivres::util::unicode::convert<std::wstring>(Utils::Win32::FormatModuleVersionString(*loaded).first);
 					} catch (...) {
-						// version unknown
 					}
 				} else {
 					row.State = ProcessState::NotLoaded;
 				}
 				return;
 			} catch (...) {
-				// the module list could not be read
 			}
 		}
 		row.State = HasMainWindow(row.Pid) ? ProcessState::LoadedNoAccess : ProcessState::Unknown;
@@ -291,11 +290,11 @@ namespace {
 				row.Started = FormatProcessStartTime(hProcess);
 				USHORT processMachine{}, nativeMachine{};
 				if (IsWow64Process2(hProcess, &processMachine, &nativeMachine))
-					row.Is64Bit = processMachine == IMAGE_FILE_MACHINE_UNKNOWN;
+					row.Is64Bit = processMachine == IMAGE_FILE_MACHINE_UNKNOWN || processMachine == IMAGE_FILE_MACHINE_AMD64;
 			}
 
-			// sdo's Launcher.exe is too common a name to count elsewhere.
-			if (lower == L"launcher.exe" && row.Path.native().find(L"\\sdo\\sdologin\\") == std::wstring::npos)
+			// Skip Launcher.exe outside sdo\sdologin because the filename is generic.
+			if (lower == L"launcher.exe" && !Utils::ContainsI(row.Path.native(), L"\\sdo\\sdologin\\"))
 				continue;
 
 			if (isGame) {
@@ -314,12 +313,17 @@ namespace {
 		return rows;
 	}
 
-	std::filesystem::path PickPath(HWND hParent, const Ui::Strings& str, bool folder, const std::filesystem::path& startIn) {
+	enum class PickMode {
+		File,
+		Folder,
+	};
+
+	std::filesystem::path PickPath(HWND hParent, const Ui::Strings& str, PickMode mode, const std::filesystem::path& startIn) {
 		IFileOpenDialogPtr pDialog;
 		Utils::Win32::Error::ThrowIfFailed(pDialog.CreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER));
 		DWORD flags{};
 		Utils::Win32::Error::ThrowIfFailed(pDialog->GetOptions(&flags));
-		if (folder) {
+		if (mode == PickMode::Folder) {
 			Utils::Win32::Error::ThrowIfFailed(pDialog->SetOptions(flags | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST));
 		} else {
 			const COMDLG_FILTERSPEC fileTypes[]{
@@ -351,10 +355,20 @@ namespace {
 	public:
 		enum class Outcome {
 			Closed,
-			Restart,  // the language changed
+			Restart,
 		};
 
 	private:
+		enum class LoadOperation {
+			Load,
+			Unload,
+		};
+
+		enum class ProcessAction {
+			Terminate,
+			Restart,
+		};
+
 		const XivAlexander::LoaderApp::Arguments& m_args;
 		const InstallUninstall::Paths m_paths;
 		LoaderSettings m_settings;
@@ -479,7 +493,7 @@ namespace {
 				}
 
 				case WM_DPICHANGED:
-					// The dialog manager rescales the template's controls and font; the lists follow afterwards.
+					// Rescale the lists after the dialog manager rescales the template controls and font.
 					PostMessageW(m_hwnd, WmRelayout, 0, 0);
 					return FALSE;
 
@@ -509,7 +523,7 @@ namespace {
 					}
 					DragFinish(hDrop);
 					for (const auto& path : paths)
-						AddUserPath(path, is_directory(path));
+						AddUserPath(path, is_directory(path) ? PickMode::Folder : PickMode::File);
 					return TRUE;
 				}
 
@@ -553,14 +567,14 @@ namespace {
 			SendMessageW(m_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(m_hIconBig));
 			SendMessageW(m_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(m_hIconSmall));
 
-			// Split buttons: Launch always, Install only in Advanced; More shows its menu wherever it is clicked.
+			// Split Launch always and Install in Advanced mode, while More always opens its menu on click.
 			SetButtonSplit(IDC_LOADER_LAUNCH, true);
 			SetButtonSplit(IDC_LOADER_INSTALL, m_settings.Advanced);
 			SetButtonSplit(IDC_LOADER_BROWSE, true);
 			SetButtonSplit(IDC_LOADER_MORE, true);
 			BUTTON_SPLITINFO splitInfo{.mask = BCSIF_STYLE, .uSplitStyle = BCSS_NOSPLIT};
 			Button_SetSplitInfo(GetDlgItem(m_hwnd, IDC_LOADER_MORE), &splitInfo);
-			// The dialog clips children, so group boxes erase their own interior; they sit below their contents and clip them.
+			// Place group boxes at the bottom with WS_CLIPSIBLINGS so they clip and paint behind their contents.
 			for (const auto id : {IDC_LOADER_ONCE_GROUP, IDC_LOADER_AUTO_GROUP}) {
 				const auto hGroup = GetDlgItem(m_hwnd, id);
 				SetWindowLongPtrW(hGroup, GWL_STYLE, GetWindowLongPtrW(hGroup, GWL_STYLE) | WS_CLIPSIBLINGS);
@@ -609,8 +623,6 @@ namespace {
 			return false;
 		}
 
-		// Controls
-
 		static LRESULT CALLBACK GroupBoxSubclassProc(HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR refData) {
 			const auto background = [hWnd](HDC hdc) {
 				return reinterpret_cast<HBRUSH>(SendMessageW(GetParent(hWnd), WM_CTLCOLORSTATIC, reinterpret_cast<WPARAM>(hdc), reinterpret_cast<LPARAM>(hWnd)));
@@ -621,7 +633,7 @@ namespace {
 				FillRect(reinterpret_cast<HDC>(wParam), &rc, background(reinterpret_cast<HDC>(wParam)));
 				return TRUE;
 			}
-			// Dark mode turns the theme off for coloured captions, which leaves the classic etched frame; draw a flat one.
+			// Draw a flat border in dark mode because disabling the theme leaves a classic etched frame.
 			if (uMsg != WM_PAINT || !reinterpret_cast<const Ui::DialogTheme*>(refData)->Dark())
 				return DefSubclassProc(hWnd, uMsg, wParam, lParam);
 
@@ -660,7 +672,7 @@ namespace {
 			const auto wanted = static_cast<DWORD>(split ? (isDefault ? BS_DEFSPLITBUTTON : BS_SPLITBUTTON) : (isDefault ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON));
 			if (type == wanted)
 				return;
-			// BM_SETSTYLE alone leaves the split part drawn when going back to a push button.
+			// Reset split button state so the dropdown divider disappears cleanly when switching back.
 			SetWindowLongPtrW(hButton, GWL_STYLE, (fullStyle & ~BS_TYPEMASK) | wanted);
 			SendMessageW(hButton, BM_SETSTYLE, wanted, FALSE);
 			SetWindowPos(hButton, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
@@ -730,16 +742,15 @@ namespace {
 		void CreateInstallGrid() {
 			const auto selected = SelectedInstall() ? SelectedInstall()->Found.RootPath : std::filesystem::path();
 			m_installGrid.reset();
-			std::vector<GridView::Column> columns{
-				{.Title = m_str(IDS_LOADER_COL_LOCATION), .Kind = GridView::CellKind::ReadOnly, .Width = 160, .Fill = true},
-				{.Title = m_str(IDS_LOADER_COL_REGION), .Kind = GridView::CellKind::ReadOnly, .Width = 110},
-				{.Title = m_str(IDS_LOADER_COL_VERSION), .Kind = GridView::CellKind::ReadOnly, .Width = 130},
-				{.Title = m_str(IDS_LOADER_COL_STATE), .Kind = GridView::CellKind::ReadOnly, .Width = 220},
-			};
-			if (m_settings.Advanced)
-				columns.push_back({.Title = m_str(IDS_LOADER_COL_FOUNDVIA), .Kind = GridView::CellKind::ReadOnly, .Width = 150});
-			else
-				columns = {
+			auto columns = m_settings.Advanced
+				? std::vector<GridView::Column>{
+					{.Title = m_str(IDS_LOADER_COL_LOCATION), .Kind = GridView::CellKind::ReadOnly, .Width = 160, .Fill = true},
+					{.Title = m_str(IDS_LOADER_COL_REGION), .Kind = GridView::CellKind::ReadOnly, .Width = 110},
+					{.Title = m_str(IDS_LOADER_COL_VERSION), .Kind = GridView::CellKind::ReadOnly, .Width = 130},
+					{.Title = m_str(IDS_LOADER_COL_STATE), .Kind = GridView::CellKind::ReadOnly, .Width = 220},
+					{.Title = m_str(IDS_LOADER_COL_FOUNDVIA), .Kind = GridView::CellKind::ReadOnly, .Width = 150},
+				}
+				: std::vector<GridView::Column>{
 					{.Title = m_str(IDS_LOADER_COL_REGION), .Kind = GridView::CellKind::ReadOnly, .Width = 130},
 					{.Title = m_str(IDS_LOADER_AUTO_GROUP), .Kind = GridView::CellKind::ReadOnly, .Width = 170},
 					{.Title = m_str(IDS_LOADER_COL_LOCATION), .Kind = GridView::CellKind::ReadOnly, .Width = 220, .Fill = true},
@@ -774,13 +785,12 @@ namespace {
 		void CreateProcessGrid() {
 			const auto selectedPid = SelectedProcess() ? SelectedProcess()->Pid : 0;
 			m_processGrid.reset();
-			std::vector<GridView::Column> columns{{.Title = m_str(IDS_LOADER_COL_PID), .Kind = GridView::CellKind::ReadOnly, .Width = 70}};
+			std::vector<GridView::Column> columns;
 			if (m_settings.Advanced) {
+				columns.push_back({.Title = m_str(IDS_LOADER_COL_PID), .Kind = GridView::CellKind::ReadOnly, .Width = 70});
 				columns.push_back({.Title = m_str(IDS_LOADER_COL_PROGRAM), .Kind = GridView::CellKind::ReadOnly, .Width = 130});
 				columns.push_back({.Title = m_str(IDS_LOADER_COL_ARCH), .Kind = GridView::CellKind::ReadOnly, .Width = 100});
 			}
-			else
-				columns.clear();
 			columns.push_back({.Title = m_str(IDS_LOADER_COL_INSTALLATION), .Kind = GridView::CellKind::ReadOnly, .Width = 160, .Fill = true});
 			columns.push_back({.Title = m_str(IDS_LOADER_COL_STARTED), .Kind = GridView::CellKind::ReadOnly, .Width = 120});
 			columns.push_back({.Title = m_str(IDS_LOADER_COL_STATE), .Kind = GridView::CellKind::ReadOnly, .Width = 220});
@@ -789,7 +799,7 @@ namespace {
 				.GetText = [this](size_t row, size_t column) { return ProcessCellText(m_processes[m_visibleProcesses[row]], column); },
 				.Activate = [this](size_t) {
 					if (m_settings.Advanced && IsWindowEnabled(GetDlgItem(m_hwnd, IDC_LOADER_LOAD)))
-						LoadOrUnload(true);
+						LoadOrUnload(LoadOperation::Load);
 					else if (!m_settings.Advanced)
 						SetFocus(GetDlgItem(m_hwnd, IDC_LOADER_APPLY_ONCE));
 				},
@@ -800,8 +810,6 @@ namespace {
 			SetWindowPos(m_processGrid->Handle(), GetDlgItem(m_hwnd, IDC_LOADER_PROCESSES_LABEL), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 			RefreshProcessView(selectedPid);
 		}
-
-		// Layout, in dialog units converted for the current font.
 
 		[[nodiscard]] int Dlu(int x, bool vertical = false) const {
 			RECT rc{0, 0, vertical ? 0 : x, vertical ? x : 0};
@@ -1060,8 +1068,6 @@ namespace {
 			RedrawWindow(m_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 		}
 
-		// Texts
-
 		[[nodiscard]] std::wstring RegionName(xivres::game_release_publisher region) const {
 			switch (region) {
 				case xivres::game_release_publisher::SquareEnix: return m_str(IDS_CLIENT_INTERNATIONAL);
@@ -1245,8 +1251,6 @@ namespace {
 			SetDlgItemTextW(m_hwnd, IDC_LOADER_STATUS, text.c_str());
 		}
 
-		// Selection and enable rules
-
 		[[nodiscard]] const InstallRow* SelectedInstall() const {
 			if (!m_installGrid)
 				return nullptr;
@@ -1399,8 +1403,6 @@ namespace {
 			SendMessageW(hProgress, PBM_SETMARQUEE, progress, 0);
 		}
 
-		// The control window setting lives in the game's section of config.runtime.json.
-
 		[[nodiscard]] std::string ConfigSectionKey(const InstallRow& row) const {
 			return xivres::util::unicode::convert<std::string>((row.GamePath() / GameExecutable64NameW).wstring());
 		}
@@ -1420,10 +1422,8 @@ namespace {
 			config.Ui.MainWindow.Show = show;
 		}
 
-		// Discovery
-
 		void RecreateInstallGrid() {
-			// The native list view caches empty markup, even when an empty list is refreshed.
+			// Native list view caches empty-text markup across refreshes.
 			CreateInstallGrid();
 			ArrangeTabOrder();
 			ApplyZoom();
@@ -1472,7 +1472,6 @@ namespace {
 						push(std::move(row));
 					}, stop);
 				} catch (...) {
-					// whatever was found stays
 				}
 				PostMessageW(m_hwnd, WmDiscoveryDone, generation, 0);
 				if (coUninit)
@@ -1511,7 +1510,7 @@ namespace {
 			m_installGrid->Refresh();
 			InvalidateRect(m_installGrid->Handle(), nullptr, TRUE);
 			if (!SelectedInstall() && !m_installs.empty()) {
-				// The installation of a running game, else the first one.
+				// Select the installation of a running game first, or the first discovered entry.
 				auto index = static_cast<size_t>(0);
 				for (const auto& process : m_processes) {
 					const auto it = std::ranges::find_if(m_installs, [&process](const InstallRow& row) {
@@ -1543,7 +1542,7 @@ namespace {
 			UpdateControls();
 		}
 
-		// Operations: one at a time, on a worker; the result comes back as a function to run here.
+		// Runs one operation at a time on a worker thread and invokes the returned callback on completion.
 
 		void RunOperation(const std::wstring& status, std::function<std::function<void()>()> work) {
 			if (m_busy)
@@ -1683,12 +1682,25 @@ namespace {
 			});
 		}
 
+		static std::wstring LauncherRunArgs(const std::filesystem::path& path, const std::filesystem::path& workingDir = {}) {
+			std::vector<std::wstring> args{
+				L"-a", xivres::util::unicode::convert<std::wstring>(LoaderActionToString(LoaderAction::Launcher)),
+				L"-l", L"select",
+			};
+			if (!workingDir.empty()) {
+				args.emplace_back(L"--working-dir");
+				args.emplace_back(workingDir.wstring());
+			}
+			args.emplace_back(path.wstring());
+			return Utils::Win32::ReverseCommandLineToArgv(std::span(args));
+		}
+
 		void Launch(bool withXivAlexander) {
 			const auto row = SelectedInstall();
 			if (!row || row->Missing || row->Found.Info.BootApp.empty() || !exists(row->Found.Info.BootApp))
 				return;
 			const auto boot = row->Found.Info.BootApp;
-			// Square Enix's boot program updates itself and asks for elevation on its own.
+			// Square Enix's boot program updates itself and requests elevation on its own.
 			const auto elevateMode = row->Found.Info.Region == xivres::game_release_publisher::SquareEnix
 				? Utils::Win32::RunProgramParams::NeverUnlessShellIsElevated
 				: Utils::Win32::RunProgramParams::NoElevationIfDenied;
@@ -1696,11 +1708,7 @@ namespace {
 				Utils::Win32::Process process;
 				if (withXivAlexander) {
 					process = Utils::Win32::RunProgram({
-						.args = Utils::Win32::ReverseCommandLineToArgv({
-							std::wstring(L"-a"), xivres::util::unicode::convert<std::wstring>(LoaderActionToString(LoaderAction::Launcher)),
-							std::wstring(L"-l"), std::wstring(L"select"),
-							boot.wstring(),
-						}),
+						.args = LauncherRunArgs(boot),
 						.elevateMode = elevateMode,
 					});
 				} else {
@@ -1718,7 +1726,8 @@ namespace {
 			});
 		}
 
-		void LoadOrUnload(bool load) {
+		void LoadOrUnload(LoadOperation operation) {
+			const auto load = operation == LoadOperation::Load;
 			const auto row = SelectedProcess();
 			if (!row || !row->IsGame)
 				return;
@@ -1728,7 +1737,7 @@ namespace {
 				: (load ? IDS_LOADER_APPLYING : IDS_LOADER_STOPPING);
 			RunOperation(m_str.Format(statusId, pid), [this, pid, load, needsAdmin]() -> std::function<void()> {
 				if (needsAdmin) {
-					// The elevated loader reports its own errors.
+					// Elevated child reports its own errors.
 					const auto process = Utils::Win32::RunProgram({
 						.args = std::format(L"--disable-runas -a {} {}", xivres::util::unicode::convert<std::wstring>(LoaderActionToString(load ? LoaderAction::Load : LoaderAction::Unload)), pid),
 						.elevateMode = Utils::Win32::RunProgramParams::Force,
@@ -1753,25 +1762,23 @@ namespace {
 		}
 
 		void ApplyOnce() {
-			// Recheck immediately: the game may have closed since the last timer tick.
+			// Refresh immediately in case the game exited since the last timer tick.
 			RefreshProcesses();
 			RefreshProcessView();
 			UpdateControls();
 			if (!IsWindowEnabled(GetDlgItem(m_hwnd, IDC_LOADER_APPLY_ONCE)))
 				return;
 			if (SelectedProcess())
-				LoadOrUnload(true);
+				LoadOrUnload(LoadOperation::Load);
 			else
 				Launch(true);
 		}
 
-		// Installations added by hand
-
-		void AddUserPath(const std::filesystem::path& picked, bool folder) {
+		void AddUserPath(const std::filesystem::path& picked, PickMode mode) {
 			std::vector<std::filesystem::path> roots;
 			if (const auto root = Detector::FindRootStructurally(picked))
 				roots.emplace_back(*root);
-			else if (folder)
+			else if (mode == PickMode::Folder)
 				roots = Detector::FindRootsBelow(picked, 2);
 			if (roots.empty()) {
 				SetStatus(m_str.Format(IDS_LOADER_BROWSE_NOTFOUND, picked.wstring()));
@@ -1808,7 +1815,7 @@ namespace {
 					rows.emplace_back(std::move(row));
 				}
 				return [this, rows = std::move(rows)]() mutable {
-					// Drop saved rows that were missing and are now found.
+					// Drop previously missing saved entries that were just resolved.
 					for (const auto& row : rows) {
 						std::erase_if(m_installs, [&row](const InstallRow& r) { return r.Missing && SamePath(r.Found.RootPath, row.Found.RootPath); });
 					}
@@ -1823,18 +1830,18 @@ namespace {
 			});
 		}
 
-		void Browse(bool folder) {
+		void Browse(PickMode mode) {
 			auto startIn = std::filesystem::path();
 			if (const auto row = SelectedInstall())
 				startIn = row->Found.RootPath.parent_path();
 			std::filesystem::path picked;
 			try {
-				picked = PickPath(m_hwnd, m_str, folder, startIn);
+				picked = PickPath(m_hwnd, m_str, mode, startIn);
 			} catch (const Utils::Win32::CancelledError&) {
 				return;
 			}
 			if (!picked.empty())
-				AddUserPath(picked, folder);
+				AddUserPath(picked, mode);
 		}
 
 		void RemoveSelectedFromList() {
@@ -1869,8 +1876,6 @@ namespace {
 			}
 		}
 
-		// Menus
-
 		void ShowInstallContextMenu(size_t index, POINT pt) {
 			if (index >= m_installs.size() || m_busy)
 				return;
@@ -1899,7 +1904,7 @@ namespace {
 			const auto& process = m_processes[m_visibleProcesses[index]];
 			if (!process.IsGame)
 				return;
-			const auto canRestart = !process.Path.empty() && ReadLaunchInfo(process.Pid);
+			const auto canRestart = !process.Path.empty() && process.Is64Bit && !process.NeedsAdmin;
 			const auto hMenu = CreatePopupMenu();
 			const auto destroyMenu = xivres::util::on_dtor([hMenu] { DestroyMenu(hMenu); });
 			AppendMenuW(hMenu, MF_STRING, CmdProcFront, m_str(IDS_LOADER_MENU_PROC_FRONT));
@@ -1923,7 +1928,7 @@ namespace {
 			if (IsIconic(hWnd))
 				ShowWindow(hWnd, SW_RESTORE);
 			if (!SetForegroundWindow(hWnd) || GetForegroundWindow() != hWnd) {
-				// A synthetic ALT press lifts the foreground lock for this call.
+				// Synthetic Alt press lifts the foreground lock for this call.
 				keybd_event(VK_MENU, 0, 0, 0);
 				keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
 				SetForegroundWindow(hWnd);
@@ -1935,41 +1940,64 @@ namespace {
 			return MessageBoxW(m_hwnd, text.c_str(), GetGenericMessageBoxTitle(), MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING) == IDYES;
 		}
 
-		void TerminateSelectedProcess(bool restart) {
+		void TerminateSelectedProcess(ProcessAction action) {
 			const auto row = SelectedProcess();
 			if (!row || !row->IsGame)
 				return;
 			const auto pid = row->Pid;
 			const auto path = row->Path;
-			// Injected by us, so the new process needs the same.
+			const auto needsAdmin = row->NeedsAdmin;
+			// Preserve direct loader injection when restarting a process loaded via the loader.
 			const auto viaLoader = row->State == ProcessState::Loaded;
 			std::optional<LaunchInfo> info;
-			if (restart) {
+			if (action == ProcessAction::Restart) {
 				info = path.empty() ? std::nullopt : ReadLaunchInfo(pid);
 				if (!info)
 					return;
 			}
-			if (!ConfirmProcessAction(restart ? IDS_LOADER_PROC_CONFIRM_RESTART : IDS_LOADER_PROC_CONFIRM_TERMINATE, pid))
+			if (!ConfirmProcessAction(action == ProcessAction::Restart ? IDS_LOADER_PROC_CONFIRM_RESTART : IDS_LOADER_PROC_CONFIRM_TERMINATE, pid))
 				return;
 
-			RunOperation(m_str.Format(restart ? IDS_LOADER_STATUS_RESTARTING : IDS_LOADER_STATUS_TERMINATING, pid), [this, pid, path, viaLoader, info, restart]() -> std::function<void()> {
-				{
+			RunOperation(m_str.Format(action == ProcessAction::Restart ? IDS_LOADER_STATUS_RESTARTING : IDS_LOADER_STATUS_TERMINATING, pid), [this, pid, path, viaLoader, info, action, needsAdmin]() -> std::function<void()> {
+				if (needsAdmin) {
+					const auto param = std::format(L"/F /PID {}", pid);
+					SHELLEXECUTEINFOW shex{
+						.cbSize = sizeof shex,
+						.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+						.hwnd = m_hwnd,
+						.lpVerb = L"runas",
+						.lpFile = L"taskkill.exe",
+						.lpParameters = param.c_str(),
+						.nShow = SW_HIDE,
+					};
+					if (!ShellExecuteExW(&shex)) {
+						if (GetLastError() == ERROR_CANCELLED)
+							throw Utils::Win32::CancelledError();
+						throw Utils::Win32::Error("ShellExecuteExW(taskkill.exe)");
+					}
+					if (shex.hProcess) {
+						const auto hTaskkill = Utils::Win32::Handle(shex.hProcess, true);
+						hTaskkill.Wait();
+						if (DWORD exitCode = 1; !GetExitCodeProcess(hTaskkill, &exitCode) || exitCode != 0) {
+							if (const auto hTarget = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
+								CloseHandle(hTarget);
+								throw std::runtime_error(std::format("taskkill exited with code {}", exitCode));
+							}
+						}
+					}
+				} else {
 					const auto process = Utils::Win32::Process(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
 					process.Terminate(1);
 					process.Wait();
 				}
-				if (!restart)
+				if (action == ProcessAction::Terminate)
 					return [this, pid] { SetStatus(m_str.Format(IDS_LOADER_STATUS_TERMINATED, pid)); };
 
 				auto started = false;
 				if (viaLoader) {
 					started = !!Utils::Win32::RunProgram({
 						.dir = info->Dir,
-						.args = Utils::Win32::ReverseCommandLineToArgv({
-							std::wstring(L"-a"), xivres::util::unicode::convert<std::wstring>(LoaderActionToString(LoaderAction::Launcher)),
-							std::wstring(L"-l"), std::wstring(L"select"),
-							path.wstring(),
-						}) + (info->Args.empty() ? L"" : L" " + info->Args),
+						.args = LauncherRunArgs(path, info->Dir) + (info->Args.empty() ? L"" : L" " + info->Args),
 						.elevateMode = Utils::Win32::RunProgramParams::NoElevationIfDenied,
 					});
 				} else {
@@ -1993,7 +2021,7 @@ namespace {
 					{CmdLanguageKorean, XivAlexander::Language::Korean, IDS_LOADER_MENU_LANGUAGE_KOREAN},
 					{CmdLanguageJapanese, XivAlexander::Language::Japanese, IDS_LOADER_MENU_LANGUAGE_JAPANESE},
 				})
-				AppendMenuW(hLanguage, MF_STRING | (m_settings.UiLanguage && language == value ? MF_CHECKED : 0) | (!m_settings.UiLanguage && value == XivAlexander::Language::SystemDefault ? MF_CHECKED : 0), command, m_str(id));
+				AppendMenuW(hLanguage, MF_STRING | (language == value ? MF_CHECKED : 0), command, m_str(id));
 			AppendMenuW(hMenu, MF_POPUP, reinterpret_cast<UINT_PTR>(hLanguage), m_str(IDS_SETTINGS_UI_LANGUAGE));
 
 			const auto hTheme = CreatePopupMenu();
@@ -2059,8 +2087,6 @@ namespace {
 			else
 				m_settings.UiLanguage = language;
 			SaveSettings();
-			if (m_busy)
-				return;
 			m_outcome = Outcome::Restart;
 			DestroyWindow(m_hwnd);
 		}
@@ -2078,20 +2104,6 @@ namespace {
 			} catch (const std::exception& e) {
 				SetStatus(m_str.Format(IDS_LOADER_STATUS_FAILED, xivres::util::unicode::convert<std::wstring>(e.what())));
 			}
-		}
-
-		void CopyToClipboard(const std::wstring& text) {
-			if (!OpenClipboard(m_hwnd))
-				return;
-			const auto closeClipboard = xivres::util::on_dtor([] { CloseClipboard(); });
-			EmptyClipboard();
-			const auto hMem = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t));
-			if (!hMem)
-				return;
-			memcpy(GlobalLock(hMem), text.c_str(), (text.size() + 1) * sizeof(wchar_t));
-			GlobalUnlock(hMem);
-			if (!SetClipboardData(CF_UNICODETEXT, hMem))
-				GlobalFree(hMem);
 		}
 
 		void OnCommand(UINT id, UINT code) {
@@ -2112,7 +2124,7 @@ namespace {
 				case IDC_LOADER_INSTALL:
 					if (!IsWindowEnabled(GetDlgItem(m_hwnd, IDC_LOADER_INSTALL)))
 						return;
-					// Updating from Basic preserves the previously chosen installation method.
+					// Preserve the active installation slot when updating from Basic mode.
 					if (!m_settings.Advanced) {
 						if (const auto row = SelectedInstall(); row && row->State.Installed()) {
 							const auto& slot = row->State.Installed()->Name;
@@ -2148,13 +2160,13 @@ namespace {
 					return;
 
 				case IDC_LOADER_BROWSE:
-					Browse(!m_settings.Advanced);
+					Browse(m_settings.Advanced ? PickMode::File : PickMode::Folder);
 					return;
 				case CmdBrowseFolder:
-					Browse(true);
+					Browse(PickMode::Folder);
 					return;
 				case CmdBrowseFile:
-					Browse(false);
+					Browse(PickMode::File);
 					return;
 
 				case IDC_LOADER_REMOVE:
@@ -2177,17 +2189,17 @@ namespace {
 					BringProcessToFront();
 					return;
 				case CmdProcTerminate:
-					TerminateSelectedProcess(false);
+					TerminateSelectedProcess(ProcessAction::Terminate);
 					return;
 				case CmdProcRestart:
-					TerminateSelectedProcess(true);
+					TerminateSelectedProcess(ProcessAction::Restart);
 					return;
 
 				case IDC_LOADER_LOAD:
-					LoadOrUnload(true);
+					LoadOrUnload(LoadOperation::Load);
 					return;
 				case IDC_LOADER_UNLOAD:
-					LoadOrUnload(false);
+					LoadOrUnload(LoadOperation::Unload);
 					return;
 
 				case IDC_LOADER_ADVANCED:
@@ -2226,7 +2238,7 @@ namespace {
 					return;
 				case CmdCopyPath:
 					if (const auto row = SelectedInstall())
-						CopyToClipboard(row->Found.RootPath.wstring());
+						Utils::Win32::CopyTextToClipboard(m_hwnd, row->Found.RootPath.wstring());
 					return;
 
 				case CmdLanguageSystem:
@@ -2279,16 +2291,6 @@ namespace {
 			}
 		}
 	};
-
-	std::set<std::string> SplitItems(const std::string& list) {
-		std::set<std::string> items;
-		for (auto& item : xivres::util::split(list, std::string(","))) {
-			std::ranges::transform(item, item.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
-			if (!item.empty())
-				items.insert(item);
-		}
-		return items;
-	}
 }
 
 XivAlexander::LoaderApp::Actions::Interactive::Interactive(const Arguments& args)
@@ -2296,37 +2298,13 @@ XivAlexander::LoaderApp::Actions::Interactive::Interactive(const Arguments& args
 }
 
 int XivAlexander::LoaderApp::Actions::Interactive::Run() {
-	// Shell dialogs want a single-threaded apartment; the loader's main thread is multithreaded.
+	// Shell dialogs require an STA thread while the loader main thread is MTA.
 	auto result = 0;
 	std::exception_ptr error;
 	std::thread([this, &result, &error] {
 		const auto coUninit = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
 		try {
-			const auto paths = InstallUninstall::Paths::FromArguments(m_args);
-			if (!m_args.m_testCleanupItems.empty()) {
-				// Test hook: removes leftovers in explicitly given folders without any window; never login sessions.
-				if (m_args.m_configDir.empty() || m_args.m_programDir.empty())
-					throw std::invalid_argument("--test-cleanup needs --config-dir and --program-dir");
-				const auto names = SplitItems(m_args.m_testCleanupItems);
-				uint32_t items = 0;
-				items |= names.contains("caches") ? LeftoverCleanup::Caches : 0;
-				items |= names.contains("program") ? LeftoverCleanup::ProgramFiles : 0;
-				items |= names.contains("settings") ? LeftoverCleanup::Settings : 0;
-				items |= names.contains("user") ? LeftoverCleanup::UserContent : 0;
-				const auto cleanup = LeftoverCleanup::Perform({.ConfigDir = paths.ConfigDir, .ProgramDir = paths.ProgramDir}, items);
-				ReportError(true, std::format(L"left={} error={}", cleanup.EntriesLeft, cleanup.Error));
-				result = cleanup.EntriesLeft || !cleanup.Error.empty() ? 1 : 0;
-			} else if (m_args.m_showCleanupDialogTest) {
-				// Test hook: the cleanup dialog over the given folders; nothing is removed whatever is chosen.
-				const auto settings = LoaderSettings::Load(paths.ConfigDir);
-				result = static_cast<int>(LeftoverCleanup::ShowDialog(nullptr,
-					LangIdOf(settings.EffectiveLanguage(paths.ConfigDir)),
-					Window::IsDarkModeEnabled(settings.EffectiveThemeMode(paths.ConfigDir)),
-					{.ConfigDir = paths.ConfigDir, .ProgramDir = paths.ProgramDir, .SessionsPublisher = xivres::game_release_publisher::SquareEnix, .TestOnly = true}));
-			} else {
-				while (LoaderDialog(m_args).Run() == LoaderDialog::Outcome::Restart) {
-					// the language changed; open again in the new one
-				}
+			while (LoaderDialog(m_args).Run() == LoaderDialog::Outcome::Restart) {
 			}
 		} catch (...) {
 			error = std::current_exception();

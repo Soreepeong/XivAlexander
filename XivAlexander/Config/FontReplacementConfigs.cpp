@@ -7,10 +7,10 @@ namespace {
 	using XivAlexander::FontReplacementSubpixelMode;
 	using XivAlexander::FontReplacementVerticalSubpixelRenderer;
 
-	template<typename T>
-	void Read(const nlohmann::json& j, const char* key, T& value) {
+	template<typename TValue>
+	void Read(const nlohmann::json& j, const char* key, TValue& value) {
 		if (const auto it = j.find(key); it != j.end())
-			value = it->get<T>();
+			value = it->get<TValue>();
 	}
 
 	// The first name of each is the default, which unknown values are written and read as.
@@ -39,8 +39,8 @@ namespace {
 		{FontReplacementNamePlateMode::Live, "Live"},
 	};
 
-	template<typename T, size_t N>
-	const char* NameOf(T value, const std::pair<T, const char*> (&names)[N]) {
+	template<typename TEnum, size_t TSize>
+	const char* NameOf(TEnum value, const std::pair<TEnum, const char*> (&names)[TSize]) {
 		for (const auto& [v, name] : names) {
 			if (v == value)
 				return name;
@@ -48,11 +48,11 @@ namespace {
 		return names[0].second;
 	}
 
-	template<typename T, size_t N>
-	T ParseName(const nlohmann::json& j, const std::pair<T, const char*> (&names)[N]) {
+	template<typename TEnum, size_t TSize>
+	TEnum ParseName(const nlohmann::json& j, const std::pair<TEnum, const char*> (&names)[TSize]) {
 		const auto s = j.is_string() ? j.get<std::string>() : std::string();
 		for (const auto& [value, name] : names) {
-			if (_stricmp(s.c_str(), name) == 0)
+			if (Utils::EqualsI(s, name))
 				return value;
 		}
 		return names[0].first;
@@ -151,7 +151,7 @@ void XivAlexander::from_json(const nlohmann::json& j, FontReplacementEdgeConfig&
 	Read(j, "Max", v.Max);
 	Read(j, "Softness", v.Softness);
 
-	// Saved before it could be turned off: on if set to other than the defaults.
+	// Older configs lacked Enabled, so infer it from non-default fields.
 	if (j.contains("Enabled"))
 		Read(j, "Enabled", v.Enabled);
 	else

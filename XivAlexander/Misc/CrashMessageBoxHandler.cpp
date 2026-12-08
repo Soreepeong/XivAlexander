@@ -10,28 +10,6 @@
 #include "Utils/Win32/Resource.h"
 
 namespace {
-	void CopyTextToClipboard(HWND hWnd, const std::wstring& text) {
-		const auto bytes = (text.size() + 1) * sizeof(wchar_t);
-		const auto hMem = GlobalAlloc(GMEM_MOVEABLE, bytes);
-		if (!hMem)
-			return;
-		if (const auto p = GlobalLock(hMem)) {
-			memcpy(p, text.c_str(), bytes);
-			GlobalUnlock(hMem);
-		} else {
-			GlobalFree(hMem);
-			return;
-		}
-		if (!OpenClipboard(hWnd)) {
-			GlobalFree(hMem);
-			return;
-		}
-		EmptyClipboard();
-		if (!SetClipboardData(CF_UNICODETEXT, hMem))
-			GlobalFree(hMem);
-		CloseClipboard();
-	}
-
 	const std::wstring_view PossibleCrashMessageBoxTitle[]{
 		L"ファイナルファンタジーXIV", // Japanese
 		L"FINAL FANTASY XIV", // English, German, French, and Korean
@@ -235,12 +213,8 @@ struct XivAlexander::Misc::CrashMessageBoxHandler::Implementation {
 	_crt_signal_t m_prevSignalHandler{};
 	LPTOP_LEVEL_EXCEPTION_FILTER m_prevTopLevelExceptionHandler{};
 
-	//
-	// https://stackoverflow.com/a/28276227
-	//
-
 	static inline std::wstring DumpStackTrace(const CONTEXT& originalContext, HANDLE hThread = GetCurrentThread()) {
-		// StackWalk64 unwinds the context it is given; keep the caller's (possibly the exception's) intact.
+		// StackWalk64 mutates the context it receives, so copy it first.
 		auto context = originalContext;
 
 		union Symbol {
@@ -372,7 +346,7 @@ struct XivAlexander::Misc::CrashMessageBoxHandler::Implementation {
 		if (mod != modules.end() && mod != modules.begin() && mod->Value<DWORD64>() > address)
 			--mod;
 		if (mod == modules.end() || address < mod->Value<DWORD64>() || address >= mod->Value<DWORD64>() + mod->ModuleInfo().SizeOfImage)
-			return std::format(L"0x{:X}", address - mod->Value<DWORD64>());
+			return std::format(L"0x{:X}", address);
 		
 		const auto path = mod->PathOf();
 		const auto modName = mod->BaseName();
@@ -440,10 +414,11 @@ struct XivAlexander::Misc::CrashMessageBoxHandler::Implementation {
 						errStr << std::format(L"Param #{}: {:x}\n", i, excRec->ExceptionInformation[i]);
 					}
 				}
-				if (excInfo->ContextRecord && !IsBadReadPtr(excInfo->ContextRecord, sizeof *excInfo->ContextRecord))
+				if (excInfo->ContextRecord && !IsBadReadPtr(excInfo->ContextRecord, sizeof *excInfo->ContextRecord)) {
 					errStr << L"Registers:\n" << DumpRegisters(*excInfo->ContextRecord);
-				errStr << L"Stack trace:\n" << DumpStackTrace(*excInfo->ContextRecord);
-				stackTraceDisplayed = true;
+					errStr << L"Stack trace:\n" << DumpStackTrace(*excInfo->ContextRecord);
+					stackTraceDisplayed = true;
+				}
 			} catch (const std::exception& e) {
 				errStr << L"An error has occurred while trying to display information about the error.\n" << e.what();
 			}
@@ -464,8 +439,6 @@ struct XivAlexander::Misc::CrashMessageBoxHandler::Implementation {
 	}
 
 	void ShowMessage(const std::wstring& message, const std::wstring& title = {}) {
-		// Prevent modal dialogues from processing messages for other windows
-
 		const auto newBody = std::format(L"Thread: {}\n\n{}", Utils::Win32::TryGetThreadDescription(GetCurrentThread()), message);
 
 		if (Logger::UseStderr()) {
@@ -508,9 +481,8 @@ struct XivAlexander::Misc::CrashMessageBoxHandler::Implementation {
 				.pszFooter = config->Runtime.GetStringRes(IDS_TITLE_UNRECOVERABLEERROR_FOOTER),
 				.pfCallback = [](HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, LONG_PTR lpRefData) -> HRESULT {
 					if (msg == TDN_BUTTON_CLICKED && wParam == 1001) {
-						// The path, quoted if it has to be, to paste into a report.
 						if (const auto path = Logger::Acquire()->AskAndExportLogs(hWnd, xivres::util::unicode::convert<std::string>(*reinterpret_cast<std::wstring*>(lpRefData))))
-							CopyTextToClipboard(hWnd, Utils::Win32::ReverseCommandLineToArgv(path->wstring()));
+							Utils::Win32::CopyTextToClipboard(hWnd, Utils::Win32::ReverseCommandLineToArgv(path->wstring()));
 						return S_FALSE;
 					} else if (msg == TDN_HYPERLINK_CLICKED) {
 						const auto target = std::wstring_view(reinterpret_cast<wchar_t*>(lParam));
@@ -565,9 +537,9 @@ struct XivAlexander::Misc::CrashMessageBoxHandler::Implementation {
 	int ProcessMessageBox(HWND hWndParent, const std::wstring& body, const std::wstring& title, UINT flags) {
 		const auto actCtx = Dll::ActivationContext().With();
 
-		// Add additional information if this message box only got OK button and has a FFXIV error message title.
+		// Add stack trace and error descriptions only for plain OK crash dialogs with a known title.
 		if ((flags & (MB_YESNO | MB_YESNOCANCEL | MB_OKCANCEL | MB_RETRYCANCEL | MB_ABORTRETRYIGNORE | MB_CANCELTRYCONTINUE)) == 0
-			&& std::ranges::find(PossibleCrashMessageBoxTitle, title) != &PossibleCrashMessageBoxTitle[_countof(PossibleCrashMessageBoxTitle)]) {
+			&& std::ranges::find(PossibleCrashMessageBoxTitle, title) != std::end(PossibleCrashMessageBoxTitle)) {
 
 			const auto bodyNormalizedWhitespace = std::regex_replace(body, Whitespace, L" ");
 			for (const auto& candidate : PossibleCrashMessageBody) {
@@ -577,7 +549,7 @@ struct XivAlexander::Misc::CrashMessageBoxHandler::Implementation {
 				CONTEXT ctx{};
 				RtlCaptureContext(&ctx);
 				ShowMessage(std::format(L"{}{}\n\n{}", body, DescribeErrorCodesIn(body), DumpStackTrace(ctx)), title);
-				return IDOK;  // since the game originally requested MB_OK
+				return IDOK;
 			}
 		}
 

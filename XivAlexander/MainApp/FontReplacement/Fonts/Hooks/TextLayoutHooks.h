@@ -16,12 +16,10 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		uintptr_t m_renderCountVtbl = 0;
 		void(*m_freeFontCache)(uintptr_t) = nullptr;
 
-		// AtkTextNode offsets of its font manager cache entry (0 for none) and cache flags byte, whose UseFontCacheFlag asks for a cache.
 		static constexpr uint8_t UseFontCacheFlag = 0x40;
 		int m_fontCacheSlotOffset = 0;
 		int m_fontCacheFlagsOffset = 0;
 
-		// Before the hooks, so that it outlives them.
 		std::optional<ReplacementGlyphLookup> m_lookup;
 
 		std::optional<Host::Hook<GameGlyph*, GameFontSet*, uint32_t, GameFont*>> m_getGlyphHook;
@@ -32,30 +30,24 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		std::optional<Host::Hook<int, uintptr_t, uintptr_t>> m_textWrapLayoutHook;
 
 	public:
-		// Throws if this game version can't be worked with.
 		TextLayoutHooks(
 			ReplacementFontTable& copies, SizedFontRegistry& sized, ShapedRunCache& layout, GlyphFactory& factory, GlyphAtlasPlacer& placer, GlyphStore& store, FrameState& state,
 			LayoutContext& context);
 		TextLayoutHooks(const TextLayoutHooks&) = delete;
 		TextLayoutHooks& operator=(const TextLayoutHooks&) = delete;
 
-		// Such text nodes are measured at their unscaled size, as they are baked at a scale of their own.
+		// Nameplate nodes measure unscaled since they bake at their own scale.
 		std::function<bool(uintptr_t node)> IsNamePlateText;
 
-		// A font cache keeps the glyph pointers laid out at the node's unscaled size, which fit only that size's copy and must not outlive the
-		// replacement, so while replacing, nodes get no cache and are laid out at each draw.
+		// Frees unscaled node font caches while replacement is active and rebuilds them when disabled.
 		void UpdateFontCaches();
 
 	private:
 		void UpdateFontCaches(uintptr_t uld, int depth);
-
 		void BuildFontCacheDetour(uintptr_t node);
-
-		// Its callers lay the text out with the font set it returns, and restore the set afterwards.
 		GameFontSet* MeasureSetUpDetour(uintptr_t node, uint8_t considerScale);
 
-		// The text may come from a script or an addon, so there is no node to tell the scale it is drawn at. As glyphs of different sizes don't
-		// scale evenly, it is wrapped to fit at every UI scale.
+		// Wraps unscaled text against the widest UI scale.
 		int TextWrapLayoutDetour(uintptr_t wrapper, uintptr_t text);
 
 		GameFont* PickFontDetour(GameFontSet* set, uint8_t useCache);

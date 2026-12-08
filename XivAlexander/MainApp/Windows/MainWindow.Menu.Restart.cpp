@@ -10,9 +10,10 @@
 #include "XivAlexander.h"
 #include "MainApp/App.h"
 #include "MainApp/Features/LoginSessions.h"
+#include "MainApp/Windows/SettingsView.h"
 
-std::filesystem::path XivAlexander::Apps::MainApp::Window::MainWindow::GameExecutablePath() {
-	return Utils::Win32::Process::Current().PathOf().parent_path() / Dll::GameExecutable64NameW;
+std::filesystem::path XivAlexander::Apps::MainApp::Window::MainWindow::GameExecutablePath() const {
+	return m_path.parent_path() / Dll::GameExecutable64NameW;
 }
 
 bool XivAlexander::Apps::MainApp::Window::MainWindow::WarnIfLaunchParametersMissing() {
@@ -115,10 +116,7 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::ClearCopiedLaunchCommandLi
 	KillTimer(m_hWnd, TimerIdClearCopiedLaunchCommandLine);
 }
 
-void XivAlexander::Apps::MainApp::Window::MainWindow::AskRestartGame(bool onlyOnModifier) {
-	if (onlyOnModifier && !((GetKeyState(VK_CONTROL) & 0x8000) || (GetKeyState(VK_SHIFT) & 0x8000))) {
-		return;
-	}
+void XivAlexander::Apps::MainApp::Window::MainWindow::AskRestartGame() {
 	if (!WarnIfLaunchParametersMissing())
 		return;
 
@@ -159,10 +157,10 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::AskRestartGame(bool onlyOn
 		.Show()
 		.Button;
 	if (choice == IdRestart || choice == IdNewInstance)
-		LaunchGame(choice == IdRestart);
+		LaunchGame(choice == IdRestart ? LaunchMode::Restart : LaunchMode::NewInstance);
 }
 
-void XivAlexander::Apps::MainApp::Window::MainWindow::LaunchGame(bool restart) {
+void XivAlexander::Apps::MainApp::Window::MainWindow::LaunchGame(LaunchMode mode) {
 	if (!WarnIfLaunchParametersMissing())
 		return;
 
@@ -186,7 +184,7 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::LaunchGame(bool restart) {
 		runParams.path = Dll::Module().PathOf().parent_path() / Dll::XivAlexLoader64NameW;
 	}
 
-	if (Utils::Win32::RunProgram(std::move(runParams)) && restart) {
+	if (Utils::Win32::RunProgram(std::move(runParams)) && mode == LaunchMode::Restart) {
 		RemoveTrayIcon();
 		Utils::Win32::Process::Current().Terminate(0);
 	}
@@ -201,108 +199,63 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_Restart(int
 		case ID_RESTART_COPYLAUNCHCOMMANDLINE:
 			CopyLaunchCommandLine();
 			return;
-
-		default:
-			if (ChooseForRestart(menuId))
-				AskRestartGame(true);
-			return;
 	}
 }
 
-bool XivAlexander::Apps::MainApp::Window::MainWindow::ChooseForRestart(UINT commandId) {
-	// Whether the launch changed, rather than what is remembered of it.
+void XivAlexander::Apps::MainApp::Window::MainWindow::ChooseForRestart(UINT commandId) {
+	const auto setLanguage = [this](xivres::game_language lang) {
+		m_gameLanguage = lang;
+		if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
+			m_config->Runtime.Launch.RememberedLanguage = lang;
+	};
+	const auto setRegion = [this](xivres::game_publisher region) {
+		m_gameRegion = region;
+		if (m_config->Runtime.Launch.RememberedRegion != xivres::game_publisher::Unspecified)
+			m_config->Runtime.Launch.RememberedRegion = region;
+	};
+
 	switch (commandId) {
 		case ID_RESTART_USEXIVALEXANDER:
 			m_bUseXivAlexander = !m_bUseXivAlexander;
-			return true;
+			break;
 
 		case ID_RESTART_USEPARAMETEROBFUSCATION:
 			m_bUseParameterObfuscation = !m_bUseParameterObfuscation;
-			return true;
+			break;
 
 		case ID_RESTART_USEELEVATION:
 			m_bUseElevation = !m_bUseElevation;
-			return true;
+			break;
 
 		case ID_RESTART_LANGUAGE_REMEMBER:
 			if (m_config->Runtime.Launch.RememberedLanguage == xivres::game_language::Unspecified)
 				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
 			else
 				m_config->Runtime.Launch.RememberedLanguage = xivres::game_language::Unspecified;
-			return false;
+			break;
 
-		case ID_RESTART_LANGUAGE_ENGLISH:
-			m_gameLanguage = xivres::game_language::English;
-			if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
-				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
-			return true;
-
-		case ID_RESTART_LANGUAGE_GERMAN:
-			m_gameLanguage = xivres::game_language::German;
-			if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
-				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
-			return true;
-
-		case ID_RESTART_LANGUAGE_FRENCH:
-			m_gameLanguage = xivres::game_language::French;
-			if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
-				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
-			return true;
-
-		case ID_RESTART_LANGUAGE_JAPANESE:
-			m_gameLanguage = xivres::game_language::Japanese;
-			if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
-				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
-			return true;
-
-		case ID_RESTART_LANGUAGE_SIMPLIFIEDCHINESE:
-			m_gameLanguage = xivres::game_language::ChineseSimplified;
-			if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
-				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
-			return true;
-
-		case ID_RESTART_LANGUAGE_KOREAN:
-			m_gameLanguage = xivres::game_language::Korean;
-			if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
-				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
-			return true;
-
-		case ID_RESTART_LANGUAGE_CHINESETRADITIONAL:
-			m_gameLanguage = xivres::game_language::TraditionalChinese;
-			if (m_config->Runtime.Launch.RememberedLanguage != xivres::game_language::Unspecified)
-				m_config->Runtime.Launch.RememberedLanguage = m_gameLanguage;
-			return true;
+		case ID_RESTART_LANGUAGE_ENGLISH: setLanguage(xivres::game_language::English); break;
+		case ID_RESTART_LANGUAGE_GERMAN: setLanguage(xivres::game_language::German); break;
+		case ID_RESTART_LANGUAGE_FRENCH: setLanguage(xivres::game_language::French); break;
+		case ID_RESTART_LANGUAGE_JAPANESE: setLanguage(xivres::game_language::Japanese); break;
+		case ID_RESTART_LANGUAGE_SIMPLIFIEDCHINESE: setLanguage(xivres::game_language::ChineseSimplified); break;
+		case ID_RESTART_LANGUAGE_KOREAN: setLanguage(xivres::game_language::Korean); break;
+		case ID_RESTART_LANGUAGE_CHINESETRADITIONAL: setLanguage(xivres::game_language::TraditionalChinese); break;
 
 		case ID_RESTART_REGION_REMEMBER:
 			if (m_config->Runtime.Launch.RememberedRegion == xivres::game_publisher::Unspecified)
 				m_config->Runtime.Launch.RememberedRegion = m_gameRegion;
 			else
 				m_config->Runtime.Launch.RememberedRegion = xivres::game_publisher::Unspecified;
-			return false;
+			break;
 
-		case ID_RESTART_REGION_JAPAN:
-			m_gameRegion = xivres::game_publisher::SquareEnixJapan;
-			if (m_config->Runtime.Launch.RememberedRegion != xivres::game_publisher::Unspecified)
-				m_config->Runtime.Launch.RememberedRegion = m_gameRegion;
-			return true;
-
-		case ID_RESTART_REGION_NORTH_AMERICA:
-			m_gameRegion = xivres::game_publisher::SquareEnixAmerica;
-			if (m_config->Runtime.Launch.RememberedRegion != xivres::game_publisher::Unspecified)
-				m_config->Runtime.Launch.RememberedRegion = m_gameRegion;
-			return true;
-
-		case ID_RESTART_REGION_EUROPE:
-			m_gameRegion = xivres::game_publisher::SquareEnixEurope;
-			if (m_config->Runtime.Launch.RememberedRegion != xivres::game_publisher::Unspecified)
-				m_config->Runtime.Launch.RememberedRegion = m_gameRegion;
-			return true;
+		case ID_RESTART_REGION_JAPAN: setRegion(xivres::game_publisher::SquareEnixJapan); break;
+		case ID_RESTART_REGION_NORTH_AMERICA: setRegion(xivres::game_publisher::SquareEnixAmerica); break;
+		case ID_RESTART_REGION_EUROPE: setRegion(xivres::game_publisher::SquareEnixEurope); break;
 	}
-	return false;
 }
 
-std::pair<bool, bool> XivAlexander::Apps::MainApp::Window::MainWindow::GetRestartChoiceState(UINT commandId) const {
-	// Whether it is chosen, and whether it can be changed.
+XivAlexander::Apps::MainApp::Window::RestartChoiceState XivAlexander::Apps::MainApp::Window::MainWindow::GetRestartChoiceState(UINT commandId) const {
 	const auto languageRegionModifiable = Dll::IsLanguageRegionModifiable();
 	switch (commandId) {
 		case ID_RESTART_USEXIVALEXANDER: return {m_bUseXivAlexander, !m_launchParameters.empty()};

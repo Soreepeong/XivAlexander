@@ -37,19 +37,13 @@ Utils::Win32::Handle& Utils::Win32::Handle::operator=(const Handle& r) {
 		return *this;
 
 	const auto newHandle = r.m_bOwnership ? DuplicateHandleNullable(r.m_object) : r.m_object;
-	if (m_object)
-		CloseHandle(m_object);
+	Clear();
 	m_object = newHandle;
 	m_bOwnership = r.m_bOwnership;
 	return *this;
 }
 
 Utils::Win32::Handle::~Handle() = default;
-
-void Utils::Win32::Handle::Seek(int64_t offset, DWORD dwMoveMethod) const {
-	if (!SetFilePointerEx(m_object, { .QuadPart = offset }, nullptr, dwMoveMethod))
-		throw Error("SetFilePointerEx");
-}
 
 Utils::Win32::Handle Utils::Win32::Handle::FromCreateFile(
 	_In_ const std::filesystem::path& path,
@@ -235,6 +229,7 @@ Utils::Win32::Thread& Utils::Win32::Thread::operator=(Thread && r) noexcept {
 	if (&r == this)
 		return *this;
 
+	Clear();
 	m_object = r.m_object;
 	m_bOwnership = r.m_bOwnership;
 	r.Detach();

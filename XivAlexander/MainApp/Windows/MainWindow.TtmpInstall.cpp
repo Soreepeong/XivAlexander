@@ -26,13 +26,43 @@ namespace {
 		}
 		return name;
 	}
+	std::filesystem::path ResolveUniqueDirectory(const std::filesystem::path& parentDir, const std::wstring& baseName) {
+		auto target = parentDir / baseName;
+		for (int i = 0; exists(target); ++i)
+			target = parentDir / std::format(L"{}_{}", baseName, i);
+		return target;
+	}
+
+	std::optional<std::filesystem::path> SanitizeArchiveEntryPath(const std::string& rawName) {
+		auto name = xivres::util::unicode::convert<std::wstring>(rawName);
+		while (!name.empty() && (name[0] == L'/' || name[0] == L'\\'))
+			name.erase(0, 1);
+		if (name.empty())
+			return std::nullopt;
+
+		const std::filesystem::path rel(name);
+		if (rel.is_absolute() || rel.has_root_name() || rel.has_root_directory())
+			throw std::runtime_error("Invalid archive entry path.");
+
+		std::filesystem::path clean;
+		for (const auto& part : rel) {
+			if (part.empty() || part == L".")
+				continue;
+			if (part == L"..")
+				throw std::runtime_error("Invalid archive entry path.");
+			clean /= part;
+		}
+		if (clean.empty())
+			return std::nullopt;
+		return clean;
+	}
 }
 
-std::vector<std::filesystem::path> XivAlexander::Apps::MainApp::Window::MainWindow::ChooseFileToOpen(std::span<const COMDLG_FILTERSPEC> fileTypes, UINT nTitleResId, const std::filesystem::path& defaultPath) const {
+std::vector<std::filesystem::path> XivAlexander::Apps::MainApp::Window::MainWindow::ChooseFileToOpen(std::span<const COMDLG_FILTERSPEC> fileTypes, UINT nTitleResId) const {
 	try {
 		IFileOpenDialogPtr pDialog;
 		DWORD dwFlags;
-		// Remembers its own last folder, apart from the other file dialogs'; importing ModPacks is its only use.
+		// Uses a dedicated GUID to remember the last ModPack import folder separately.
 		static constexpr GUID ClientGuid{0x78a319c5, 0xcb8c, 0x471b, {0x9e, 0xb5, 0x6c, 0xac, 0x65, 0xdb, 0x33, 0x3b}};
 		Utils::Win32::Error::ThrowIfFailed(pDialog.CreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER));
 		Utils::Win32::Error::ThrowIfFailed(pDialog->SetClientGuid(ClientGuid));
@@ -41,11 +71,6 @@ std::vector<std::filesystem::path> XivAlexander::Apps::MainApp::Window::MainWind
 		Utils::Win32::Error::ThrowIfFailed(pDialog->SetTitle(m_config->Runtime.GetStringRes(nTitleResId)));
 		Utils::Win32::Error::ThrowIfFailed(pDialog->GetOptions(&dwFlags));
 		Utils::Win32::Error::ThrowIfFailed(pDialog->SetOptions(dwFlags | FOS_FORCEFILESYSTEM | FOS_ALLOWMULTISELECT | FOS_NOCHANGEDIR));
-		if (!defaultPath.empty()) {
-			IShellItemPtr defaultDir;
-			if (!FAILED(SHCreateItemFromParsingName(defaultPath.c_str(), nullptr, defaultDir.GetIID(), reinterpret_cast<void**>(&defaultDir))))
-				Utils::Win32::Error::ThrowIfFailed(pDialog->SetDefaultFolder(defaultDir));
-		}
 		Utils::Win32::Error::ThrowIfFailed(pDialog->Show(m_hWnd), true);
 
 		IShellItemArrayPtr items;
@@ -62,7 +87,7 @@ std::vector<std::filesystem::path> XivAlexander::Apps::MainApp::Window::MainWind
 			PWSTR pszFileName;
 			Utils::Win32::Error::ThrowIfFailed(item->GetDisplayName(SIGDN_FILESYSPATH, &pszFileName));
 			if (!pszFileName)
-				throw std::runtime_error("DEBUG: The selected file does not have a filesystem path.");
+				throw std::runtime_error("The selected file does not have a filesystem path.");
 			result.emplace_back(pszFileName);
 			CoTaskMemFree(pszFileName);
 		}
@@ -73,7 +98,7 @@ std::vector<std::filesystem::path> XivAlexander::Apps::MainApp::Window::MainWind
 	}
 }
 
-std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTTMP(const std::filesystem::path& path, ProgressPopupWindow& progressWindow) {
+std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTtmp(const std::filesystem::path& path, ProgressPopupWindow& progressWindow) {
 	const auto targetDirectory = ResolvePrimaryDirectory(ToggledPath::EnabledOf(m_config->Runtime.Modding.Ttmp.SearchDirectories.Value()), L"TexToolsMods");
 	if (path.empty())
 		return "";
@@ -87,7 +112,9 @@ std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTTMP(const s
 		try {
 			remove_all(temporaryTtmpDirectory);
 		} catch (const std::exception& e) {
-			Dll::MessageBoxF(m_hWnd, MB_OK | MB_ICONWARNING, m_config->Runtime.FormatStringRes(IDS_ERROR_REMOVETEMPORARYDIRECTORY, temporaryTtmpDirectory.wstring(), e.what()));
+			RunOnUiThread([this, dir = temporaryTtmpDirectory.wstring(), err = std::string(e.what())] {
+				Dll::MessageBoxF(m_hWnd, MB_OK | MB_ICONWARNING, m_config->Runtime.FormatStringRes(IDS_ERROR_REMOVETEMPORARYDIRECTORY, dir, err));
+			}, false);
 		}
 		});
 	temporaryTtmpDirectory = targetDirectory / std::format(L"TEMP_{}", GetTickCount64());
@@ -101,22 +128,21 @@ std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTTMP(const s
 
 		if (header[0] == 'P' && header[1] == 'K') {
 			// libzip takes file names in UTF-8.
-			const auto pArc = new libzippp::ZipArchive(xivres::util::unicode::convert<std::string>(path.wstring()));
-			pArc->open();
-			const auto freeArc = xivres::util::on_dtor([pArc] {
-				pArc->close();
-				delete pArc;
-				});
+			libzippp::ZipArchive arc(xivres::util::unicode::convert<std::string>(path.wstring()));
+			if (!arc.open())
+				throw std::runtime_error("Failed to open archive.");
+			const auto closeArc = xivres::util::on_dtor([&arc] { arc.close(); });
 
 			bool mplFound = false, mpdFound = false;
-			for (const auto& entry : pArc->getEntries()) {
-				auto name = xivres::util::unicode::convert<std::wstring>(entry.getName());
-				while (!name.empty() && (name[0] == L'/' || name[0] == L'\\'))
-					name = name.substr(1);
-				if (name.empty())
+			for (const auto& entry : arc.getEntries()) {
+				if (entry.isDirectory())
+					continue;
+				const auto rel = SanitizeArchiveEntryPath(entry.getName());
+				if (!rel)
 					continue;
 
-				CharLowerW(&name[0]);
+				auto name = rel->wstring();
+				CharLowerW(name.data());
 				mplFound |= name == L"ttmpl.mpl";
 				mpdFound |= name == L"ttmpd.mpd";
 			}
@@ -124,17 +150,21 @@ std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTTMP(const s
 			if (!mplFound || !mpdFound)
 				throw std::runtime_error(xivres::util::unicode::convert<std::string>(m_config->Runtime.GetStringRes(IDS_ERROR_ARCHIVE_MISSING_TTMP)));
 
-			for (const auto& entry : pArc->getEntries()) {
+			for (const auto& entry : arc.getEntries()) {
 				if (progressWindow.GetCancelEvent().Wait(0) == WAIT_OBJECT_0)
 					return "";
-
-				auto name = xivres::util::unicode::convert<std::wstring>(entry.getName());
-				while (!name.empty() && (name[0] == L'/' || name[0] == L'\\'))
-					name = name.substr(1);
-				if (name.empty())
+				if (entry.isDirectory())
 					continue;
 
-				std::ofstream o(temporaryTtmpDirectory / entry.getName(), std::ios::binary | std::ios::out);
+				const auto rel = SanitizeArchiveEntryPath(entry.getName());
+				if (!rel)
+					continue;
+
+				const auto outPath = temporaryTtmpDirectory / *rel;
+				create_directories(outPath.parent_path());
+				std::ofstream o(outPath, std::ios::binary | std::ios::out);
+				if (!o)
+					throw std::runtime_error("Failed to create extracted archive file.");
 				entry.readContent(o);
 			}
 
@@ -143,12 +173,7 @@ std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTTMP(const s
 				if (!ttmpl.ModPackPages.empty())
 					offerConfiguration = true;
 
-				const auto name = CreateTtmpDirectoryName(ttmpl.Name, path.parent_path().filename());
-				targetTtmpDirectory = targetDirectory / name;
-				if (exists(targetTtmpDirectory)) {
-					for (int i = 0; exists(targetTtmpDirectory); i++)
-						targetTtmpDirectory = targetDirectory / std::format(L"{}_{}", name, i);
-				}
+				targetTtmpDirectory = ResolveUniqueDirectory(targetDirectory, CreateTtmpDirectoryName(ttmpl.Name, path.parent_path().filename()));
 			}
 
 		} else {
@@ -160,12 +185,7 @@ std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTTMP(const s
 				offerConfiguration = true;
 			const auto possibleChoicesPath = path.parent_path() / "choices.json";
 
-			const auto name = CreateTtmpDirectoryName(ttmpl.Name, path.parent_path().filename());
-			targetTtmpDirectory = targetDirectory / name;
-			if (exists(targetTtmpDirectory)) {
-				for (int i = 0; exists(targetTtmpDirectory); i++)
-					targetTtmpDirectory = targetDirectory / std::format(L"{}_{}", name, i);
-			}
+			targetTtmpDirectory = ResolveUniqueDirectory(targetDirectory, CreateTtmpDirectoryName(ttmpl.Name, path.parent_path().filename()));
 
 			if (!CopyFileW(path.c_str(), (temporaryTtmpDirectory / "TTMPL.mpl").c_str(), TRUE))
 				throw Utils::Win32::Error("CopyFileW");
@@ -179,7 +199,7 @@ std::string XivAlexander::Apps::MainApp::Window::MainWindow::InstallTTMP(const s
 	std::filesystem::rename(temporaryTtmpDirectory, targetTtmpDirectory);
 
 	if (auto& sqpacks = m_app.GetResourceOverrider().GetVirtualSqPacks())
-		sqpacks->AddNewTtmp(targetTtmpDirectory / "TTMPL.mpl", true, progressWindow);
+		sqpacks->AddNewTtmp(targetTtmpDirectory / "TTMPL.mpl", true);
 
 	return offerConfiguration ? xivres::util::unicode::convert<std::string>(m_config->Runtime.GetStringRes(IDS_NOTIFY_TTMP_HAS_CONFIGURATION)) : "";
 }
@@ -199,7 +219,7 @@ std::pair<std::filesystem::path, std::string> XivAlexander::Apps::MainApp::Windo
 	char buf[2];
 	file.Read(0, buf, 2);
 	if (buf[0] == 'P' && buf[1] == 'K') {
-		const auto msg = InstallTTMP(path, progressWindow);
+		const auto msg = InstallTtmp(path, progressWindow);
 		return std::make_pair(path, msg.empty() ? xivres::util::unicode::convert<std::string>(m_config->Runtime.GetStringRes(IDS_RESULT_TTMP_INSTALLED)) : msg);
 	}
 	const auto fileSize = file.GetFileSize();
@@ -207,7 +227,7 @@ std::pair<std::filesystem::path, std::string> XivAlexander::Apps::MainApp::Windo
 		throw std::runtime_error(m_config->Runtime.FormatStringResUtf8(IDS_ERROR_FILE_TOO_BIG));
 
 	if (const auto ttmpl = xivres::textools::mod_pack_json::from_stream(xivres::file_stream(path)); !ttmpl.SimpleModsList.empty() || !ttmpl.ModPackPages.empty()) {
-		const auto msg = InstallTTMP(path, progressWindow);
+		const auto msg = InstallTtmp(path, progressWindow);
 		return std::make_pair(path, msg.empty() ? xivres::util::unicode::convert<std::string>(m_config->Runtime.GetStringRes(IDS_RESULT_TTMP_INSTALLED)) : msg);
 	}
 
@@ -222,7 +242,7 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::InstallMultipleFiles(const
 	std::vector<std::pair<std::filesystem::path, std::string>> ignored;
 	{
 		ProgressPopupWindow progressWindow(m_hWnd);
-		progressWindow.UpdateMessage(xivres::util::unicode::convert<std::string>(m_config->Runtime.GetStringRes(IDS_TITLE_IMPORTING)));
+		progressWindow.UpdateMessage(m_config->Runtime.GetStringRes(IDS_TITLE_IMPORTING));
 		progressWindow.UpdateProgress(0, 0);
 		const auto showAfter = GetTickCount64() + 500;
 
@@ -288,6 +308,5 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::InstallMultipleFiles(const
 	if (!report.empty())
 		Dll::MessageBoxF(m_hWnd, MB_OK, xivres::util::unicode::convert<std::wstring>(report));
 	else
-		Dll::MessageBoxF(m_hWnd, MB_OK, m_config->Runtime.GetStringRes(IDS_APP_NAME), L"{}\n\n{}", m_config->Runtime.GetStringRes(IDS_ERROR_UNSUPPORTED_FILE_TYPE), xivres::util::unicode::convert<std::wstring>(report));
-
+		Dll::MessageBoxF(m_hWnd, MB_OK, m_config->Runtime.GetStringRes(IDS_ERROR_UNSUPPORTED_FILE_TYPE));
 }

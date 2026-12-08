@@ -40,7 +40,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					const auto replacement = Rewriter.Rewrite(path, description);
 					const auto found = hook.bridge(manager, replacement.empty() ? path : replacement.c_str(), outOffset, outDatIndex);
 
-					if (const auto original = std::string(path); LogFilter.ShouldLog(original, !description.empty(), reinterpret_cast<size_t>(fn), original)) {
+					if (const auto original = std::string(path); LogFilter.ShouldLog(original, !description.empty(), reinterpret_cast<size_t>(fn))) {
 						const auto& shown = description.empty() ? original : description;
 						if (found) {
 							const auto source = Rewriter.DescribeSource(replacement.empty() ? original : replacement);

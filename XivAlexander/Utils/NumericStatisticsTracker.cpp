@@ -95,10 +95,8 @@ int64_t Utils::NumericStatisticsTracker::Median(int64_t sinceUs) const {
 	std::ranges::sort(sorted);
 
 	if (sorted.size() % 2 == 0) {
-		// even
 		return (sorted[sorted.size() / 2] + sorted[sorted.size() / 2 - 1]) / 2;
 	} else {
-		// odd
 		return sorted[sorted.size() / 2];
 	}
 }
@@ -146,10 +144,13 @@ size_t Utils::NumericStatisticsTracker::Count(int64_t sinceUs) const {
 }
 
 int64_t Utils::NumericStatisticsTracker::NextBlankInUs() const {
-	const auto s = RemoveExpired();
+	const auto now = QpcUs();
+	const auto s = RemoveExpired(now);
 	if (s.size() < m_trackCount)
 		return 0;
-	return s.front().Value - Entry(0, 0).Value;
+	if (s.front().ExpiryUs == INT64_MAX)
+		return INT64_MAX;
+	return std::max<int64_t>(0, s.front().ExpiryUs - now);
 }
 
 double Utils::NumericStatisticsTracker::CountFractional(int64_t sinceUs) const {

@@ -11,10 +11,10 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// AtkModule embeds the font manager AtkStage points to, and AtkServer keeps a shader pair per pass.
 	struct ServerOffsets {
 		int ModuleFontManager;
 		int ModuleServer;
+		int ShaderCount;
 		int PixelShaderFiles;
 		int PixelShaders;
 	};
@@ -88,7 +88,7 @@ namespace {
 		state[3] += d;
 	}
 
-	// DXBC's checksum is MD5's rounds over the container after it, but with the bit count in front of the last block's data and (bits >> 2) | 1 at its end.
+	// DXBC container checksum.
 	std::array<uint8_t, 16> ComputeChecksum(std::span<const uint8_t> dxbc) {
 		const auto data = dxbc.subspan(20);
 		const auto bits = static_cast<uint32_t>(data.size() * 8);
@@ -128,7 +128,6 @@ namespace {
 			if (at + 8 > dxbc.size())
 				break;
 			const auto fourCc = ReadU32(dxbc.data() + at);
-			// "SHEX" or "SHDR".
 			if (fourCc == 0x58454853 || fourCc == 0x52444853)
 				return dxbc.subspan(at + 8, (std::min<size_t>)(ReadU32(dxbc.data() + at + 4), dxbc.size() - at - 8));
 		}
@@ -153,7 +152,7 @@ void FontReplacement::PixelShaderSwap::Resolve() {
 	GameUi::ResolveResourceHandles();
 	const auto functions = ResolveGameCode(Game::Resolved::Fonts::EdgeShader);
 	const auto tables = ResolveGameCode(Game::Resolved::Fonts::ShaderTables);
-	s_offsets = ServerOffsets{functions.ModuleFontManager, functions.ModuleServer, tables.PixelShaderFiles, tables.PixelShaders};
+	s_offsets = ServerOffsets{functions.ModuleFontManager, functions.ModuleServer, tables.ShaderCount, tables.PixelShaderFiles, tables.PixelShaders};
 }
 
 uintptr_t FontReplacement::PixelShaderSwap::GetServer() {
@@ -163,12 +162,22 @@ uintptr_t FontReplacement::PixelShaderSwap::GetServer() {
 	return fontManager ? *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(fontManager) - s_offsets->ModuleFontManager + s_offsets->ModuleServer) : 0;
 }
 
+int FontReplacement::PixelShaderSwap::FindPass(uintptr_t server, const char* file) {
+	if (!server || !s_offsets)
+		return -1;
+	for (int i = 0; i < s_offsets->ShaderCount; i++) {
+		if (const auto res = GetShaderResource(server, i); res && Utils::EndsWithI(GameUi::GetFileName(res), file))
+			return i;
+	}
+	return -1;
+}
+
 uintptr_t FontReplacement::PixelShaderSwap::GetShaderObject(uintptr_t server, int pass) {
-	return server ? *reinterpret_cast<const uintptr_t*>(server + s_offsets->PixelShaders + static_cast<size_t>(pass) * 8) : 0;
+	return server && pass >= 0 ? *reinterpret_cast<const uintptr_t*>(server + s_offsets->PixelShaders + static_cast<size_t>(pass) * 8) : 0;
 }
 
 uintptr_t FontReplacement::PixelShaderSwap::GetShaderResource(uintptr_t server, int pass) {
-	return server ? *reinterpret_cast<const uintptr_t*>(server + s_offsets->PixelShaderFiles + static_cast<size_t>(pass) * 8) : 0;
+	return server && pass >= 0 ? *reinterpret_cast<const uintptr_t*>(server + s_offsets->PixelShaderFiles + static_cast<size_t>(pass) * 8) : 0;
 }
 
 ID3D11PixelShaderPtr FontReplacement::PixelShaderSwap::CreateShader(ID3D11PixelShader* game, std::span<const uint8_t> code) {

@@ -30,7 +30,7 @@ namespace {
 	constexpr int32_t GameKorean = static_cast<int32_t>(GameLanguageValue::Korean) - 1;
 	constexpr int32_t GameTraditionalChinese = static_cast<int32_t>(GameLanguageValue::TraditionalChinese) - 1;
 
-	// The language the sheets load in, as the text merge takes it; unspecified if unknown.
+	// Language the sheets load in, or Unspecified if unknown.
 	GameLanguageValue GameLanguage() {
 		static const auto language = [] {
 			try {
@@ -72,13 +72,19 @@ namespace {
 		return s;
 	}
 
-	// The language a noun macro handler runs for when it differs from the game's, for its Localize call; reset by nested handlers.
-	thread_local int32_t t_macroLanguage = NoOverride;
-	// Set while Localize::ProcessNoun runs for a shadow, for its language call.
-	thread_local int32_t t_nounLanguage = NoOverride;
-	thread_local int32_t t_returnedLanguage = 0;
+	enum class BranchTarget {
+		Original,
+		First,
+		Second,
+	};
 
-	// A Localize with handler maps of its own, for one language; the game's handlers are only made for and kept by it.
+	// Language a noun macro handler runs for when it differs from the game's. Reset by nested handlers.
+	thread_local int32_t s_macroLanguage = NoOverride;
+	// Set while Localize::ProcessNoun runs for a shadow, for its language call.
+	thread_local int32_t s_nounLanguage = NoOverride;
+	thread_local int32_t s_returnedLanguage = 0;
+
+	// Per-language Localize copy with its own handler maps.
 	struct ShadowLocalize {
 		std::unique_ptr<uint64_t[]> Object;
 		std::unique_ptr<uint64_t[]> Head;
@@ -141,9 +147,9 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 		Display = NoOverride;
 		RestoreKoreanFlag();
 		if (Functions.TalkLines)
-			ApplyBranch(*Functions.TalkLines, std::nullopt, "dialogue box lines");
+			ApplyBranch(*Functions.TalkLines, BranchTarget::Original, "dialogue box lines");
 		if (Functions.SubtitleScale)
-			ApplyBranch(*Functions.SubtitleScale, std::nullopt, "subtitle scale");
+			ApplyBranch(*Functions.SubtitleScale, BranchTarget::Original, "subtitle scale");
 	}
 
 	void SetUpNouns(const Game::Resolved::DisplayLanguageNouns& nouns) {
@@ -154,10 +160,10 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 		}
 
 		Cleanup += NounLanguage->SetHook([this](void* excelModuleInterface) -> const int32_t* {
-			if (t_nounLanguage == NoOverride)
+			if (s_nounLanguage == NoOverride)
 				return NounLanguage->bridge(excelModuleInterface);
-			t_returnedLanguage = t_nounLanguage;
-			return &t_returnedLanguage;
+			s_returnedLanguage = s_nounLanguage;
+			return &s_returnedLanguage;
 		});
 		for (size_t i = 0; i < MacroHandlers.size(); i++) {
 			Cleanup += MacroLocalizeCalls[i]->SetHook([this, i](void* localize, void* sheetName, void* output) {
@@ -177,8 +183,8 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 			const auto display = Display.load();
 			if (display == NoOverride)
 				return WrapLanguage->bridge(excelModuleInterface);
-			t_returnedLanguage = display;
-			return &t_returnedLanguage;
+			s_returnedLanguage = display;
+			return &s_returnedLanguage;
 		});
 		Cleanup += Wrap->SetHook([this](void* wrapper, void* text, void* lines, void* style, uint8_t paging) {
 			WrapDetour(wrapper);
@@ -196,11 +202,11 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 		auto& shadow = Shadows()[{localize, language}];
 		if (!shadow.Object) {
 			auto head = std::make_unique<uint64_t[]>((nouns.NodeSize + 7) / 8);
-			head[0] = head[1] = head[2] = reinterpret_cast<uint64_t>(head.get());  // left, parent, right: empty
+			head[0] = head[1] = head[2] = reinterpret_cast<uint64_t>(head.get());  // Empty sentinel links (left, parent, right).
 			reinterpret_cast<uint8_t*>(head.get())[nouns.NodeIsNil - 1] = 1;  // black
 			reinterpret_cast<uint8_t*>(head.get())[nouns.NodeIsNil] = 1;
 
-			// The members before the map are the game's: the interface, and the sheets it loads.
+			// Copy the game's interface and loaded sheet members before the map.
 			auto object = std::make_unique<uint64_t[]>((nouns.Map + 2 * sizeof(void*) + 7) / 8);
 			const auto bytes = reinterpret_cast<uint8_t*>(object.get());
 			memcpy(bytes, localize, nouns.Map);
@@ -212,7 +218,7 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 		return shadow.Object.get();
 	}
 
-	// A macro in the display language takes Localize, as one in the game's language does, rather than the plain cell; any other keeps what it does.
+	// Route display-language macros through Localize like game-language macros.
 	int32_t MacroHandlerDetour(size_t index, void* textModule, const uint8_t* macro, int32_t length, void* parameters, uint8_t hasCase, int32_t language, void* output) {
 		const auto& nouns = *Functions.Nouns;
 		auto macroLanguage = NoOverride;
@@ -222,26 +228,26 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 				language = game;
 			}
 		}
-		const auto previous = std::exchange(t_macroLanguage, macroLanguage);
+		const auto previous = std::exchange(s_macroLanguage, macroLanguage);
 		const auto result = MacroHandlers[index]->bridge(textModule, macro, length, parameters, hasCase, language, output);
-		t_macroLanguage = previous;
+		s_macroLanguage = previous;
 		return result;
 	}
 
 	// The macro's parameters suit only the handler of its own language, which a shadow keeps for it.
 	bool MacroLocalizeDetour(size_t index, void* localize, void* sheetName, void* output) {
-		const auto language = std::exchange(t_macroLanguage, NoOverride);
+		const auto language = std::exchange(s_macroLanguage, NoOverride);
 		if (language == NoOverride)
 			return MacroLocalizeCalls[index]->bridge(localize, sheetName, output);
 
 		const auto shadow = ShadowOf(localize, language);
-		const auto previous = std::exchange(t_nounLanguage, language);
+		const auto previous = std::exchange(s_nounLanguage, language);
 		const auto result = MacroLocalizeCalls[index]->bridge(shadow, sheetName, output);
-		t_nounLanguage = previous;
+		s_nounLanguage = previous;
 		return result;
 	}
 
-	// Only AtkModule's wrapper is set up for Korean breaks; it is the one holding what AtkModule's set-up stored.
+	// Only AtkModule's wrapper uses Korean line breaks, identified by its font pointer.
 	void WrapDetour(void* wrapper) {
 		const auto& wrap = *Functions.Wrap;
 		const auto p = static_cast<uint8_t*>(wrapper);
@@ -260,8 +266,20 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 			p[wrap.KoreanFlag] = GameLanguageOf(p, wrap.Interface, wrap.GetLanguage) == GameKorean ? 1 : 0;
 	}
 
-	void ApplyBranch(const Game::Resolved::LanguageBranchPatch& patch, std::optional<bool> first, std::string_view what) {
-		const auto wanted = !first ? patch.Original : *first ? patch.JumpToFirst : patch.JumpToSecond;
+	void ApplyBranch(const Game::Resolved::LanguageBranchPatch& patch, BranchTarget target, std::string_view what) {
+		uint16_t wanted;
+		switch (target) {
+			case BranchTarget::First:
+				wanted = patch.JumpToFirst;
+				break;
+			case BranchTarget::Second:
+				wanted = patch.JumpToSecond;
+				break;
+			case BranchTarget::Original:
+			default:
+				wanted = patch.Original;
+				break;
+		}
 		const auto current = *reinterpret_cast<const volatile uint16_t*>(patch.Instruction);
 		if (current == wanted)
 			return;
@@ -317,14 +335,17 @@ struct XivAlexander::Apps::MainApp::Features::DisplayLanguage::Implementation {
 					Logger->Format(LogCategory::GameResourceOverrider, "Display language: dialogue boxes stay at 3 lines, as the Japanese client lays furigana out 3 lines at a time");
 				lines = 0;
 			}
-			ApplyBranch(*Functions.TalkLines, lines ? std::optional(lines == 4) : std::nullopt, "dialogue box lines");
+			const auto target = lines == 4 ? BranchTarget::First : lines == 3 ? BranchTarget::Second : BranchTarget::Original;
+			ApplyBranch(*Functions.TalkLines, target, "dialogue box lines");
 		}
 
 		if (Functions.SubtitleScale) {
-			std::optional<bool> enlarged;
-			if (display != NoOverride)
-				enlarged = display == GameJapanese || display == GameChineseSimplified || display == GameChineseTraditional || display == GameTraditionalChinese;
-			ApplyBranch(*Functions.SubtitleScale, enlarged, "subtitle scale");
+			auto target = BranchTarget::Original;
+			if (display != NoOverride) {
+				const auto enlarged = display == GameJapanese || display == GameChineseSimplified || display == GameChineseTraditional || display == GameTraditionalChinese;
+				target = enlarged ? BranchTarget::First : BranchTarget::Second;
+			}
+			ApplyBranch(*Functions.SubtitleScale, target, "subtitle scale");
 		}
 	}
 };

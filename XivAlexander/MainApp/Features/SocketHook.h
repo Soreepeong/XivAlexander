@@ -40,7 +40,11 @@ namespace XivAlexander::Apps::MainApp::Features {
 
 		enum class OutgoingVerdict {
 			Pass,
-			Hold,  // the connection sends nothing more until ReleaseHeldOutgoing; what it receives is unaffected
+			Hold,  // Stops further sends until ReleaseHeldOutgoing without affecting receives.
+		};
+		enum class HeldOutgoingAction {
+			Send,
+			Drop,
 		};
 		typedef std::function<OutgoingVerdict(const xivres::network::message*)> OutgoingInspector;
 		/// Sees outgoing IPC messages after every MessageMangler kept them.
@@ -48,8 +52,8 @@ namespace XivAlexander::Apps::MainApp::Features {
 		void RemoveMessageHandlers(void* token);
 
 		[[nodiscard]] bool IsHoldingOutgoing() const;
-		/// Sends or drops the held message, then what queued up behind it; on the game's main thread, like every socket call.
-		void ReleaseHeldOutgoing(bool send);
+		/// Sends or drops the held message, then any messages queued behind it. Must run on the game main thread.
+		void ReleaseHeldOutgoing(HeldOutgoingAction action);
 		void ResolveAddresses();
 
 		[[nodiscard]] auto Socket() const { return m_socket; }

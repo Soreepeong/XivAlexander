@@ -1,7 +1,5 @@
 #pragma once
 
-#include <xivres/common.h>
-
 #include "BaseConfigRepository.h"
 
 namespace XivAlexander {
@@ -19,7 +17,7 @@ namespace XivAlexander {
 		ConfigItem<std::string> Server_IpRange{this, "Server_IpRange", std::string("0.0.0.0/0")};
 		ConfigItem<std::string> Server_PortRange{this, "Server_PortRange", std::string("54992-54994, 55006-55007, 55021-55040")};
 
-		// Invalid by default; the real IPC codes are loaded from the config file.
+		// Invalid by default until real IPC codes are loaded from the config file.
 		ConfigItem<uint16_t> S2C_ActionEffects[5]{
 			{this, "S2C_ActionEffect01", InvalidIpcType},
 			{this, "S2C_ActionEffect08", InvalidIpcType},

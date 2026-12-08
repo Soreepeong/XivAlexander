@@ -44,13 +44,13 @@ std::optional<FontReplacement::RasterGlyph> FontReplacement::PlacedCluster::Rast
 
 FontReplacement::PlacedCluster FontReplacement::PlacedCluster::MovedBy(float start, float end) const {
 	const auto pen = static_cast<float>(X0) + Origin + start;
-	const auto x0 = StdRound(pen);
+	const auto x0 = std::round(pen);
 	auto res = *this;
 	res.Key.reset();
 	res.Raster.reset();
-	res.Origin = StdRound((pen - x0) * ShapingContext::SubpixelSteps) / ShapingContext::SubpixelSteps;
+	res.Origin = std::round((pen - x0) * ShapingContext::SubpixelSteps) / ShapingContext::SubpixelSteps;
 	res.X0 = static_cast<int>(x0);
-	res.X1 = static_cast<int>(StdRound(static_cast<float>(X1) + end));
+	res.X1 = static_cast<int>(std::round(static_cast<float>(X1) + end));
 	return res;
 }
 
@@ -89,7 +89,7 @@ std::optional<std::pair<char32_t, int>> FontReplacement::ShapingContext::DecodeA
 	const auto c = Text[u];
 	if (IS_HIGH_SURROGATE(c) && u + 1 < end && IS_LOW_SURROGATE(Text[u + 1]))
 		return std::pair{static_cast<char32_t>(0x10000 + ((c - 0xD800) << 10) + (Text[u + 1] - 0xDC00)), 2};
-	if (IsSurrogate(c))
+	if (IS_HIGH_SURROGATE(c) || IS_LOW_SURROGATE(c))
 		return std::nullopt;
 	return std::pair{static_cast<char32_t>(c), 1};
 }

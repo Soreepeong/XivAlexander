@@ -12,7 +12,7 @@ namespace XivAlexander {
 		std::string FileName;
 		bool Active = true;
 
-		bool operator==(const ChoicesProfile& r) const;
+		bool operator==(const ChoicesProfile&) const = default;
 	};
 
 	void to_json(nlohmann::json&, const ChoicesProfile&);

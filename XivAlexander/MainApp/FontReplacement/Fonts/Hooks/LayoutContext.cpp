@@ -11,7 +11,7 @@ FontReplacement::LayoutContext::LayoutContext() {
 	const auto functions = ResolveGameCode(Game::Resolved::Fonts::Replacer);
 	const auto measure = ResolveGameCode(Game::Resolved::Fonts::Measure);
 
-	// Optional: without them, italics are the game's shear.
+	// Without these optional offsets, italics fall back to the game's shear.
 	m_stateFlags = functions.StateFlags.value_or(-1);
 	m_setFlags = set.DrawFlags.value_or(-1);
 	m_nodeTextFlags = measure.NodeTextFlags;
@@ -31,7 +31,6 @@ FontReplacement::LayoutContext::Call FontReplacement::LayoutContext::EnterCharac
 }
 
 void FontReplacement::LayoutContext::LeaveCharacter(const Call& outer) {
-	// The italic macro reads the bit when italics end (the glyph after moves by the font's italic correction).
 	if (m_call.ItalicCleared)
 		SetStateItalic(m_call.State, true);
 	m_call = outer;

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <map>
 #include <xivres/common.h>
 
 #include "Enums.h"
@@ -76,12 +75,7 @@ namespace XivAlexander {
 			ConfigItem<bool> UseHighLatencyMitigationLogging{this, "UseHighLatencyMitigationLogging", true};
 			ConfigItem<bool> UseHighLatencyMitigationPreviewMode{this, "UseHighLatencyMitigationPreviewMode", false};
 
-			// Troubleshooting purposes. If you think it's not working, change this to zero, and see if anything's different.
-			// * If you find nothing has changed, try checking stuff in "Network > Troubleshooting".
-			// * If you still find nothing has changed, make an issue with a log from the log window.
-			// Revert before doing anything other than hitting striking dummies.
-			// If you lower this value to an unreasonable extent, expect to get called out and banned from ranking communities.
-			// SE probably doesn't care enough, but other players will.
+			// Setting this to 0 disables animation-lock clamping for troubleshooting.
 			ConfigItem<int64_t> ExpectedAnimationLockDurationUs{this, "ExpectedAnimationLockDurationUs", 75000LL};
 		} NetworkTiming{this, "NetworkTiming"};
 
@@ -131,7 +125,7 @@ namespace XivAlexander {
 			};
 			ConfigItem<bool> BackgroundLimitOnlyWithMultipleInstances{this, "BackgroundLimitOnlyWithMultipleInstances", false};
 
-			/// Whether any of the above needs the main thread timing handler; kept up to date by the repository.
+			/// Derived flag tracking whether any timing control above is active.
 			ConfigItem<bool> UseMainThreadTimingHandler{this, "UseMainThreadTimingHandler", false};
 		} FramerateControl{this, "FramerateControl"};
 
@@ -156,8 +150,7 @@ namespace XivAlexander {
 			ConfigItem<uint32_t> ClearCopiedCommandLineSeconds{this, "ClearCopiedCommandLineSeconds", 30U, [](const uint32_t& val) { return std::min<uint32_t>(val, 86400); }};
 		} Launch{this, "Launch"};
 
-		// If not set, default to files in System32 (SysWOW64) in %WINDIR% (GetSystemDirectory)
-		// If set but invalid, show errors.
+		// Empty lists fall back to the Windows system directory.
 		class ChainLoadGroup : public ConfigGroup {
 		public:
 			using ConfigGroup::ConfigGroup;
@@ -171,7 +164,7 @@ namespace XivAlexander {
 		public:
 			using ConfigGroup::ConfigGroup;
 
-			// Defaults of the lists below, kept until the user removes them; they may start with a Config path token.
+			// Initial paths seeded before user edits.
 			static std::vector<ToggledPath> DefaultGameResourceFileEntryRootDirectories() { return {{.Path = LR"(<config>\ReplacementFileEntries)"}}; }
 			static std::vector<ToggledPath> DefaultTtmpSearchDirectories() { return {{.Path = LR"(<config>\TexToolsMods)"}, {.Path = LR"(<sqpack>\TexToolsMods)"}}; }
 
@@ -191,7 +184,7 @@ namespace XivAlexander {
 				// Also the language of cutscene mouth movements, when it is one of LipSyncLanguages.
 				ConfigItem<xivres::game_language> VoiceResourceOverride{this, "VoiceResourceOverride", xivres::game_language::Unspecified};
 
-				// Languages with cutscene voices; game index = game_language - 1, for lip sync tables and voice suffixes (only the client's own surely exist).
+				// Languages that have cutscene voice assets.
 				static constexpr xivres::game_language LipSyncLanguages[]{
 					xivres::game_language::Japanese,
 					xivres::game_language::English,
@@ -282,20 +275,20 @@ namespace XivAlexander {
 		[[nodiscard]] WORD GetLangId() const;
 		[[nodiscard]] LPCWSTR GetStringRes(UINT uId) const;
 
-		template<typename... Args>
-		[[nodiscard]] std::wstring FormatStringRes(UINT uId, Args&&... args) const {
-			return std::vformat(GetStringRes(uId), std::make_wformat_args(std::forward<Args&>(args)...));
+		template<typename... TArgs>
+		[[nodiscard]] std::wstring FormatStringRes(UINT uId, TArgs&&... args) const {
+			return std::vformat(GetStringRes(uId), std::make_wformat_args(std::forward<TArgs&>(args)...));
 		}
 
-		template<typename... Args>
-		[[nodiscard]] std::string FormatStringResUtf8(UINT uId, Args&&... args) const {
-			return xivres::util::unicode::convert<std::string>(FormatStringRes(uId, std::forward<Args>(args)...));
+		template<typename... TArgs>
+		[[nodiscard]] std::string FormatStringResUtf8(UINT uId, TArgs&&... args) const {
+			return xivres::util::unicode::convert<std::string>(FormatStringRes(uId, std::forward<TArgs>(args)...));
 		}
 
 		[[nodiscard]] std::wstring GetLanguageNameLocalized(xivres::game_language gameLanguage) const;
 		[[nodiscard]] std::wstring GetRegionNameLocalized(xivres::game_publisher gameRegion) const;
 		[[nodiscard]] std::vector<xivres::game_language> GetFallbackLanguageList() const;
-		// The UI language's locale, then the user's preferred UI languages, then en-US; each once.
+		// Ordered unique UI locales: configured language, user preferred UI languages, then en-US.
 		[[nodiscard]] std::vector<std::wstring> GetUiLocalePreferences() const;
 
 		enum class VersionSensitiveFeaturesDecision {
@@ -310,22 +303,28 @@ namespace XivAlexander {
 		[[nodiscard]] bool IsVersionSensitiveFeaturesDecided() const;
 		[[nodiscard]] bool AreVersionSensitiveFeaturesAllowed(LogCategory logCategory, const std::string& featureName) const;
 		[[nodiscard]] bool IsCurrentGameVersionAllowed() const;
-		[[nodiscard]] bool AreVersionSensitiveFeaturesDisabledTemporarily() const { return m_versionSensitiveFeaturesAllowedTemporarily == 0; }
+		[[nodiscard]] bool AreVersionSensitiveFeaturesDisabledTemporarily() const { return m_versionSensitiveFeaturesAllowedTemporarily.load() == TemporaryVersionSensitivePolicy::Denied; }
 		void DecideVersionSensitiveFeatures(VersionSensitiveFeaturesDecision decision);
 
 	protected:
 		void Migrate(nlohmann::json& config) const override;
 
 	private:
-		std::atomic_int m_versionSensitiveFeaturesAllowedTemporarily = -1;
+		enum class TemporaryVersionSensitivePolicy : uint8_t {
+			Unspecified,
+			Allowed,
+			Denied,
+		};
+
+		std::atomic<TemporaryVersionSensitivePolicy> m_versionSensitiveFeaturesAllowedTemporarily = TemporaryVersionSensitivePolicy::Unspecified;
 
 		void AllowCurrentGameVersion();
 
 	public:
-		/// Interval in the framerate range with the least cooldown-end delay (see LockedCooldownDelayUs), or the shortest within 1 ms of it.
+		/// Picks the framerate interval in [fromFps, toFps] with minimal cooldown delay, preferring higher FPS within 1 ms.
 		[[nodiscard]] static uint64_t CalculateLockFramerateIntervalUs(double fromFps, double toFps, uint64_t gcdUs, uint64_t maximumRenderIntervalDeviation);
 
-		/// Shortest and longest cooldown at intervalUs: until the frame after its end, or the next one if that frame may come too early to see it.
+		/// Estimates minimum and maximum observed cooldown duration for intervalUs.
 		[[nodiscard]] static std::pair<uint64_t, uint64_t> EstimateLockedCooldownUs(uint64_t cooldownUs, uint64_t intervalUs, uint64_t maximumRenderIntervalDeviation);
 	};
 }

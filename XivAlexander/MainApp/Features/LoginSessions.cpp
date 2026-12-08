@@ -9,7 +9,6 @@
 #include "Game/CommandLine.h"
 #include "Game/SignatureDefinitions.h"
 #include "Game/Structs.h"
-#include "MainApp/App.h"
 #include "Misc/Hooks.h"
 #include "Misc/Logger.h"
 
@@ -145,7 +144,6 @@ struct XivAlexander::Apps::MainApp::Features::LoginSessions::Implementation {
 	};
 
 	LoginSessions& Owner;
-	App& App;
 	const std::shared_ptr<Config> Config;
 	const std::shared_ptr<Misc::Logger> Logger;
 
@@ -161,9 +159,8 @@ struct XivAlexander::Apps::MainApp::Features::LoginSessions::Implementation {
 	xivres::util::on_dtor::multi Cleanup;
 	xivres::util::on_dtor::multi HookCleanup;
 
-	Implementation(LoginSessions& owner, MainApp::App& app)
+	explicit Implementation(LoginSessions& owner)
 		: Owner(owner)
-		, App(app)
 		, Config(Config::Acquire())
 		, Logger(Misc::Logger::Acquire()) {
 		LoadStartupSessions();
@@ -193,7 +190,7 @@ struct XivAlexander::Apps::MainApp::Features::LoginSessions::Implementation {
 		if (LobbyLogin || LobbyErrorDialog)
 			return;
 
-		// The parts are independent, so a missing one doesn't fail the whole; why it's missing was already logged.
+		// Resolve parts independently so one missing hook does not block the other.
 		Game::Resolved::LoginSessionsFunctions functions;
 		if (Game::Resolved::LoginSessions.Resolve(functions) != Game::Signatures::ResolveError::Ok)
 			functions = {};
@@ -374,7 +371,6 @@ struct XivAlexander::Apps::MainApp::Features::LoginSessions::Implementation {
 		try {
 			args = Game::CommandLine::FromString(Dll::GetOriginalCommandLine());
 		} catch (...) {
-			// no launch session then
 		}
 
 		Session launchSession;
@@ -387,8 +383,8 @@ struct XivAlexander::Apps::MainApp::Features::LoginSessions::Implementation {
 	}
 };
 
-XivAlexander::Apps::MainApp::Features::LoginSessions::LoginSessions(App& app)
-	: m_pImpl(std::make_unique<Implementation>(*this, app)) {
+XivAlexander::Apps::MainApp::Features::LoginSessions::LoginSessions()
+	: m_pImpl(std::make_unique<Implementation>(*this)) {
 }
 
 XivAlexander::Apps::MainApp::Features::LoginSessions::~LoginSessions() {
@@ -505,7 +501,7 @@ XivAlexander::Apps::MainApp::Features::LoginSessions::RenameResult XivAlexander:
 		}
 	}
 
-	// Only the alias changes; the order and values of the rest (Arguments, Publisher, ...) stay as CmdXivLauncher wrote them.
+	// Preserve the remaining fields and key order written by CmdXivLauncher.
 	auto json = nlohmann::ordered_json::parse(std::string_view(reinterpret_cast<const char*>(cred->CredentialBlob), cred->CredentialBlobSize), nullptr, false);
 	if (json.is_discarded() || !json.is_object())
 		throw std::runtime_error("The stored login session is not valid JSON");
@@ -560,6 +556,11 @@ XivAlexander::Apps::MainApp::Features::LoginSessions::RenameResult XivAlexander:
 }
 
 XivAlexander::Apps::MainApp::Features::LoginSessions::RenameResult XivAlexander::Apps::MainApp::Features::LoginSessions::StoreLaunchSession(const std::string& newAlias) {
+	try {
+		ValidateAlias(newAlias);
+	} catch (const std::invalid_argument&) {
+		return RenameResult::InvalidAlias;
+	}
 	{
 		const auto lock = std::lock_guard(m_pImpl->Mtx);
 		if (!m_pImpl->LaunchSession || !m_pImpl->LaunchSession->Alias.empty())

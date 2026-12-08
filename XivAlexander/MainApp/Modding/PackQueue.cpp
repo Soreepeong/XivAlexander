@@ -10,18 +10,18 @@
 
 namespace XivAlexander::Apps::MainApp::Features::Modding {
 	namespace {
-		thread_local bool t_isBuilder = false;
-		thread_local const Pack* t_building = nullptr;
-		thread_local size_t t_applying = 0;
+		thread_local bool s_isBuilder = false;
+		thread_local const Pack* s_building = nullptr;
+		thread_local size_t s_applying = 0;
 	}
 
 	PackQueue::ApplyLock::ApplyLock(const PackQueue& queue)
 		: m_lock(queue.m_applyMtx) {
-		++t_applying;
+		++s_applying;
 	}
 
 	PackQueue::ApplyLock::~ApplyLock() {
-		--t_applying;
+		--s_applying;
 	}
 
 	PackQueue::PackQueue(std::filesystem::path sqpackPath)
@@ -57,8 +57,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		}
 	}
 
-	void PackQueue::Start(size_t builderCount, BuildFn build) {
+	void PackQueue::Start(size_t builderCount, BuildFn build, ApplyFn apply) {
 		m_build = std::move(build);
+		m_apply = std::move(apply);
 
 		std::vector<Pack*> queue;
 		for (auto& pack : m_packs | std::views::values)
@@ -74,7 +75,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		m_builders.reserve(builderCount);
 		for (size_t i = 0; i < builderCount; i++) {
 			m_builders.emplace_back(std::format(L"VirtualSqPacks Builder {}", i), [this] {
-				t_isBuilder = true;
+				s_isBuilder = true;
 				while (true) {
 					Pack* pack;
 					{
@@ -121,9 +122,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	const xivres::sqpack::generator::sqpack_views* PackQueue::EnsureBuilt(Pack& pack) const {
 		if (pack.State == Pack::BuildState::Built)
 			return &*pack.Views;
-		if (t_building == &pack)
+		if (s_building == &pack)
 			return pack.Views ? &*pack.Views : nullptr;
-		if (t_applying)
+		if (s_applying)
 			return nullptr;
 
 		std::unique_lock lock(m_buildMtx);
@@ -131,7 +132,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			if (const auto it = std::ranges::find(m_buildQueue, &pack); it != m_buildQueue.end())
 				m_buildQueue.erase(it);
 
-			if (t_isBuilder) {
+			if (s_isBuilder) {
 				pack.State = Pack::BuildState::Building;
 				lock.unlock();
 				RunBuild(pack);
@@ -166,30 +167,39 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	}
 
 	void PackQueue::RunBuild(Pack& pack) const {
-		const auto previous = t_building;
-		t_building = &pack;
-		const auto restore = xivres::util::on_dtor([previous] { t_building = previous; });
+		const auto previous = s_building;
+		s_building = &pack;
+		const auto restore = xivres::util::on_dtor([previous] { s_building = previous; });
 
 		const auto start = std::chrono::steady_clock::now();
+		auto built = false;
 		try {
 			m_build(pack);
+			if (pack.Views) {
+				const auto applyLock = ApplyLock(*this);
+				if (m_apply)
+					m_apply(pack);
+				{
+					const auto lock = std::lock_guard(m_buildMtx);
+					pack.State = Pack::BuildState::Built;
+				}
+				built = true;
+			}
 		} catch (const std::exception& e) {
 			m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks, "[{}] Error: {}", pack.Key, e.what());
 		}
 
-		// stall mod application
-		{
+		if (!built) {
 			const auto applyLock = std::lock_guard(m_applyMtx);
-			{
-				const auto lock = std::lock_guard(m_buildMtx);
-				pack.State = pack.Views ? Pack::BuildState::Built : Pack::BuildState::Failed;
-			}
+			const auto lock = std::lock_guard(m_buildMtx);
+			pack.Views.reset();
+			pack.State = Pack::BuildState::Failed;
 		}
-		
+
 		m_buildCv.notify_all();
 		m_logger->Format<LogLevel::Debug>(LogCategory::VirtualSqPacks,
 			"[{}] {} in {}ms",
-			pack.Key, pack.Views ? "Built" : "Failed to build",
+			pack.Key, built ? "Built" : "Failed to build",
 			std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
 	}
 }

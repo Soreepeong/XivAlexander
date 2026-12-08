@@ -12,12 +12,12 @@ std::string XivAlexander::Game::to_string(const SoundVoiceRenderInfo& value) {
 
 std::string XivAlexander::Game::to_string(const SoundVoiceFunctions& value) {
 	return std::format(
-		"init {}, submit {} @{}, flush {} @{}, set marker {} @{}, destructor {} @{}, state +0x{:X}, queued buffers +0x{:X}",
+		"init {}, submit {}, flush {}, set marker {}, destructor {}, state +0x{:X}, queued buffers +0x{:X}",
 		module_relative(value.Init),
-		module_relative(value.Submit), value.Layout.SubmitSlot,
-		module_relative(value.Flush), value.Layout.FlushSlot,
-		module_relative(value.SetMarker), value.Layout.SetMarkerSlot,
-		module_relative(value.Destructor), value.Layout.DestructorSlot,
+		module_relative(value.Submit),
+		module_relative(value.Flush),
+		module_relative(value.SetMarker),
+		module_relative(value.Destructor),
 		value.Layout.State,
 		value.Layout.QueuedBuffers);
 }

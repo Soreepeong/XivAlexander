@@ -9,7 +9,7 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// Edited files may be written in several steps, so they load a little later and a failure keeps the last loaded presets.
+	// Debounce multi-step file writes before reloading.
 	constexpr uint64_t ReloadDelayMs = 500;
 
 	constexpr uint64_t PollIntervalMs = 100;
@@ -22,15 +22,12 @@ namespace {
 				continue;
 			constexpr DWORD Filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
 			const auto handle = FindFirstChangeNotificationW(folder.c_str(), FALSE, Filter);
-
-			// The folder may be gone since the loader looked for it.
 			if (handle == INVALID_HANDLE_VALUE)
 				FontReplacement::Host::Warning("Watching {} failed: error {}", xivres::util::unicode::convert<std::string>(folder.wstring()), GetLastError());
 			watchers.emplace(folder, TWatch(handle, INVALID_HANDLE_VALUE));
 		}
 	}
 
-	// Whether the folder changed since the last call.
 	template<typename TWatch>
 	bool TakeSignal(const TWatch& watch) {
 		if (!watch || WaitForSingleObject(*watch, 0) != WAIT_OBJECT_0)
@@ -62,14 +59,14 @@ std::unique_ptr<FontReplacement::LoadedFontSet> FontReplacement::FontSourceEdito
 		m_requested = m_current;
 	}
 
-	auto taken = m_loader.Take(ask ? std::optional(m_current) : std::nullopt, !changed);
+	const auto policy = changed ? FailurePolicy::ApplyAvailable : FailurePolicy::KeepPrevious;
+	auto taken = m_loader.Take(ask ? std::optional(m_current) : std::nullopt, policy);
 	if (taken.Report) {
 		SetStatus(std::move(taken.Report->Status));
 		if (taken.Report->Watch)
 			Watch(std::move(*taken.Report->Watch));
 	}
 
-	// The fonts requested last couldn't be made, and the earlier ones stay.
 	if (taken.Error)
 		SetStatus(std::format("Applying failed ({}); keeping the last loaded", *taken.Error));
 	return std::move(taken.Fonts);

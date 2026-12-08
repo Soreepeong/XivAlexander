@@ -7,10 +7,7 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// AtkServer's shader pairs are indexed by pass.
-	constexpr int EdgePass = 5;
-
-	// The bits of FontEdgePS.hlsl's Softness (0.123456789f), compiled as immediate operands.
+	constexpr const char* EdgeFile = "FontEdgePS.shcd";
 	constexpr uint32_t SoftnessSentinel = 0x3DFCD6EA;
 }
 
@@ -38,10 +35,14 @@ void FontReplacement::EdgeShader::Ensure() {
 	if (!server)
 		return;
 	try {
+		if (m_pass < 0)
+			m_pass = PixelShaderSwap::FindPass(server, EdgeFile);
+		if (m_pass < 0)
+			return;
 		m_swap.Ensure(
-			PixelShaderSwap::GetShaderObject(server, EdgePass),
-			PixelShaderSwap::GetShaderResource(server, EdgePass),
-			"FontEdgePS.shcd",
+			PixelShaderSwap::GetShaderObject(server, m_pass),
+			PixelShaderSwap::GetShaderResource(server, m_pass),
+			EdgeFile,
 			IDR_FONTEDGEPS,
 			"FontEdgePS.cso",
 			{{SoftnessSentinel, *m_softness}});
@@ -54,6 +55,6 @@ void FontReplacement::EdgeShader::Ensure() {
 void FontReplacement::EdgeShader::SetSoftness(std::optional<float> value) {
 	if (value == m_softness)
 		return;
-	m_swap.Release(PixelShaderSwap::GetShaderObject(PixelShaderSwap::GetServer(), EdgePass));
+	m_swap.Release(PixelShaderSwap::GetShaderObject(PixelShaderSwap::GetServer(), m_pass));
 	m_softness = value;
 }

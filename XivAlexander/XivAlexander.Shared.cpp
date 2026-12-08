@@ -40,14 +40,14 @@ DWORD Dll::LaunchXivAlexLoaderWithTargetHandles(
 	const Utils::Win32::Process& waitForBeforeStarting,
 	const std::filesystem::path& loaderPath) {
 
-#ifndef XIVALEXANDER_LOADER
+#ifdef XIVALEXANDER_LOADER
+	const auto companionPath = loaderPath.empty() ? ProgramDirectory() : loaderPath;
+#else
 	const auto companionPath = loaderPath.empty() ? (
 		lstrcmpiW(Utils::Win32::Process::Current().PathOf().filename().wstring().c_str(), GameExecutableNameW) == 0
 		? XivAlexander::Config::Acquire()->Init.ResolveXivAlexInstallationPath()
 		: Module().PathOf().parent_path()
 	) : loaderPath;
-#else
-	const auto companionPath = loaderPath.empty() ? ProgramDirectory() : loaderPath;
 #endif
 
 	const auto companion = companionPath / XivAlexLoaderNameW;
@@ -85,13 +85,15 @@ DWORD Dll::LaunchXivAlexLoaderWithTargetHandles(
 }
 
 const wchar_t* Dll::GetGenericMessageBoxTitle() {
-	static std::wstring buf;
-	if (buf.empty()) {
-		buf = std::format(L"{} {}",
+	static std::mutex s_mtx;
+	static std::wstring s_buf;
+	std::lock_guard lock(s_mtx);
+	if (s_buf.empty()) {
+		s_buf = std::format(L"{} {}",
 			GetStringResFromId(IDS_APP_NAME),
 			Utils::Win32::FormatModuleVersionString(Module().PathOf()).second);
 	}
-	return buf.data();
+	return s_buf.c_str();
 }
 
 int Dll::MessageBoxF(HWND hWnd, UINT uType, const std::wstring& text) {
@@ -137,7 +139,7 @@ bool Dll::IsXivAlexanderDll(const std::filesystem::path& dllPath) {
 		&cbTranslate))
 		return false;
 
-	for (size_t i = 0; i < (cbTranslate / sizeof(struct LANGANDCODEPAGE)); i++) {
+	for (size_t i = 0; i < (cbTranslate / sizeof(LANGANDCODEPAGE)); i++) {
 		wchar_t* buf = nullptr;
 		UINT size = 0;
 		if (!VerQueryValueW(block.data(),
@@ -152,7 +154,6 @@ bool Dll::IsXivAlexanderDll(const std::filesystem::path& dllPath) {
 			currName = currName.substr(0, currName.size() - 1);
 		if (currName.empty())
 			continue;
-		// The loader DLL, or XivAlexander64.dll as copied into game folders before there were loader DLLs.
 		if (currName == L"XivAlexander Loader DLL" || currName == L"XivAlexander Main DLL")
 			return true;
 	}

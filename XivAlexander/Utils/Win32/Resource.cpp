@@ -49,7 +49,7 @@ Utils::Win32::Accelerator::Accelerator(HINSTANCE hInstance, LPCWSTR lpType, LPCW
 			break;
 	}
 
-	Attach(CreateAcceleratorTableW(&accels[0], static_cast<int>(accels.size())), Null, true, "CreateAcceleratorTable");
+	Attach(CreateAcceleratorTableW(accels.data(), static_cast<int>(accels.size())), Null, true, "CreateAcceleratorTable");
 }
 
 LPCWSTR Utils::Win32::FindStringResourceEx(HINSTANCE hInstance, UINT uId, WORD wLanguage, bool fallbackToDefault) {

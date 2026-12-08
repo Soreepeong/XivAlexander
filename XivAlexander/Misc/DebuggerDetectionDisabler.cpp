@@ -8,7 +8,7 @@ struct XivAlexander::Misc::DebuggerDetectionDisabler::Implementation {
 
 	Implementation() {
 		Utils::Win32::DebugPrint(L"DebuggerDetectionDisabler: New");
-		// Not every process imports it from kernel32 (e.g. Windows tools use API sets); there is no slot to hook then.
+		// API-set hosts may not import IsDebuggerPresent directly from kernel32.dll.
 		if (IsDebuggerPresent)
 			m_cleanup += IsDebuggerPresent.SetHook([] { return FALSE; });
 	}

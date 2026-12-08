@@ -22,20 +22,19 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		FutureReservations();
 		~FutureReservations();
 
-		/// Adds a pack's stand-ins to \p generator, and keeps them to lend out.
 		void Reserve(xivres::sqpack::generator& generator);
 
-		/// Sets what waits on a stand-in in the packs \p packKeys names, freeing stand-ins held for anything no longer among them; other packs stay.
+		/// Updates unplaced entries for \p packKeys and releases stand-ins no longer needed.
 		void SetUnplaced(const std::set<std::string>& packKeys, Streams unplaced);
 
-		/// \returns The path of the stand-in answering for \p pathSpec, lending one if it is waiting; empty if none.
+		/// \returns Stand-in path for \p pathSpec (allocating one if pending), or empty if none.
 		std::string Find(const xivres::path_spec& pathSpec) const;
 
-		/// Lends a stand-in in \p requested's pack to carry \p stream (what \p target has), as the game looks a path up only in the requested one's pack;
-		/// shared by everything sent to the same target from the same pack. \returns Its path; empty if none free is large enough.
+		/// Lends a stand-in in \p requested's pack for \p target, shared per (pack, target).
 		std::string Lend(const xivres::path_spec& requested, const xivres::path_spec& target, const std::shared_ptr<const xivres::packed_stream>& stream) const;
 
-		/// \returns How a pack is told apart here: its expansion and name, like "ffxiv/040000".
+		[[nodiscard]] bool HasStandIn(const xivres::path_spec& pathSpec, uint64_t size) const;
+
 		static std::string PackKey(const xivres::path_spec& pathSpec);
 		static std::string PackKey(const xivres::sqpack::generator& generator);
 
@@ -46,7 +45,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		std::string Install(const xivres::path_spec& pathSpec, const std::shared_ptr<const xivres::packed_stream>& stream) const;
 		void Release(const xivres::path_spec& pathSpec) const;
 
-		/// The smallest free stand-in with room for \p size bytes, if any.
 		static std::pair<uint32_t, Slot> Take(Pool& pool, uint64_t size);
 
 		const std::shared_ptr<Misc::Logger> m_logger;
@@ -56,7 +54,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		mutable std::map<xivres::path_spec, std::pair<uint32_t, Slot>, xivres::path_spec::AllHashComparator> m_held;
 		mutable Streams m_pending;
 
-		/// Stand-ins lent through Lend, by the pack lending them and the target they carry.
 		mutable std::map<std::string, std::pair<uint32_t, Slot>> m_lent;
 	};
 }

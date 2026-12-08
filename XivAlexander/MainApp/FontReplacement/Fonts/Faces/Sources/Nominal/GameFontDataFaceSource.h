@@ -10,7 +10,6 @@ namespace xivres::fontdata {
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
 	class GameFontDataFaceSource final : public BitmapFaceSource {
-		// Shared by every source and released with the last one.
 		struct Shared;
 
 		static std::mutex s_sharedMutex;

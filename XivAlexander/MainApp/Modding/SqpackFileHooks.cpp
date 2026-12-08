@@ -18,7 +18,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			LARGE_INTEGER FilePointer{};
 			std::shared_ptr<xivres::stream> Stream;
 
-			std::shared_ptr<const xivres::sqpack::generator::data_view_stream> View;
 			Utils::Win32::Handle Original;
 
 			std::shared_ptr<const xivres::sqpack::generator::data_view_stream> DataView;
@@ -100,10 +99,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 						if (auto stream = Open(lpFileName)) {
 							auto file = std::make_shared<OpenedFile>(Utils::Win32::Event::Create(), lpFileName, LARGE_INTEGER{}, std::move(stream));
 							file->DataView = std::dynamic_pointer_cast<const xivres::sqpack::generator::data_view_stream>(file->Stream);
-							if (auto view = file->DataView; view && view->original_size()) {
+							if (file->DataView && file->DataView->original_size()) {
 								try {
 									file->Original = Utils::Win32::Handle::FromCreateFile(lpFileName, GENERIC_READ, dwShareMode | FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
-									file->View = std::move(view);
 								} catch (const Utils::Win32::Error& e) {
 									Logger->Format<LogLevel::Warning>(LogCategory::GameResourceOverrider, L"CreateFileW: {}, reading everything through the view: {}",
 										file->Path.filename(), e.what());
@@ -125,7 +123,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					{
 						const auto lock = std::lock_guard(OpenedFilesMtx);
 						if (OpenedFiles.erase(handle))
-							return 0;
+							return TRUE;
 					}
 
 					return CloseHandle.bridge(handle);
@@ -141,11 +139,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					if (const auto pvpath = Find(hFile)) {
 						auto& vpath = *pvpath;
 						try {
-							Gate.OnSqpackRead();
+							const auto readGuard = Gate.BeginRead();
 							const auto fp = lpOverlapped ? ((static_cast<uint64_t>(lpOverlapped->OffsetHigh) << 32) | lpOverlapped->Offset) : vpath.FilePointer.QuadPart;
 
 							std::streamsize read = -1;
-							if (vpath.View && vpath.View->reads_original(fp, nNumberOfBytesToRead)) {
+							if (vpath.Original && vpath.DataView && vpath.DataView->reads_original(fp, nNumberOfBytesToRead)) {
 								OVERLAPPED ov{};
 								ov.Offset = static_cast<DWORD>(fp);
 								ov.OffsetHigh = static_cast<DWORD>(fp >> 32);
@@ -206,7 +204,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 						auto& vpath = *pvpath;
 						try {
-							Gate.OnSqpackRead();
+							const auto readGuard = Gate.BeginRead();
 							const auto len = vpath.Stream->size();
 
 							int64_t target;

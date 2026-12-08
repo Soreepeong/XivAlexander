@@ -38,36 +38,36 @@ namespace Dll {
 
 	int MessageBoxF(HWND hWnd, UINT uType, UINT stringResId);
 
-	template <typename ... Args>
-	int MessageBoxF(HWND hWnd, UINT uType, UINT formatStringResId, Args&& ... args) {
-		return MessageBoxF(hWnd, uType, std::vformat(GetStringResFromId(formatStringResId), std::make_wformat_args(std::forward<Args&>(args)...)).c_str());
+	template <typename ... TArgs>
+	int MessageBoxF(HWND hWnd, UINT uType, UINT formatStringResId, TArgs&& ... args) {
+		return MessageBoxF(hWnd, uType, std::vformat(GetStringResFromId(formatStringResId), std::make_wformat_args(std::forward<TArgs&>(args)...)).c_str());
 	}
 
-	template <typename ... Args>
-	int MessageBoxF(HWND hWnd, UINT uType, const wchar_t* format, Args&& ... args) {
-		return MessageBoxF(hWnd, uType, std::vformat(format, std::make_wformat_args(std::forward<Args&>(args)...)).c_str());
+	template <typename ... TArgs>
+	int MessageBoxF(HWND hWnd, UINT uType, const wchar_t* format, TArgs&& ... args) {
+		return MessageBoxF(hWnd, uType, std::vformat(format, std::make_wformat_args(std::forward<TArgs&>(args)...)).c_str());
 	}
 
-	template <typename ... Args>
-	int MessageBoxF(HWND hWnd, UINT uType, const char* format, Args&& ... args) {
-		return MessageBoxF(hWnd, uType, xivres::util::unicode::convert<std::wstring>(std::vformat(format, std::make_format_args(std::forward<Args&>(args)...))).c_str());
+	template <typename ... TArgs>
+	int MessageBoxF(HWND hWnd, UINT uType, const char* format, TArgs&& ... args) {
+		return MessageBoxF(hWnd, uType, xivres::util::unicode::convert<std::wstring>(std::vformat(format, std::make_format_args(std::forward<TArgs&>(args)...))).c_str());
 	}
 
 	std::wstring GetOriginalCommandLine();
-	// What the game read: the original with the remembered language and region applied, when XivAlexander started with it.
+	// Game-visible command line with remembered language and region applied.
 	std::wstring GetGameCommandLine();
 	[[nodiscard]] bool IsOriginalCommandLineObfuscated();
 	void ReplaceOriginalCommandLine(XivAlexander::Game::CommandLine::ArgumentList params);
-	/// False also when the game's command line couldn't be read.
+	// False when language or region cannot be overridden, or when command-line parsing failed.
 	[[nodiscard]] bool IsLanguageRegionModifiable();
-	/// Why the game's command line couldn't be read, leaving what depends on it off; empty if it could.
+	// Empty on success, otherwise explains why command-line-dependent features are disabled.
 	[[nodiscard]] const std::string& GetCommandLineError();
 
 	void SetLoadedFromEntryPoint();
 	[[nodiscard]] bool IsLoadedFromEntryPoint();
 
 #ifdef XIVALEXANDER_LOADER
-	/// XivAlexanderLoader64.exe: its folder, where the loader DLLs and XivAlexander64.dll are.
+	// Directory containing XivAlexanderLoader64.exe, loader DLLs, and XivAlexander64.dll.
 	std::filesystem::path ProgramDirectory();
 #endif
 
@@ -89,7 +89,7 @@ namespace Dll {
 		Internal_Inject_HookEntryPoint,
 		Internal_Inject_LoadXivAlexanderImmediately,
 		Internal_Inject_UnloadFromHandle,
-		Count_,  // for internal use only
+		Count_,
 	};
 
 	XIVALEXANDER_DLLEXPORT const char* LoaderActionToString(LoaderAction val);
@@ -101,14 +101,8 @@ namespace Dll {
 		const Utils::Win32::Process& waitForBeforeStarting = {},
 		const std::filesystem::path& loaderPath = {});
 
-	/// Makes the process load the loader DLL of its bitness when it reaches its entry point, which in the game then loads
-	/// XivAlexander64.dll. Returns the parameters' address in that process. XivAlexanderLoader64.exe calls
-	/// XA_PatchEntryPoint of XivAlexanderLoader64.dll for it.
+	// Injects the matching-bitness loader DLL at the target process entry point.
 	XIVALEXANDER_DLLEXPORT InjectEntryPointParameters* PatchEntryPointForInjection(HANDLE hProcess);
-
-	//
-	// Everything declared below must be able to be called from CreateRemoteProcess.
-	//
 
 	class InjectOnCreateProcessAppFlags {
 	public:
@@ -126,13 +120,12 @@ namespace Dll {
 		void* EntryPointOriginalBytes;
 		size_t EntryPointOriginalLength;
 		void* TrampolineAddress;
-		bool LoadedAsProxy;  // set by a loader DLL in the game folder on its own process
+		bool LoadedAsProxy;
 	};
 
 	extern "C" XIVALEXANDER_DLLEXPORT void InjectEntryPoint(InjectEntryPointParameters* pParam);
-	// In XivAlexanderLoader64.dll, loads XivAlexander64.dll and turns it on, or turns it off and lets go of it.
+	// Loads and enables XivAlexander64.dll, or disables and releases it from the loader DLL.
 	extern "C" XIVALEXANDER_DLLEXPORT size_t EnableXivAlexander(size_t bEnable);
-	extern "C" XIVALEXANDER_DLLEXPORT size_t ReloadConfiguration(void* lpReserved);
 	extern "C" XIVALEXANDER_DLLEXPORT size_t DisableAllApps(void* lpReserved);
 	extern "C" XIVALEXANDER_DLLEXPORT void CallFreeLibrary(void*);
 
@@ -142,9 +135,9 @@ namespace Dll {
 		VersionMismatch = 2,
 	};
 
-	XIVALEXANDER_DLLEXPORT [[nodiscard]] CheckPackageVersionResult CheckPackageVersion();
+	[[nodiscard]] XIVALEXANDER_DLLEXPORT CheckPackageVersionResult CheckPackageVersion();
 
-	// XivAlexanderLoader64.exe: parses the command line and runs the requested action.
+	// Parses command-line arguments and executes the requested XivAlexanderLoader64 action.
 	int LoaderAppMain();
 
 	struct VersionInformation {
@@ -166,7 +159,7 @@ namespace Dll {
 	const wchar_t XivAlexLoaderDll64NameW[] = L"XivAlexanderLoader64.dll";
 	const wchar_t XivAlexDll64NameW[] = L"XivAlexander64.dll";
 
-	// The 64-bit loader is the only one; it patches 32-bit processes itself.
+	// Single 64-bit loader binary handles both bitnesses.
 	const wchar_t XivAlexLoaderNameW[] = L"XivAlexanderLoader64.exe";
 
 #if INTPTR_MAX != INT64_MAX && INTPTR_MAX != INT32_MAX

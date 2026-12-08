@@ -14,7 +14,18 @@
 #include <xivres/common.h>
 
 namespace XivAlexander::Apps::MainApp::Features::Modding {
-	/// Name text ExcelMerger put in place of the game's own, with the game's own text, for keeping it out of what the game sends.
+	inline constexpr xivres::game_language AllLanguages[]{
+		xivres::game_language::Japanese,
+		xivres::game_language::English,
+		xivres::game_language::German,
+		xivres::game_language::French,
+		xivres::game_language::ChineseSimplified,
+		xivres::game_language::ChineseTraditional,
+		xivres::game_language::Korean,
+		xivres::game_language::TraditionalChinese,
+	};
+
+	/// Name text ExcelMerger replaced, kept alongside base text so outgoing chat can revert it.
 	class MergedText {
 	public:
 		struct StringHash {
@@ -23,9 +34,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		};
 
 		struct LanguageTable {
-			// Merged text that stands for one base text; text standing for several is left out.
+			// Merged text that maps uniquely to one base text.
 			std::unordered_map<std::string, std::string, StringHash, std::equal_to<>> ToBase;
-			// Merged text that is no base text of any name cell.
+			// Merged text that does not match any base-language name cell.
 			std::unordered_set<std::string, StringHash, std::equal_to<>> Merged;
 		};
 
@@ -40,11 +51,11 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 		[[nodiscard]] const LanguageTable* Find(xivres::game_language language) const;
 
-		/// What the merge of this session produced; null when it replaced nothing.
+		/// Merged text produced by this session, or null when nothing was replaced.
 		[[nodiscard]] static std::shared_ptr<const MergedText> Current();
 		static void SetCurrent(std::shared_ptr<const MergedText> value);
 
-		/// Sheet text as it reads in chat: line breaks and hyphen macros as characters, emphasis dropped; nullopt for any other macro.
+		/// Converts sheet text to plain chat text, returning nullopt if unsupported macros appear.
 		[[nodiscard]] static std::optional<std::string> ToPlainText(std::string_view sheetText);
 
 	};
@@ -65,10 +76,10 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 		MergedText& Result() { return *m_result; }
 
-		/// A cell's text in the base language; merged text equal to any of these is not told apart from the base language.
+		/// Records base-language text so matching merged text is not treated as foreign.
 		void AddBase(std::string_view text);
 
-		/// A cell the merge replaced; for text that stands for several base texts, the lower rank wins, and a tie keeps none.
+		/// Records a replaced cell. Lower rank wins conflicts, and ties become ambiguous.
 		void Add(xivres::game_language language, std::string_view merged, std::string_view base, uint8_t rank);
 
 		/// Null if nothing was replaced.
@@ -77,8 +88,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 
 	inline constexpr size_t MaxChatMessageBytes = 0x3FF;
 
-	/// The chat text the game sends with merged names in links changed to the base language's; nullopt if nothing changed.
-	/// Changes that would take the text over maxBytes are left out, each link whole.
+	/// Rewrites merged names in outgoing chat links back to the base language, or returns nullopt if unchanged.
+	/// Skips whole links that would push the message past maxBytes.
 	[[nodiscard]] std::optional<std::string> RewriteOutgoingText(std::string_view text, const MergedText& names, const MergedText::LanguageTable& table, size_t maxBytes = MaxChatMessageBytes);
 
 	enum class OutgoingMessageKind {
@@ -96,6 +107,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		std::vector<std::string> Texts;
 	};
 
-	/// Merged text left in an outgoing IPC message (the data after its IPC header): in well-formed chat links.
+	/// Finds merged text remaining in chat links within an outgoing IPC payload.
 	[[nodiscard]] OutgoingMessageFindings FindMergedText(std::span<const uint8_t> ipcData, uint16_t opcode, const MergedText::LanguageTable& table);
 }

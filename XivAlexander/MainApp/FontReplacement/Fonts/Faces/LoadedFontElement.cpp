@@ -148,7 +148,7 @@ FontReplacement::RasterGlyph FontReplacement::LoadedFontElement::Monospace(float
 		}
 	}
 
-	// Wrap adds the horizontal offset afterwards; it may nudge the ink in its cell, but not left of the pen.
+	// Clamp so Wrap's subsequent HorizontalOffset never pushes ink left of the pen.
 	const auto offset = ScalePixels(m_def.WrapModifiers.HorizontalOffset, fontPx);
 	glyph.Advance = cell;
 	glyph.Left = (std::max)(0, left + offset) - offset;

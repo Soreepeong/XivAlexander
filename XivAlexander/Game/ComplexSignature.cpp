@@ -16,16 +16,6 @@ using XivAlexander::Game::Signatures::ResolveFailure;
 using XivAlexander::Game::Signatures::ScanResult;
 
 namespace {
-	std::mutex& RegistryMutex() {
-		static std::mutex s_mtx;
-		return s_mtx;
-	}
-
-	std::vector<const ComplexSignatureBase*>& Registry() {
-		static std::vector<const ComplexSignatureBase*> s_registry;
-		return s_registry;
-	}
-
 	thread_local std::vector<const ComplexSignatureBase*> t_resolving;
 
 	class ResolvingGuard {
@@ -136,12 +126,26 @@ std::optional<ScanResult> ResolveContext::TryMatchAt(const RegexSignature& signa
 	return std::nullopt;
 }
 
-std::vector<const void*> ResolveContext::Vtable(const void* const* vtable, size_t maxSlots, std::string_view what) const {
-	RequireInSection(vtable, ".rdata", what);
+std::vector<const void*> ResolveContext::TryVtable(const void* const* vtable, size_t maxSlots) const {
+	if (!InSection(vtable, ".rdata"))
+		return {};
+	const auto rdata = Section(".rdata");
+	const auto text = Section(".text");
+	const auto rdataEnd = rdata.data() + rdata.size();
+	const auto textEnd = text.data() + text.size();
 
 	std::vector<const void*> slots;
-	for (size_t i = 0; i < maxSlots && InSection(vtable[i], ".text"); i++)
+	for (size_t i = 0; i < maxSlots && reinterpret_cast<const uint8_t*>(vtable + i + 1) <= rdataEnd; i++) {
+		if (vtable[i] < text.data() || vtable[i] >= textEnd)
+			break;
 		slots.push_back(vtable[i]);
+	}
+	return slots;
+}
+
+std::vector<const void*> ResolveContext::Vtable(const void* const* vtable, size_t maxSlots, std::string_view what) const {
+	RequireInSection(vtable, ".rdata", what);
+	auto slots = TryVtable(vtable, maxSlots);
 	if (slots.empty())
 		Fail(ResolveError::Invalid, std::format("{} at {} has no slots pointing into the code", what, xivres::util::module_relative(vtable)));
 	return slots;
@@ -152,15 +156,9 @@ void ResolveContext::Fail(ResolveError code, std::string detail) {
 }
 
 ComplexSignatureBase::ComplexSignatureBase(std::string_view name)
-	: m_name(name) {
-	std::lock_guard lock(RegistryMutex());
-	Registry().push_back(this);
-}
+	: m_name(name) {}
 
-ComplexSignatureBase::~ComplexSignatureBase() {
-	std::lock_guard lock(RegistryMutex());
-	std::erase(Registry(), this);
-}
+ComplexSignatureBase::~ComplexSignatureBase() = default;
 
 void ComplexSignatureBase::LogResolved(const Utils::Win32::LoadedModule& module, const std::string& description) const {
 	const auto logger = XivAlexander::Misc::Logger::Acquire();
@@ -176,11 +174,6 @@ void ComplexSignatureBase::LogFailed(const Utils::Win32::LoadedModule& module, c
 		logger->Format<LogLevel::Warning>(LogCategory::Signatures, "{}", status.Detail);
 	else
 		logger->Format<LogLevel::Warning>(LogCategory::Signatures, "{} (image {:p})", status.Detail, static_cast<const void*>(*module));
-}
-
-std::vector<const ComplexSignatureBase*> ComplexSignatureBase::All() {
-	std::lock_guard lock(RegistryMutex());
-	return Registry();
 }
 
 XivAlexander::Game::Signatures::ResolveStatus ComplexSignatureBase::RunResolver(const Utils::Win32::LoadedModule& module, InvokeFn invoke, void* out) const {

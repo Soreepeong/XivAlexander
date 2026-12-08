@@ -10,14 +10,13 @@
 #include "Misc/Logger.h"
 
 namespace {
-	// The indicator shows U+E01F + mode, or a blank for 0; the game font's glyph order, not code. As of 7.56h.
+	// Game font glyph offsets from U+E01F for the chat IME indicator (0 is blank).
 	constexpr uint32_t ImeModeClosed = 0;
 	constexpr uint32_t ImeModeFullwidthLatin = 3;  // Ａ
 	constexpr uint32_t ImeModeHangul = 6;  // 가
 	constexpr uint32_t ImeModeChinese = 7;  // 中
 	constexpr uint32_t ImeModeChineseLatin = 8;  // 英
 
-	// LANG_KOREAN or LANG_CHINESE for the IMEs the game does not understand; LANG_NEUTRAL otherwise.
 	WORD KoreanOrChineseKeyboardLanguage() {
 		const auto language = PRIMARYLANGID(LOWORD(reinterpret_cast<uintptr_t>(GetKeyboardLayout(0))));
 		return language == LANG_KOREAN || language == LANG_CHINESE ? language : static_cast<WORD>(LANG_NEUTRAL);
@@ -53,7 +52,7 @@ struct XivAlexander::Apps::MainApp::Features::ImeModeIndicator::Implementation {
 		Cleanup.clear();
 	}
 
-	// Japanese modes (hiragana: native, full-width) mean full-width Latin to Korean/Chinese IMEs: keep the IME's width, take only native/Latin.
+	// Preserve Korean and Chinese width flags when the game applies Japanese conversion flags.
 	BOOL ImmSetConversionStatusDetour(HIMC inputContext, DWORD conversion, DWORD sentence) {
 		if (KoreanOrChineseKeyboardLanguage() != LANG_NEUTRAL) {
 			constexpr DWORD kept = IME_CMODE_FULLSHAPE | IME_CMODE_KATAKANA;

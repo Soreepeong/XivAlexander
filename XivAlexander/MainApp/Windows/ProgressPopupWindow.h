@@ -41,5 +41,6 @@ namespace XivAlexander::Apps::MainApp::Window {
 		LRESULT WndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) override;
 
 		void ApplyLanguage(WORD languageId) override;
+		void UpdateFont();
 	};
 }

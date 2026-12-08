@@ -14,9 +14,5 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_View(int me
 		case ID_VIEW_ALWAYSONTOPGAME:
 			config.GameWindow.AlwaysOnTop.Toggle();
 			return;
-
-		case ID_VIEW_HIDEONMINIMIZE:
-			config.Ui.MainWindow.HideOnMinimize.Toggle();
-			return;
 	}
 }

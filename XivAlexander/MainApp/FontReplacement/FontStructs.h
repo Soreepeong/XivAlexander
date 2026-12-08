@@ -1,34 +1,21 @@
 #pragma once
 
-// Structures that moved over the patches (font manager, font sets, fonts) use offsets from the game's code; the rest are C++ structs.
 namespace XivAlexander::Apps::MainApp::FontReplacement {
 	struct GameFont;
 	struct GameFontSet;
 
-	// AtkFontManager, embedded in AtkModule and pointed to by AtkStage; opaque, so only used through pointers.
+	// AtkFontManager.
 	struct GameFontManager {
 		GameFontManager() = delete;
 
-		// One per font type a text node selects.
-		static int FontSetCount;
+		[[nodiscard]] static int FontSetCount();
+		[[nodiscard]] static GameFontManager* Instance();
 
-		// nullptr before the UI sets it up.
-		static GameFontManager* Instance();
-
-		// Indexed by font type.
 		[[nodiscard]] GameFontSet* FontSets() const;
-
-		// FontCount() of them, GameFont::StructSize apart.
 		[[nodiscard]] GameFont* Fonts() const;
-
 		[[nodiscard]] uint16_t FontCount() const;
-
-		// nullptr if there are none yet.
 		[[nodiscard]] GameFontSet* LoadedFontSet(int index) const;
-
 		[[nodiscard]] GameFont* Font(int index) const;
-
-		// -1 if it isn't one of them.
 		[[nodiscard]] int IndexOf(const GameFont* font) const;
 
 		static void Resolve();
@@ -36,39 +23,30 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 	void ResolveGameFontStructs();
 
-	// The fonts of one font type and the per-draw state the text analyzers keep in it; opaque, so only used through pointers.
 	struct GameFontSet {
 		GameFontSet() = delete;
 
-		static int StructSize;
+		[[nodiscard]] static int StructSize();
 
-		// The font size requested for the current run after the node's scale.
 		[[nodiscard]] float ScaledSizeY() const;
-
-		// The node's screen scale (lengths of its transform's rows).
 		float& NodeScaleX();
 		float& NodeScaleY();
-
-		// The font picked last, and the size it was picked for (PickFont reuses it while the size is unchanged).
 		GameFont*& CurrentFont();
 		float& CurrentFontSize();
 
 		static void Resolve();
 	};
 
-	// Converted from the FDT's 16-byte entry, without a left bearing: the quad starts at the pen, which advances by Width + OffsetX (+ kerning).
 	struct GameGlyph {
-		// The codepoint's UTF-8 bytes, big-endian packed (U+3013 is 0xE38093).
+		// Big-endian UTF-8 bytes (U+3013 is 0xE38093).
 		uint32_t Utf8Value;
 
-		// X (12 bits), Y (12 bits), channel (2 bits: R, G, B, A of a B8G8R8A8 texel) and texture index (6 bits).
+		// Channel 0..3 selects R, G, B, A of a B8G8R8A8 texel.
 		uint32_t Packed;
 
 		uint8_t Width;
 		uint8_t Height;
 		int8_t OffsetX;
-
-		// From the top of the line.
 		int8_t OffsetY;
 
 		[[nodiscard]] int X() const { return static_cast<int>(Packed & 0xFFF); }
@@ -82,14 +60,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 	};
 	static_assert(sizeof(GameGlyph) == 0x0C);
 
-	// Sorted by (Left, Right), as the game binary searches it.
-	struct GameKerningEntry {
-		uint32_t Left;
-		uint32_t Right;
-		int32_t Adjustment;
-	};
-	static_assert(sizeof(GameKerningEntry) == 0x0C);
-
 	// MSVC std::unordered_map layout.
 	struct GameGlyphMap {
 		struct Node {
@@ -100,62 +70,49 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		};
 
 		float MaxLoadFactor;
-
-		// The list's sentinel node.
 		Node* Head;
 		uint64_t Count;
-
-		// Pairs of (first, last) node per bucket; both are Head for an empty bucket.
 		Node** Buckets;
 		uint64_t Unknown20;
 		uint64_t Unknown28;
 		uint64_t Mask;
 		uint64_t MaxIndex;
 
-		// Doesn't insert, unlike the game's lookup.
 		[[nodiscard]] Node* Find(uint32_t key) const;
 	};
 	static_assert(sizeof(GameGlyphMap) == 0x40);
 	static_assert(sizeof(GameGlyphMap::Node) == 0x20);
 
-	// Built from an FDT by BuildFont, which releases the FDT resource handle afterwards; opaque, so only used through pointers.
 	struct GameFont {
 		GameFont() = delete;
 
-		static int StructSize;
-
-		// The text renderer keeps vertex counts and buffers for this many textures, and a font's texture arrays are this long (LoadFont's limit).
-		static int MaxTextures;
+		[[nodiscard]] static int StructSize();
+		[[nodiscard]] static int MaxTextures();
 
 		uint32_t& KerningCount();
-
-		// Also written to every vertex: FontEdgeVS and FontGlareVS take 1 / this as the texel step on both axes.
 		uint16_t& TextureWidth();
 		uint16_t& TextureHeight();
 
-		// The size the glyphs are drawn at; the renderer scales them by the requested size / this.
+		// Rendered quads scale by requested size / Size.
 		float& Size();
 		int& LineHeight();
 		int& Ascent();
 
-		// Keyed by GameGlyph::Utf8Value; the game looks up with operator[], which inserts a null entry on a miss.
 		[[nodiscard]] GameGlyphMap* GlyphMap() const;
 
-		// A font whose glyph is used instead when it is narrower (times SecondaryRatio).
+		// Used instead when its glyph times SecondaryRatio is narrower.
 		GameFont*& Secondary();
 		float& SecondaryRatio();
 		uint16_t& TextureCount();
 
-		// Whether BuildFont has run; a font that isn't built may have no glyph map, or a freed one.
 		[[nodiscard]] bool IsReady() const;
 
-		// How far the glyph after italics moves right, for the sheared overhang; does nothing if the game's code doesn't say where it is (XShift).
+		// Extra advance after italics for sheared overhang.
 		void SetItalicCorrection(int8_t value);
 
-		// MaxTextures of them; the first is of texture 0.
 		[[nodiscard]] uintptr_t GetTextureResourceHandle(int index) const;
 
-		// A Kernel::Texture* the renderer binds; glyphs refer to them by index.
+		// Kernel::Texture* bound by the renderer.
 		[[nodiscard]] uintptr_t GetTexture(int index) const;
 		void SetTexture(int index, uintptr_t texture);
 

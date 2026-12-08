@@ -82,7 +82,7 @@ std::pair<Utils::Win32::Process, Utils::Win32::Thread> Utils::Win32::ProcessBuil
 		if (err != ERROR_INSUFFICIENT_BUFFER)
 			throw Error(err, "InitializeProcThreadAttributeList.1");
 		attributeListBuf.resize(size);
-		siex.lpAttributeList = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(&attributeListBuf[0]);
+		siex.lpAttributeList = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(attributeListBuf.data());
 		if (!InitializeProcThreadAttributeList(siex.lpAttributeList, MaxLengthOfProcThreadAttributeList, 0, &size))
 			throw Error("InitializeProcThreadAttributeList.2");
 	}
@@ -91,7 +91,7 @@ std::pair<Utils::Win32::Process, Utils::Win32::Thread> Utils::Win32::ProcessBuil
 			DeleteProcThreadAttributeList(siex.lpAttributeList);
 	});
 
-	if (!handles.empty() && !UpdateProcThreadAttribute(siex.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles[0], handles.size() * sizeof handles[0], nullptr, nullptr))
+	if (!handles.empty() && !UpdateProcThreadAttribute(siex.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles.data(), handles.size() * sizeof(HANDLE), nullptr, nullptr))
 		throw Error("UpdateProcThreadAttribute(PROC_THREAD_ATTRIBUTE_HANDLE_LIST)");
 
 	if (m_parentProcess) {
@@ -509,7 +509,7 @@ std::pair<void*, void*> Utils::Win32::Process::FindImportedFunction(HMODULE hMod
 					continue;
 			} else {
 				const auto pName = mem.ReadAligned<IMAGE_IMPORT_BY_NAME>(pImportLookupTable[j]);
-				const auto remaining = pName.size() * sizeof pName[0] + reinterpret_cast<const char*>(&pName[0]) - &pName[0].Name[0];
+				const auto remaining = pName.size() * sizeof(IMAGE_IMPORT_BY_NAME) + reinterpret_cast<const char*>(pName.data()) - pName[0].Name;
 				if ((!hintOrOrdinal || pName[0].Hint != hintOrOrdinal)
 					&& (!pszFunctionName || 0 != strncmp(pszFunctionName, pName[0].Name, remaining)))
 					continue;
@@ -539,9 +539,9 @@ void* Utils::Win32::Process::FindExportedFunction(HMODULE hModule, const char* p
 			if (strncmp(pName.data(), pszFunctionName, pName.size()) != 0)
 				continue;
 		} else if (!ordinal)
-			continue;  // invalid; either one of name or ordinal shoould exist
+			continue;
 		else if (ordinal != pOrdinals[i])
-			continue;  // exported by ordinal; ordinal mismatch
+			continue;
 
 		BoundaryCheck(pOrdinals[i], 0, pExportTable->NumberOfFunctions);
 		const auto rvaAddress = pFunctions[pOrdinals[i]];
@@ -552,17 +552,17 @@ void* Utils::Win32::Process::FindExportedFunction(HMODULE hModule, const char* p
 			forwardedName.resize(strlen(forwardedName.data()));
 			const auto dot = forwardedName.find('.');
 			if (dot == std::string::npos)
-				continue;  // invalid; format is DLLNAME.FUNCTIONAME
+				continue;
 			forwardedName[dot] = '\0';
 
 			const auto* moduleName = forwardedName.data();
-			const auto* functionName = &forwardedName[dot + 1];
+			const auto* functionName = forwardedName.data() + dot + 1;
 
 			const auto hForwardedToModule = AddressOf(moduleName, ModuleNameCompareMode::FileNameWithoutExtension);
 			if (!hForwardedToModule)
-				break;  // invalid; operating system should have loaded the module already
+				break;
 			if (hForwardedToModule == hModule)
-				break;  // invalid; will result in infinite recursion
+				break;  // Self-forwarding would recurse infinitely.
 			return FindExportedFunction(hForwardedToModule, functionName, 0, require);
 		} else {
 			return reinterpret_cast<char*>(hModule) + rvaAddress;
@@ -575,7 +575,7 @@ void* Utils::Win32::Process::FindExportedFunction(HMODULE hModule, const char* p
 
 HMODULE Utils::Win32::Process::LoadModule(const std::filesystem::path& path) const {
 	auto pathBuf = path.wstring();
-	pathBuf.resize(pathBuf.size() + 1, L'\0');  // ensure null terminated
+	pathBuf.resize(pathBuf.size() + 1, L'\0');
 
 	const auto rpszDllPath = WithVirtualAlloc(nullptr, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY, std::span(pathBuf));
 	CallRemoteFunction(FindKernel32Function("LoadLibraryW"), rpszDllPath, "LoadLibraryW");
@@ -588,7 +588,7 @@ int Utils::Win32::Process::UnloadModule(HMODULE hModule) const {
 
 namespace {
 #if INTPTR_MAX == INT64_MAX
-	// The 32-bit kernel32 has one base per boot; mapping its KnownDlls32 section here reveals it (as STATUS_IMAGE_MACHINE_TYPE_MISMATCH).
+	// Mapping KnownDlls32 reveals the shared 32-bit kernel32 base via STATUS_IMAGE_MACHINE_TYPE_MISMATCH.
 	void* FindKnownDlls32Kernel32Function(const char* pszFunctionName) {
 		using NtOpenSectionFn = NTSTATUS(NTAPI*)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES);
 		using NtMapViewOfSectionFn = NTSTATUS(NTAPI*)(HANDLE, HANDLE, PVOID*, ULONG_PTR, SIZE_T, PLARGE_INTEGER, PSIZE_T, DWORD, ULONG, ULONG);
@@ -683,14 +683,10 @@ void* Utils::Win32::Process::FindKernel32Function(const char* pszFunctionName) c
 }
 
 Utils::Win32::ModuleMemoryBlocks& Utils::Win32::Process::GetModuleMemoryBlockManager(HMODULE hModule) const {
+	std::lock_guard lock(m_moduleMemoryMutex);
 	auto it = m_moduleMemory.find(hModule);
 	if (it == m_moduleMemory.end()) {
-		std::lock_guard lock(m_moduleMemoryMutex);
-
-		it = m_moduleMemory.find(hModule);
-		if (it == m_moduleMemory.end()) {
-			it = m_moduleMemory.emplace(hModule, std::make_shared<ModuleMemoryBlocks>(*this, hModule)).first;
-		}
+		it = m_moduleMemory.emplace(hModule, std::make_shared<ModuleMemoryBlocks>(*this, hModule)).first;
 	}
 	return *it->second;
 }
@@ -821,7 +817,7 @@ bool Utils::Win32::ModuleMemoryBlocks::AddressInDataDirectory(size_t rva, int di
 }
 
 std::span<uint8_t> Utils::Win32::ModuleMemoryBlocks::Read(size_t rva, size_t maxCount) {
-	if (!rva)  // treat as empty
+	if (!rva)
 		return {};
 
 	const auto& dirs = OptionalHeaderMagic == IMAGE_NT_OPTIONAL_HDR32_MAGIC
@@ -834,7 +830,7 @@ std::span<uint8_t> Utils::Win32::ModuleMemoryBlocks::Read(size_t rva, size_t max
 		if (it == m_readMemoryBlocks.end())
 			it = m_readMemoryBlocks.emplace(dir.VirtualAddress, CurrentProcess.ReadMemory<char>(CurrentModule, dir.VirtualAddress, dir.Size)).first;
 		return {
-			reinterpret_cast<uint8_t*>(&it->second[rva - dir.VirtualAddress]),
+			reinterpret_cast<uint8_t*>(it->second.data() + (rva - dir.VirtualAddress)),
 			std::min<size_t>(maxCount, (dir.VirtualAddress + dir.Size - rva) / sizeof uint8_t),
 		};
 	}
@@ -845,7 +841,7 @@ std::span<uint8_t> Utils::Win32::ModuleMemoryBlocks::Read(size_t rva, size_t max
 		if (it == m_readMemoryBlocks.end())
 			it = m_readMemoryBlocks.emplace(sectionHeader.VirtualAddress, CurrentProcess.ReadMemory<char>(CurrentModule, sectionHeader.VirtualAddress, sectionHeader.SizeOfRawData)).first;
 		return {
-			reinterpret_cast<uint8_t*>(&it->second[rva - sectionHeader.VirtualAddress]),
+			reinterpret_cast<uint8_t*>(it->second.data() + (rva - sectionHeader.VirtualAddress)),
 			std::min<size_t>(maxCount, (sectionHeader.VirtualAddress + sectionHeader.SizeOfRawData - rva) / sizeof uint8_t),
 		};
 	}

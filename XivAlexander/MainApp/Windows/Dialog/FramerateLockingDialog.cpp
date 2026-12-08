@@ -1,6 +1,5 @@
 ﻿#include "pch.h"
 
-#include "Utils/Win32/LoadedModule.h"
 #include "Utils/Win32/Resource.h"
 
 #include "Config.h"
@@ -15,13 +14,17 @@ namespace {
 	enum : UINT {
 		WmGcdUpdate = WM_APP + 1,
 		WmApplyTheme,
+		WmRegisterTimingHandler,
 	};
+
+	constexpr UINT_PTR TimerIdRegisterTimingHandler = 1;
 
 	double GetDlgItemDouble(HWND hwnd, int nId) {
 		std::wstring buf;
 		buf.resize(16);
 		buf.resize(GetDlgItemTextW(hwnd, nId, buf.data(), static_cast<int>(buf.size())));
-		return std::wcstod(buf.c_str(), nullptr);
+		const auto value = std::wcstod(buf.c_str(), nullptr);
+		return std::isfinite(value) ? value : 0.;
 	}
 
 	std::wstring GetDlgItemString(HWND hwnd, int nId) {
@@ -130,17 +133,10 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 				SetDlgItemTextW(Hwnd, IDC_ESTIMATEDURATION_NUMGCD_EDIT, L"120");
 				Automatic_OnChange();
 
-				Cleanup += Config->Runtime.NetworkTiming.Enabled.OnChange([&]() {
-					if (Config->Runtime.NetworkTiming.Enabled) {
-						void(Utils::Win32::Thread(L"UseNetworkTimingHandler/OnCooldownGroupUpdateListener Waiter", [&]() {
-							while (!TryRegisterTimingHandler())
-								Sleep(1);
-							}));
-					} else {
-						CleanupNetworkTimingHandlerCooldownCallback.clear();
-					}
-					});
-				TryRegisterTimingHandler();
+				Cleanup += Config->Runtime.NetworkTiming.Enabled.OnChange([this]() {
+					PostMessageW(Hwnd, WmRegisterTimingHandler, 0, 0);
+				});
+				UpdateTimingHandlerRegistration();
 
 				ApplyTheme();
 				Cleanup += Config->Runtime.Ui.ThemeMode.OnChange([this] { PostMessageW(Hwnd, WmApplyTheme, 0, 0); });
@@ -149,7 +145,20 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 			~Data() {
 				Cleanup.clear();
 				CleanupNetworkTimingHandlerCooldownCallback.clear();
+				KillTimer(Hwnd, TimerIdRegisterTimingHandler);
 				DeleteObject(ControlFont);
+			}
+
+			void UpdateTimingHandlerRegistration() {
+				if (!Config->Runtime.NetworkTiming.Enabled) {
+					KillTimer(Hwnd, TimerIdRegisterTimingHandler);
+					CleanupNetworkTimingHandlerCooldownCallback.clear();
+					return;
+				}
+				if (TryRegisterTimingHandler())
+					KillTimer(Hwnd, TimerIdRegisterTimingHandler);
+				else
+					SetTimer(Hwnd, TimerIdRegisterTimingHandler, 10, nullptr);
 			}
 
 			void ApplyTheme() {
@@ -229,7 +238,6 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 			void Automatic_OnChange() {
 				Automatic = IsDlgButtonChecked(Hwnd, IDC_AUTOMATICFPSLOCKING);
 				if (Automatic) {
-					auto& rt = Config->Runtime;
 					if (const auto handler = App.GetNetworkTimingHandler()) {
 						if (const auto& group = handler->GetCooldownGroup(Features::NetworkTimingHandler::CooldownGroup::Id_Gcd); group.DurationUs != UINT64_MAX) {
 							Gcd10ms = group.DurationUs / 10000;
@@ -266,7 +274,8 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 			}
 
 			void Gcd_OnChange() {
-				Gcd10ms = static_cast<uint64_t>(std::round(100. * GetDlgItemDouble(Hwnd, IDC_GCD_EDIT)));
+				const auto gcdSec = GetDlgItemDouble(Hwnd, IDC_GCD_EDIT);
+				Gcd10ms = gcdSec > 0 ? static_cast<uint64_t>(std::round(100. * gcdSec)) : 0;
 				ReflectDisplay();
 			}
 
@@ -285,7 +294,7 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 				const auto _ = PreventEditUpdate();
 				Config->Runtime.FramerateControl.Lock.Automatic = false;
 				Config->Runtime.FramerateControl.Lock.Interval = 0;
-				DestroyWindow(Hwnd);
+				EndDialog(Hwnd, 0);
 			}
 
 			static std::wstring FormatDuration(double d) {
@@ -305,7 +314,9 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 
 			void ReflectDisplay() const {
 				const auto prevent = PreventEditUpdate();
-				if (static_cast<uint64_t>(1000000. / GetDlgItemDouble(Hwnd, IDC_TARGETFRAMERATE_EDIT)) != IntervalUs)
+				const auto currentFps = GetDlgItemDouble(Hwnd, IDC_TARGETFRAMERATE_EDIT);
+				const auto currentIntervalUs = currentFps > 0 ? static_cast<uint64_t>(1000000. / currentFps) : 0;
+				if (currentIntervalUs != IntervalUs)
 					SetDlgItemTextIfChanged(Hwnd, IDC_TARGETFRAMERATE_EDIT, Fps(), std::format(L"{:g}", Fps()));
 				SetDlgItemTextIfChanged(Hwnd, IDC_INTERVAL_EDIT, IntervalUs, std::format(L"{}", IntervalUs));
 				SetDlgItemTextIfChanged(Hwnd, IDC_GCD_EDIT, Gcd10ms, std::format(L"{}.{:02}", Gcd10ms / 100, Gcd10ms % 100));
@@ -359,28 +370,50 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 		};
 
 		struct InitDialogParams {
+			std::mutex Mtx;
+			HWND Hwnd = nullptr;
+			bool Cancelled = false;
 			std::unique_ptr<Data> Data;
 			App& App;
 			HWND HwndParent;
 		};
 
 		INT_PTR CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
-			auto& data = *reinterpret_cast<Data*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-			switch (message) {
-				case WM_INITDIALOG: {
-					auto& params = *reinterpret_cast<InitDialogParams*>(lParam);
-					params.Data = std::make_unique<Data>(params.App, hwnd, params.HwndParent);
-					return 0;
+			if (message == WM_INITDIALOG) {
+				auto& params = *reinterpret_cast<InitDialogParams*>(lParam);
+				params.Data = std::make_unique<Data>(params.App, hwnd, params.HwndParent);
+				SetWindowLongPtrW(hwnd, DWLP_USER, reinterpret_cast<LONG_PTR>(&params));
+				bool cancelled = false;
+				{
+					std::lock_guard lock(params.Mtx);
+					params.Hwnd = hwnd;
+					cancelled = params.Cancelled;
 				}
+				if (cancelled)
+					EndDialog(hwnd, -1);
+				return 0;
+			}
 
+			if (message == WM_NCDESTROY) {
+				SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+				SetWindowLongPtrW(hwnd, DWLP_USER, 0);
+				return 0;
+			}
+
+			const auto pData = reinterpret_cast<Data*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+			if (!pData)
+				return 0;
+			auto& data = *pData;
+
+			switch (message) {
 				case WmGcdUpdate: {
 					data.Gcd10ms = static_cast<uint32_t>(wParam);
 					const auto durationUs = data.Gcd10ms * 10000;
 					if (data.Automatic)
 						data.IntervalUs = RuntimeConfigRepository::CalculateLockFramerateIntervalUs(data.FpsRangeFrom, data.FpsRangeTo, durationUs, data.FpsDevUs);
-					if (const auto latest = static_cast<int32_t>(lParam); lParam != INT32_MAX) {
-						data.LocalTracker.AddValue(lParam);
-						ListBox_InsertString(GetDlgItem(hwnd, IDC_LASTGCD_LIST), 0, std::format(L"{}.{:02}s {:+07}us", durationUs / 1000000, durationUs % 1000000 / 10000, lParam).c_str());
+					if (const auto latest = static_cast<int32_t>(lParam); latest != INT32_MAX) {
+						data.LocalTracker.AddValue(latest);
+						ListBox_InsertString(GetDlgItem(hwnd, IDC_LASTGCD_LIST), 0, std::format(L"{}.{:02}s {:+07}us", durationUs / 1000000, durationUs % 1000000 / 10000, latest).c_str());
 						for (auto i = ListBox_GetCount(GetDlgItem(hwnd, IDC_LASTGCD_LIST)) - 1; i >= 1024; --i)
 							ListBox_DeleteString(GetDlgItem(hwnd, IDC_LASTGCD_LIST), i);
 					}
@@ -392,8 +425,17 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 					data.ApplyTheme();
 					return 0;
 
+				case WmRegisterTimingHandler:
+					data.UpdateTimingHandlerRegistration();
+					return 0;
+
+				case WM_TIMER:
+					if (wParam == TimerIdRegisterTimingHandler)
+						data.UpdateTimingHandlerRegistration();
+					return 0;
+
 				case WM_SETTINGCHANGE:
-					if (lParam && lstrcmpW(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0 && GetWindowLongPtrW(hwnd, GWLP_USERDATA))
+					if (lParam && lstrcmpW(reinterpret_cast<LPCWSTR>(lParam), L"ImmersiveColorSet") == 0)
 						data.ApplyTheme();
 					return 0;
 
@@ -402,13 +444,12 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 				case WM_CTLCOLORBTN:
 				case WM_CTLCOLOREDIT:
 				case WM_CTLCOLORLISTBOX: {
-					const auto pData = reinterpret_cast<Data*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-					if (!pData || !pData->Dark)
+					if (!data.Dark)
 						return 0;
 					const auto& colors = Window::GetThemeColors(true);
 					SetTextColor(reinterpret_cast<HDC>(wParam), colors.GetForeground());
 					SetBkColor(reinterpret_cast<HDC>(wParam), colors.GetBackground());
-					return reinterpret_cast<INT_PTR>(*pData->BackgroundBrush);
+					return reinterpret_cast<INT_PTR>(*data.BackgroundBrush);
 				}
 
 				case WM_COMMAND: {
@@ -482,9 +523,7 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 				}
 
 				case WM_NOTIFY: {
-					// Themed checkboxes draw their text black; in dark mode, it is drawn here.
-					const auto pData = reinterpret_cast<Data*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-					if (pData && pData->Dark && reinterpret_cast<LPNMHDR>(lParam)->code == NM_CUSTOMDRAW) {
+					if (data.Dark && reinterpret_cast<LPNMHDR>(lParam)->code == NM_CUSTOMDRAW) {
 						if (const auto result = Window::CustomDrawDarkButton(*reinterpret_cast<LPNMCUSTOMDRAW>(lParam))) {
 							SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, *result);
 							return TRUE;
@@ -494,6 +533,10 @@ namespace XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog {
 				}
 
 				case WM_DESTROY: {
+					if (const auto pParams = reinterpret_cast<InitDialogParams*>(GetWindowLongPtrW(hwnd, DWLP_USER))) {
+						std::lock_guard lock(pParams->Mtx);
+						pParams->Hwnd = nullptr;
+					}
 					return 0;
 				}
 			}
@@ -510,9 +553,14 @@ void XivAlexander::Apps::MainApp::Window::Dialog::FramerateLockingDialog::ShowMo
 		hCancelEvent.Reset();
 		cancelWatcher = Utils::Win32::Thread(L"FramerateLockingDialog/CancelWatcher", [&]() {
 			hCancelEvent.Wait();
-			if (auto pData = params.Data.get()) {
-				SendMessage(pData->Hwnd, WM_CLOSE, 0, 0);
+			HWND hDlg = nullptr;
+			{
+				std::lock_guard lock(params.Mtx);
+				params.Cancelled = true;
+				hDlg = params.Hwnd;
 			}
+			if (hDlg)
+				PostMessageW(hDlg, WM_CLOSE, 0, 0);
 			});
 	}
 

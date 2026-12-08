@@ -5,7 +5,6 @@
 #include "MainApp/FontReplacement/Fonts/Glyphs/GlyphStore.h"
 #include "MainApp/FontReplacement/Fonts/Hooks/ReplacementGlyphLookup.h"
 #include "MainApp/FontReplacement/Fonts/Hooks/LayoutContext.h"
-#include "MainApp/FontReplacement/Fonts/SizedFontRegistry.h"
 #include "MainApp/FontReplacement/Fonts/Text/ShapedRunCache.h"
 #include "MainApp/FontReplacement/Host.h"
 #include "MainApp/FontReplacement/Utilities/GameUtf8.h"
@@ -47,6 +46,5 @@ FontReplacement::GameGlyph* FontReplacement::UiScaleWrapMeasurer::Widen(Replacem
 		return glyph;
 	}
 
-	// A spacer advances at most 127.
 	return widest == own || widest > 127 ? glyph : m_layout.GetSpacer(*drawn, widest);
 }

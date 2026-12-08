@@ -3,7 +3,6 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -11,15 +10,20 @@
 #include <srell.hpp>
 
 namespace XivAlexander {
-	/// A case-insensitive regex compiled on first use; copies share the compiled one, so copy it with its pattern.
+	/// Case-insensitive regex compiled lazily and cached by pattern.
 	class LazyRegex {
-		mutable std::atomic<std::shared_ptr<const srell::u8cregex>> m_regex;
+		struct Entry {
+			std::string Pattern;
+			srell::u8cregex Regex;
+		};
+
+		mutable std::atomic<std::shared_ptr<const Entry>> m_entry;
 
 	public:
 		LazyRegex() = default;
-		LazyRegex(const LazyRegex& r) : m_regex(r.m_regex.load()) {}
+		LazyRegex(const LazyRegex& r) : m_entry(r.m_entry.load()) {}
 		LazyRegex& operator=(const LazyRegex& r) {
-			m_regex.store(r.m_regex.load());
+			m_entry.store(r.m_entry.load());
 			return *this;
 		}
 
@@ -35,7 +39,6 @@ namespace XivAlexander {
 		[[nodiscard]] const srell::u8cregex& Regex() const;
 
 		bool operator==(const PathReplacementRule& r) const;
-		bool operator!=(const PathReplacementRule& r) const { return !operator==(r); }
 
 	private:
 		LazyRegex m_regex;
@@ -52,7 +55,6 @@ namespace XivAlexander {
 		[[nodiscard]] const srell::u8cregex& Regex() const;
 
 		bool operator==(const LogPathFilter& r) const;
-		bool operator!=(const LogPathFilter& r) const { return !operator==(r); }
 
 	private:
 		LazyRegex m_regex;
@@ -61,7 +63,7 @@ namespace XivAlexander {
 	void to_json(nlohmann::json&, const LogPathFilter&);
 	void from_json(const nlohmann::json&, LogPathFilter&);
 
-	/// Voice language (the voice files' suffix: ja, en, ...) of a cutscene speaker by name; an empty name stands for anyone unnamed.
+	/// Voice language suffix override for a cutscene speaker, or empty Name for unnamed speakers.
 	struct ForcedCharacterLanguage {
 		bool Enabled = true;
 		std::string Name;
@@ -73,7 +75,7 @@ namespace XivAlexander {
 	void to_json(nlohmann::json&, const ForcedCharacterLanguage&);
 	void from_json(const nlohmann::json&, ForcedCharacterLanguage&);
 
-	/// A listed file or folder that can be turned off without removing it; read from a plain path string too (enabled).
+	/// Path entry with an enabled toggle. Also deserializes from a plain path string.
 	struct ToggledPath {
 		bool Enabled = true;
 		std::filesystem::path Path;

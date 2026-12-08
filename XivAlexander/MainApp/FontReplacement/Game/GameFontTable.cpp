@@ -42,9 +42,10 @@ namespace {
 		const auto handle = font->GetTextureResourceHandle(0);
 		if (!handle)
 			return false;
-		auto name = FontReplacement::GameUi::GetFileName(handle);
-		std::ranges::transform(name, name.begin(), [](char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); });
-		return name.find("font_lobby") != std::string::npos;
+		const auto name = FontReplacement::GameUi::GetFileName(handle);
+		return !std::ranges::search(name, std::string_view("font_lobby"), [](char a, char b) {
+			return (a >= 'A' && a <= 'Z' ? static_cast<char>(a - 'A' + 'a') : a) == b;
+		}).empty();
 	}
 
 	const std::vector<std::string>& LobbyNames(const FontReplacement::GameFontManager* manager, int count) {

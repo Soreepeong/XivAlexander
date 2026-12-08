@@ -4,13 +4,11 @@
 
 #include "resource.h"
 
-// Following the processes this one creates: CreateProcessW/A start children suspended, and those that may lead to the
-// game get their entry point patched (a 32-bit process hands a 64-bit child to XivAlexanderLoader64.exe).
+// Follow child processes created by CreateProcessW/A and patch entry points for loader injection.
 
 namespace {
 	using CreateProcessWFn = decltype(&CreateProcessW);
 	using CreateProcessAFn = decltype(&CreateProcessA);
-	using IsDebuggerPresentFn = decltype(&IsDebuggerPresent);
 
 	SRWLOCK s_lock = SRWLOCK_INIT;
 	bool s_minHookInitialized;
@@ -68,17 +66,17 @@ namespace {
 	[[nodiscard]] bool IsInjectTarget(HANDLE hProcess) {
 		using namespace Loader;
 		const auto path = ProcessImagePath(hProcess);
-		if (path.empty())
+		if (path.Empty())
 			return false;
-		auto dir = DirectoryOf(path.c_str());
-		const auto fileName = FileNameOf(path.c_str());
-		if (IEquals(fileName, LoaderExeName) && SameFile(dir.c_str(), g_moduleDirectory))
+		auto dir = DirectoryOf(path.CStr());
+		const auto fileName = FileNameOf(path.CStr());
+		if (IEquals(fileName, LoaderExeName) && SameFile(dir.CStr(), g_moduleDirectory))
 			return false;
 
 		const auto isGame = IEquals(fileName, GameExecutableName);
 		if (isGame) {
 			for (const auto candidate : {L"d3d11.dll", L"dxgi.dll", L"dinput8.dll"}) {
-				if (IsXivAlexanderDll(Join(dir, candidate).c_str()))
+				if (IsXivAlexanderDll(Join(dir, candidate).CStr()))
 					return false;
 			}
 		}
@@ -89,21 +87,21 @@ namespace {
 		if (flags & InjectFlags::InjectGameOnly)
 			return isGame;
 
-		// Within 3 parent folders, something that has to do with FFXIV.
+		// Search up to 3 parent folders for the FFXIV game layout.
 		for (int i = 0; i < 3; ++i) {
-			if (Exists(Join(Join(dir, L"game"), GameExecutableName).c_str()))
+			if (Exists(Join(Join(dir, L"game"), GameExecutableName).CStr()))
 				return true;
-			dir = DirectoryOf(dir.c_str());
+			dir = DirectoryOf(dir.CStr());
 		}
 		return false;
 	}
 
 #if !XA_LOADER64
-	// A 64-bit game started by a 32-bit launcher; only the 64-bit side can patch it.
+	// Hand 64-bit child processes started by a 32-bit launcher to XivAlexanderLoader64.exe.
 	bool HandToLoader64(HANDLE hProcess, Loader::Str& error) {
 		using namespace Loader;
 		const auto companion = Join(ProgramDirectory(), LoaderExeName);
-		if (!Exists(companion.c_str())) {
+		if (!Exists(companion.CStr())) {
 			error = Format(LoadStr(IDS_ERROR_LOADER_NOT_FOUND), companion);
 			return false;
 		}
@@ -114,7 +112,7 @@ namespace {
 			return false;
 		}
 
-		auto commandLine = QuoteArgument(companion.c_str());
+		auto commandLine = QuoteArgument(companion.CStr());
 		commandLine.Append(L" --handle-instead-of-pid --action _internal_inject_hookentrypoint ").AppendDec(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(hInherited)));
 
 		SIZE_T attributeListSize = 0;
@@ -128,7 +126,7 @@ namespace {
 		if (ok) {
 			si.lpAttributeList = attributeList;
 			const auto create = s_originalCreateProcessW ? s_originalCreateProcessW : &CreateProcessW;
-			ok = create(companion.c_str(), const_cast<wchar_t*>(commandLine.c_str()), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi);
+			ok = create(companion.CStr(), const_cast<wchar_t*>(commandLine.CStr()), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT, nullptr, nullptr, &si.StartupInfo, &pi);
 		}
 		if (!ok)
 			error = LastErrorText(L"CreateProcess");
@@ -158,7 +156,7 @@ namespace {
 				void(PatchEntryPoint(pi->hProcess, error));
 		}
 
-		if (!error.empty()) {
+		if (!error.Empty()) {
 			const auto selfPath = ProcessImagePath(GetCurrentProcess());
 			const auto targetPath = ProcessImagePath(pi->hProcess);
 			const auto text = Format(
@@ -169,17 +167,16 @@ namespace {
 				error, isTarget ? L"true" : L"false",
 				Str::Dec(GetCurrentProcessId()), XA_LOADER64 ? L"x64" : L"x86", selfPath,
 				Str::Dec(pi->dwProcessId), IsProcess64(pi->hProcess) ? L"x64" : L"x86", targetPath);
-			ShowMessageBox(nullptr, text.c_str(), MB_OK | MB_ICONERROR);
+			ShowMessageBox(nullptr, text.CStr(), MB_OK | MB_ICONERROR);
 		}
 		if (!(dwCreationFlags & CREATE_SUSPENDED))
 			ResumeThread(pi->hThread);
 	}
 
-	// Which file a command line without lpApplicationName runs, and its arguments; as CreateProcessW resolves it.
+	// Resolve target executable path and arguments matching CreateProcessW rules.
 	DWORD ResolveApplication(LPCWSTR lpApplicationName, LPCWSTR lpCommandLine, Loader::Str& applicationPath, Loader::Str& pathForCommandLine, Loader::Str& arguments) {
 		using namespace Loader;
 		if (lpCommandLine && *lpCommandLine) {
-			// The program name as CommandLineToArgvW reads argv[0]; the arguments start after the first blank outside quotes.
 			if (lpCommandLine[0] == L'"') {
 				auto end = lpCommandLine + 1;
 				while (*end && *end != L'"')
@@ -211,7 +208,7 @@ namespace {
 		} else if (lpCommandLine[0] == L'"') {
 			applicationPath = pathForCommandLine;
 		} else {
-			// Unquoted: "C:\Program Files\x.exe" may be C:\Program.exe with arguments; try longer prefixes at each space.
+			// Probe longer space-delimited prefixes when unquoted command lines may contain spaces in paths.
 			const auto line = lpCommandLine;
 			const auto lineLength = Length(line);
 			size_t prefixEnd = 0;
@@ -220,7 +217,7 @@ namespace {
 			while (true) {
 				const auto prefix = Str(line, prefixEnd);
 				auto candidate = prefix;
-				const auto name = FileNameOf(candidate.c_str());
+				const auto name = FileNameOf(candidate.CStr());
 				auto hasExtension = false;
 				for (auto p = name + 1; *name && *p; ++p)
 					hasExtension |= *p == L'.';
@@ -228,15 +225,15 @@ namespace {
 					hasExtension = false;
 				if (!hasExtension)
 					candidate.Append(L".exe");
-				if (!IsAbsolutePath(candidate.c_str())) {
+				if (!IsAbsolutePath(candidate.CStr())) {
 					Str found;
-					const auto len = SearchPathW(nullptr, prefix.c_str(), L".exe", 32768, found.Buffer(32768), nullptr);
+					const auto len = SearchPathW(nullptr, prefix.CStr(), L".exe", 32768, found.Buffer(32768), nullptr);
 					if (len && len < 32768) {
 						found.Resize(len);
 						candidate = static_cast<Str&&>(found);
 					}
 				}
-				if (Exists(candidate.c_str())) {
+				if (Exists(candidate.CStr())) {
 					applicationPath = candidate;
 					pathForCommandLine = candidate;
 					arguments = prefixEnd < lineLength ? Str(line + prefixEnd + 1) : Str();
@@ -251,7 +248,7 @@ namespace {
 		}
 
 		Str full;
-		if (!GetFullPath(applicationPath.c_str(), full))
+		if (!GetFullPath(applicationPath.CStr(), full))
 			return GetLastError();
 		applicationPath = static_cast<Str&&>(full);
 		return ERROR_SUCCESS;
@@ -269,17 +266,17 @@ namespace {
 		}
 
 #if XA_LOADER64
-		if (const auto replaced = FilterCreateProcessArguments(applicationPath.c_str(), arguments.c_str()))
+		if (const auto replaced = FilterCreateProcessArguments(applicationPath.CStr(), arguments.CStr()))
 			arguments = replaced;
 #endif
 
-		auto commandLine = QuoteArgument(pathForCommandLine.c_str());
-		if (!arguments.empty())
+		auto commandLine = QuoteArgument(pathForCommandLine.CStr());
+		if (!arguments.Empty())
 			commandLine.Append(L' ').Append(arguments);
 
 		const auto result = s_originalCreateProcessW(
-			lpApplicationName ? applicationPath.c_str() : nullptr,
-			lpCommandLine ? const_cast<wchar_t*>(commandLine.c_str()) : nullptr,
+			lpApplicationName ? applicationPath.CStr() : nullptr,
+			lpCommandLine ? const_cast<wchar_t*>(commandLine.CStr()) : nullptr,
 			lpProcessAttributes,
 			lpThreadAttributes,
 			bInheritHandles,
@@ -312,10 +309,10 @@ namespace {
 			if (len > 0)
 				MultiByteToWideChar(CP_ACP, 0, s, n, out.Buffer(len), len);
 			out.Resize(len > 0 ? len : 0);
-			return const_cast<wchar_t*>(out.c_str());
+			return const_cast<wchar_t*>(out.CStr());
 		};
 
-		// STARTUPINFOA and STARTUPINFOW differ only in the string pointers; cb may announce a larger structure.
+		// Allocate max(cb, sizeof(STARTUPINFOW)) because callers may pass an extended STARTUPINFOEX struct.
 		const auto siw = static_cast<STARTUPINFOW*>(Alloc(lpStartupInfo->cb > sizeof(STARTUPINFOW) ? lpStartupInfo->cb : sizeof(STARTUPINFOW)));
 		memcpy(siw, lpStartupInfo, lpStartupInfo->cb);
 		Str applicationName, commandLine, currentDirectory, reserved, desktop, title;
@@ -370,13 +367,13 @@ namespace {
 			return false;
 		}
 
-		// Not every process imports it from kernel32 (e.g. Windows tools use API sets); there is no slot to hook then.
+		// API-set hosts may not import IsDebuggerPresent directly from kernel32.dll.
 		if ((s_pIsDebuggerPresentSlot = FindImportSlot(GetModuleHandleW(nullptr), "kernel32.dll", "IsDebuggerPresent"))) {
 			s_originalIsDebuggerPresent = *s_pIsDebuggerPresentSlot;
 			WriteSlot(s_pIsDebuggerPresentSlot, reinterpret_cast<void*>(&DetourIsDebuggerPresent));
 		}
 
-		// While the hooks are in place, this DLL stays loaded.
+		// Pin this DLL while hooks remain active.
 		HMODULE hSelf;
 		GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&InstallHooks), &hSelf);
 		return true;
@@ -389,7 +386,7 @@ namespace {
 		}
 		MH_DisableHook(s_pCreateProcessA);
 		MH_DisableHook(s_pCreateProcessW);
-		// The trampolines go with the hooks; calls still in them finish first.
+		// Wait for active hook callers before removing trampolines.
 		while (s_callsInHook)
 			Sleep(1);
 		MH_RemoveHook(s_pCreateProcessA);
@@ -433,7 +430,7 @@ namespace {
 		if (s_active)
 			InterlockedExchange(&s_flags, static_cast<LONG>(flags));
 		ReleaseSRWLockExclusive(&s_lock);
-		// The caller holds a reference of its own, as a remote thread or as code of a module that called in.
+		// Caller holds its own module reference while unloading this one.
 		if (release)
 			FreeLibrary(g_module);
 		return ok;
@@ -467,7 +464,7 @@ extern "C" void CallFreeLibrary(void*) {
 	FreeLibraryAndExitThread(Loader::g_module, 0);
 }
 
-// Called by the trampoline at the patched entry point, which it gets back afterwards.
+// Entry trampoline callback executed before handing off to the original entry point.
 extern "C" void InjectEntryPoint(Loader::InjectEntryPointParameters* pParam) {
 	using namespace Loader;
 	RestoreEntryPoint(pParam);
@@ -481,13 +478,13 @@ extern "C" void InjectEntryPoint(Loader::InjectEntryPointParameters* pParam) {
 
 	if (Str error; !SetFollowing(InjectFlags::Use, error)) {
 		const auto text = Format(LoadStr(IDS_ERROR_INJECT), error, Str::Dec(GetCurrentProcessId()), ProcessImagePath(GetCurrentProcess()), g_originalCommandLine);
-		ShowMessageBox(nullptr, text.c_str(), MB_OK | MB_ICONERROR);
+		ShowMessageBox(nullptr, text.CStr(), MB_OK | MB_ICONERROR);
 		TerminateProcess(GetCurrentProcess(), 1);
 	}
 	g_loadedFromEntryPoint = true;
 
 #if XA_LOADER64
-	if (IEquals(FileNameOf(ProcessImagePath(GetCurrentProcess()).c_str()), GameExecutableName))
+	if (IEquals(FileNameOf(ProcessImagePath(GetCurrentProcess()).CStr()), GameExecutableName))
 		LoadFeaturesBeforeEntryPoint(false);
 #endif
 }

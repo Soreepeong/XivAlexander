@@ -4,14 +4,14 @@
 #include <nlohmann/json.hpp>
 
 const srell::u8cregex& XivAlexander::LazyRegex::Get(const std::string& pattern) const {
-	auto regex = m_regex.load();
-	if (!regex) {
-		// Threads racing here each compile one; the first one stored is used by all.
-		auto compiled = std::make_shared<const srell::u8cregex>(pattern, srell::regex_constants::icase);
-		if (m_regex.compare_exchange_strong(regex, compiled))
-			regex = std::move(compiled);
+	auto entry = m_entry.load();
+	while (!entry || entry->Pattern != pattern) {
+		// Racing threads may compile separately, and the first stored wins.
+		auto compiled = std::make_shared<const Entry>(pattern, srell::u8cregex(pattern, srell::regex_constants::icase));
+		if (m_entry.compare_exchange_strong(entry, compiled))
+			entry = std::move(compiled);
 	}
-	return *regex;
+	return entry->Regex;
 }
 
 const srell::u8cregex& XivAlexander::PathReplacementRule::Regex() const {

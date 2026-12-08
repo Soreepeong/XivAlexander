@@ -2,7 +2,7 @@
 
 #include "Utils/Win32/Closeable.h"
 
-// Pieces shared by the loader's dialogs. The loader has no Config, so BaseWindow is not used.
+// Shared dialog helpers used by the loader without depending on Config or BaseWindow.
 namespace XivAlexander::LoaderApp::Ui {
 	class Strings {
 		WORD m_langId;
@@ -14,16 +14,14 @@ namespace XivAlexander::LoaderApp::Ui {
 
 		[[nodiscard]] LPCWSTR operator()(UINT id) const;
 
-		template<typename... Args>
-		[[nodiscard]] std::wstring Format(UINT id, Args&&... args) const {
+		template<typename... TArgs>
+		[[nodiscard]] std::wstring Format(UINT id, TArgs&&... args) const {
 			return std::vformat((*this)(id), std::make_wformat_args(args...));
 		}
 	};
 
-	/// The dialog template in the given language, for CreateDialogIndirectParamW and DialogBoxIndirectParamW.
 	[[nodiscard]] const DLGTEMPLATE* LoadDialogTemplate(UINT id, WORD langId);
 
-	/// Dark mode for a dialog and its children; see HandleMessage.
 	class DialogTheme {
 		bool m_dark = false;
 		Utils::Win32::Brush m_brush;
@@ -33,17 +31,16 @@ namespace XivAlexander::LoaderApp::Ui {
 
 		void Apply(HWND hDlg, bool dark);
 
-		/// WM_CTLCOLOR* and checkbox custom draw; a value to return from the dialog procedure if handled.
+		// Handles WM_CTLCOLOR* and checkbox custom draw, returning a dialog proc result if handled.
 		std::optional<INT_PTR> HandleMessage(HWND hDlg, UINT uMsg, WPARAM wParam, LPARAM lParam) const;
 	};
 
 	void CenterOnMonitorOf(HWND hWnd, HWND hReference);
 
-	/// Width that fits the control's text in its font, in pixels.
 	[[nodiscard]] int MeasureTextWidth(HWND hControl);
 
 	[[nodiscard]] std::wstring FormatSize(uint64_t bytes);
 
-	/// Shows a popup menu under a button and returns the chosen command, or 0.
+	// Shows a popup menu below hButton and returns the chosen command ID, or 0 if cancelled.
 	[[nodiscard]] UINT TrackMenuUnder(HWND hButton, HMENU hMenu);
 }

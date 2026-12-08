@@ -13,7 +13,6 @@
 #include "Misc/Hooks.h"
 #include "Misc/Logger.h"
 #include "resource.h"
-#include "XivAlexander.h"
 
 namespace Game = XivAlexander::Game;
 namespace LoaderInterface = XivAlexander::LoaderInterface;
@@ -27,8 +26,6 @@ namespace {
 	std::mutex s_initializeMtx;
 	bool s_initialized = false;
 	LoaderInterface::LoaderInfo s_loaderInfo{};
-	std::wstring s_loaderPath;
-	std::wstring s_programDirectory;
 
 	std::wstring s_originalCommandLine;
 	bool s_originalCommandLineIsObfuscated;
@@ -55,7 +52,7 @@ namespace {
 		s_gameCommandLineA = Utils::ToAnsi(s_gameCommandLineW);
 	}
 
-	// The game starting itself again passes on the decoded GetCommandLineW; it gets the arguments obfuscated as they came.
+	// Re-obfuscate child game launch arguments when the game spawns itself.
 	const wchar_t* __stdcall FilterCreateProcessArguments(const wchar_t* applicationPath, const wchar_t* arguments) {
 		thread_local std::wstring s_arguments;
 		try {
@@ -79,13 +76,13 @@ namespace {
 		try {
 			SetGameCommandLine(Game::CommandLine::FromString(Dll::GetOriginalCommandLine(), &s_originalCommandLineIsObfuscated));
 
-			static XivAlexander::Misc::Hooks::ImportedFunction<LPWSTR> GetCommandLineW("kernel32!GetCommandLineW", "kernel32.dll", "GetCommandLineW");
-			static const auto h1 = GetCommandLineW.SetHook([]() -> LPWSTR {
+			static XivAlexander::Misc::Hooks::ImportedFunction<LPWSTR> s_getCommandLineW("kernel32!GetCommandLineW", "kernel32.dll", "GetCommandLineW");
+			static const auto h1 = s_getCommandLineW.SetHook([]() -> LPWSTR {
 				return s_gameCommandLineW.data();
 			});
 
-			static XivAlexander::Misc::Hooks::ImportedFunction<LPSTR> GetCommandLineA("kernel32!GetCommandLineA", "kernel32.dll", "GetCommandLineA");
-			static const auto h2 = GetCommandLineA.SetHook([]() -> LPSTR {
+			static XivAlexander::Misc::Hooks::ImportedFunction<LPSTR> s_getCommandLineA("kernel32!GetCommandLineA", "kernel32.dll", "GetCommandLineA");
+			static const auto h2 = s_getCommandLineA.SetHook([]() -> LPSTR {
 				return s_gameCommandLineA.data();
 			});
 
@@ -97,7 +94,6 @@ namespace {
 		}
 	}
 
-	// Lets the user log in again rather than play without what depends on the command line.
 	void AskAboutCommandLineError() {
 		const auto config = XivAlexander::Config::Acquire();
 		const auto& runtime = config->Runtime;
@@ -119,63 +115,61 @@ namespace {
 			.WithButtonCommandLinks()
 			.WithButtonDefault(IdContinue)
 			.Build();
-		// There's no game window to be in front of yet.
+		// Bring dialog to front because no game window exists yet.
 		dialog.OnCreated = [](Utils::Win32::TaskDialog& d) { SetForegroundWindow(d.GetHwnd()); };
 		if (dialog.Show().Button == IdExit)
 			TerminateProcess(GetCurrentProcess(), 0);
 	}
 
-	// What has to be in place before the game's own initialization runs.
 	void InitializeGameBeforeEntryPoint() {
 		static xivres::util::on_dtor::multi s_hooks;
 
-		static XivAlexander::Misc::Hooks::ImportedFunction<HANDLE, DWORD, BOOL, LPCSTR> s_OpenMutexA("kernel32!OpenMutexA", "kernel32.dll", "OpenMutexA");
-		static XivAlexander::Misc::Hooks::ImportedFunction<HANDLE, LPSECURITY_ATTRIBUTES, BOOL, LPCSTR> s_CreateMutexA("kernel32!CreateMutexA", "kernel32.dll", "CreateMutexA");
-		s_hooks += s_OpenMutexA.SetHook([](DWORD dwDesiredAccess, BOOL bInheritHandle, LPCSTR lpName) {
+		static XivAlexander::Misc::Hooks::ImportedFunction<HANDLE, DWORD, BOOL, LPCSTR> s_openMutexA("kernel32!OpenMutexA", "kernel32.dll", "OpenMutexA");
+		static XivAlexander::Misc::Hooks::ImportedFunction<HANDLE, LPSECURITY_ATTRIBUTES, BOOL, LPCSTR> s_createMutexA("kernel32!CreateMutexA", "kernel32.dll", "CreateMutexA");
+		s_hooks += s_openMutexA.SetHook([](DWORD dwDesiredAccess, BOOL bInheritHandle, LPCSTR lpName) {
 			if (lpName && std::string_view(lpName).starts_with("Global\\6AA83AB5-BAC4-4a36-9F66-A309770760CB_ffxiv_"))
 				return static_cast<HANDLE>(0);
 
-			return s_OpenMutexA.bridge(dwDesiredAccess, bInheritHandle, lpName);
+			return s_openMutexA.bridge(dwDesiredAccess, bInheritHandle, lpName);
 			});
-		s_hooks += s_CreateMutexA.SetHook([](LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCSTR lpName) {
+		s_hooks += s_createMutexA.SetHook([](LPSECURITY_ATTRIBUTES lpMutexAttributes, BOOL bInitialOwner, LPCSTR lpName) {
 			if (lpName && std::string_view(lpName).starts_with("Global\\6AA83AB5-BAC4-4a36-9F66-A309770760CB_ffxiv_"))
-				return s_CreateMutexA.bridge(lpMutexAttributes, bInitialOwner, nullptr);
+				return s_createMutexA.bridge(lpMutexAttributes, bInitialOwner, nullptr);
 
-			return s_CreateMutexA.bridge(lpMutexAttributes, bInitialOwner, lpName);
+			return s_createMutexA.bridge(lpMutexAttributes, bInitialOwner, lpName);
 			});
 
 		// Prevent the game from restarting to "fix" ACL
-		static XivAlexander::Misc::Hooks::ImportedFunction<HANDLE, DWORD, BOOL, DWORD> s_OpenProcessForXiv("kernel32!OpenProcess", "kernel32.dll", "OpenProcess");
-		static XivAlexander::Misc::Hooks::PointerFunction<HANDLE, DWORD, BOOL, DWORD> s_OpenProcess("OpenProcess", OpenProcess);
-		if (s_OpenProcessForXiv) {
-			s_hooks += s_OpenProcessForXiv.SetHook([](DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId) {
+		static XivAlexander::Misc::Hooks::ImportedFunction<HANDLE, DWORD, BOOL, DWORD> s_openProcessForXiv("kernel32!OpenProcess", "kernel32.dll", "OpenProcess");
+		static XivAlexander::Misc::Hooks::PointerFunction<HANDLE, DWORD, BOOL, DWORD> s_openProcess("OpenProcess", OpenProcess);
+		if (s_openProcessForXiv) {
+			s_hooks += s_openProcessForXiv.SetHook([](DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId) {
 				if (dwProcessId == GetCurrentProcessId()) {
 					if (dwDesiredAccess & PROCESS_VM_WRITE) {
 						SetLastError(ERROR_ACCESS_DENIED);
 						return HANDLE{};
 					}
 				}
-				return s_OpenProcess.bridge(dwDesiredAccess, bInheritHandle, dwProcessId);
+				return s_openProcess ? s_openProcess.bridge(dwDesiredAccess, bInheritHandle, dwProcessId) : OpenProcess(dwDesiredAccess, bInheritHandle, dwProcessId);
 				});
 		}
-		if (s_OpenProcess) {
-			s_hooks += s_OpenProcess.SetHook([](DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId) {
+		if (s_openProcess) {
+			s_hooks += s_openProcess.SetHook([](DWORD dwDesiredAccess, BOOL bInheritHandle, DWORD dwProcessId) {
 				if (dwProcessId == GetCurrentProcessId()) {
 					// Prevent Reloaded from tripping
 					if (HANDLE h{}; DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &h, dwDesiredAccess, bInheritHandle, 0))
 						return h;
 					return HANDLE{};
 				}
-				return s_OpenProcess.bridge(dwDesiredAccess, bInheritHandle, dwProcessId);
+				return s_openProcess.bridge(dwDesiredAccess, bInheritHandle, dwProcessId);
 				});
 		}
 
-		// Started without a command line, as in double-clicking the game; use the session the launcher stored last.
+		// When launched directly without arguments, apply the most recent stored login session.
 		try {
 			if (s_commandLineError.empty() && Game::CommandLine::FromString(Dll::GetOriginalCommandLine()).empty()) {
 				if (auto stored = XivAlexander::Apps::MainApp::Features::LoginSessions::GetMostRecentlyStoredArguments()) {
 					XivAlexander::Misc::Logger::Acquire()->Format(XivAlexander::LogCategory::General, "Started without arguments; using login session \"{}\"", stored->first);
-					// The session keeps the language and region it was stored with; the remembered ones apply as on restarting.
 					if (Dll::IsLanguageRegionModifiable()) {
 						const auto& launch = XivAlexander::Config::Acquire()->Runtime.Launch;
 						if (launch.RememberedLanguage != xivres::game_language::Unspecified)
@@ -191,30 +185,28 @@ namespace {
 		}
 
 		if (XivAlexander::Config::Acquire()->Runtime.FramerateControl.UseMoreCpuTime) {
-			static XivAlexander::Misc::Hooks::ImportedFunction<DWORD_PTR, HANDLE, DWORD_PTR> s_SetThreadAffinityMask("kernel32!SetThreadAffinityMask", "kernel32.dll", "SetThreadAffinityMask");
-			static XivAlexander::Misc::Hooks::ImportedFunction<void, LPSYSTEM_INFO> s_GetSystemInfo("kernel32!GetSystemInfo", "kernel32.dll", "GetSystemInfo");
-			if (s_SetThreadAffinityMask) {
-				s_hooks += s_SetThreadAffinityMask.SetHook([](HANDLE h, DWORD_PTR d) { return static_cast<DWORD_PTR>(-1); });
+			static XivAlexander::Misc::Hooks::ImportedFunction<DWORD_PTR, HANDLE, DWORD_PTR> s_setThreadAffinityMask("kernel32!SetThreadAffinityMask", "kernel32.dll", "SetThreadAffinityMask");
+			static XivAlexander::Misc::Hooks::ImportedFunction<void, LPSYSTEM_INFO> s_getSystemInfo("kernel32!GetSystemInfo", "kernel32.dll", "GetSystemInfo");
+			if (s_setThreadAffinityMask) {
+				s_hooks += s_setThreadAffinityMask.SetHook([](HANDLE h, DWORD_PTR d) { return static_cast<DWORD_PTR>(-1); });
 			}
-			if (s_GetSystemInfo) {
-				s_hooks += s_GetSystemInfo.SetHook([&](LPSYSTEM_INFO i) {
-					s_GetSystemInfo.bridge(i);
+			if (s_getSystemInfo) {
+				s_hooks += s_getSystemInfo.SetHook([&](LPSYSTEM_INFO i) {
+					s_getSystemInfo.bridge(i);
 					i->dwNumberOfProcessors = std::min(192UL, i->dwNumberOfProcessors * 8);
 					});
 			}
 		}
 	}
 
-	// Copies what the loader gave, no further than either side knows.
+	// Copy LoaderInfo safely across loader/feature DLL version skew.
 	void StoreLoaderInfo(const LoaderInterface::LoaderInfo& info) {
 		s_loaderInfo = {};
 		memcpy(&s_loaderInfo, &info, (std::min<size_t>)(info.Size, sizeof s_loaderInfo));
 		s_loaderInfo.Size = static_cast<uint32_t>((std::min<size_t>)(info.Size, sizeof s_loaderInfo));
 
-		s_loaderPath = s_loaderInfo.LoaderPath ? s_loaderInfo.LoaderPath : L"";
-		s_programDirectory = s_loaderInfo.ProgramDirectory ? s_loaderInfo.ProgramDirectory : L"";
-		s_loaderInfo.LoaderPath = s_loaderPath.c_str();
-		s_loaderInfo.ProgramDirectory = s_programDirectory.c_str();
+		s_loaderInfo.LoaderPath = nullptr;
+		s_loaderInfo.ProgramDirectory = nullptr;
 		if (s_loaderInfo.OriginalCommandLine)
 			s_originalCommandLine = s_loaderInfo.OriginalCommandLine;
 		s_loaderInfo.OriginalCommandLine = nullptr;
@@ -232,7 +224,7 @@ const Utils::Win32::ActivationContext& Dll::ActivationContext() {
 BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpReserved) {
 	switch (fdwReason) {
 		case DLL_PROCESS_ATTACH: {
-			// The loader passes the command line it saw first; this is for when it is older and does not.
+			// Fallback when loaded by an older loader that does not pass the original command line.
 			s_originalCommandLine = GetCommandLineW();
 
 			try {
@@ -256,16 +248,12 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD fdwReason, LPVOID lpReserved) {
 		}
 
 		case DLL_PROCESS_DETACH: {
-			auto fail = false;
-
 			s_crashMessageBoxHandler.reset();
 
 			if (const auto res = MH_Uninitialize(); res != MH_OK && res != MH_ERROR_NOT_INITIALIZED) {
-				fail = true;
 				Utils::Win32::DebugPrint(L"MH_Uninitialize error: {}", MH_StatusToString(res));
-			}
-			if (fail)
 				TerminateProcess(GetCurrentProcess(), -1);
+			}
 			return TRUE;
 		}
 	}
@@ -280,14 +268,11 @@ extern "C" int32_t __stdcall XA_Initialize(const LoaderInterface::LoaderInfo* pI
 	}
 
 	try {
-		{
-			const auto lock = std::lock_guard(s_initializeMtx);
-			if (s_initialized)
-				return Dll::EnableXivAlexander(1) == 0 ? LoaderInterface::Initialized : LoaderInterface::Failed;
+		const auto lock = std::lock_guard(s_initializeMtx);
+		if (s_initialized)
+			return Dll::EnableXivAlexander(1) == 0 ? LoaderInterface::Initialized : LoaderInterface::Failed;
 
-			s_initialized = true;
-			StoreLoaderInfo(*pInfo);
-		}
+		StoreLoaderInfo(*pInfo);
 
 		const auto activationContextCleanup = Dll::ActivationContext().With();
 		CheckObfuscatedArguments();
@@ -303,14 +288,20 @@ extern "C" int32_t __stdcall XA_Initialize(const LoaderInterface::LoaderInfo* pI
 		if (Dll::IsLoadedFromEntryPoint() && IsGameProcess())
 			InitializeGameBeforeEntryPoint();
 
-		return Dll::EnableXivAlexander(1) == 0 ? LoaderInterface::Initialized : LoaderInterface::Failed;
+		if (Dll::EnableXivAlexander(1) != 0) {
+			s_crashMessageBoxHandler.reset();
+			return LoaderInterface::Failed;
+		}
+		s_initialized = true;
+		return LoaderInterface::Initialized;
 	} catch (const std::exception& e) {
+		s_crashMessageBoxHandler.reset();
 		Utils::Win32::DebugPrint(L"XA_Initialize error: {}", e.what());
 		return LoaderInterface::Failed;
 	}
 }
 
-// Game folder copies of XivAlexander64.dll from before the loader DLLs call this; the loader DLL does the rest.
+// Legacy compatibility wrapper for old game-folder XivAlexander64.dll installations.
 void Dll::InjectEntryPoint(InjectEntryPointParameters* pParam) {
 	try {
 		const auto loader = Utils::Win32::LoadedModule(Module().PathOf().parent_path() / XivAlexLoaderDll64NameW);
@@ -333,7 +324,7 @@ size_t Dll::DisableAllApps(void*) {
 		return res;
 
 	EnableInjectOnCreateProcess(0);
-	// Only a DLL loaded into a running process gets unloaded; the others stay and keep filtering.
+	// Loaded entry-point/proxy hosts keep filtering arguments even when apps are disabled.
 	if (s_loaderInfo.Mode == LoaderInterface::LoadMode::Remote && XA_LOADERINFO_HAS(&s_loaderInfo, SetCreateProcessArgumentFilter) && s_loaderInfo.SetCreateProcessArgumentFilter)
 		s_loaderInfo.SetCreateProcessArgumentFilter(nullptr);
 	if (s_loaderInfo.ReleaseFeatures)
@@ -389,7 +380,9 @@ const std::string& Dll::GetCommandLineError() {
 bool Dll::IsLanguageRegionModifiable() {
 	if (!s_commandLineError.empty())
 		return false;
+	static std::mutex s_mtx;
 	static std::optional<bool> s_modifiable;
+	std::lock_guard lock(s_mtx);
 	if (!s_modifiable.has_value()) {
 		try {
 			s_modifiable = XivAlexander::Misc::GameInstallationDetector::GetGameReleaseInfo().Region == xivres::game_release_publisher::SquareEnix;

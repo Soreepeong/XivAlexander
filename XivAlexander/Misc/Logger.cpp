@@ -30,7 +30,7 @@ std::weak_ptr<XivAlexander::Misc::Logger> XivAlexander::Misc::Logger::s_instance
 
 struct XivAlexander::Misc::Logger::Implementation final {
 	static constexpr int MaxLogCount = 128 * 1024;
-	Logger& logger;
+	Logger& m_logger;
 	std::condition_variable m_threadTrigger;
 
 	bool m_bQuitting = false;
@@ -42,7 +42,7 @@ struct XivAlexander::Misc::Logger::Implementation final {
 	Utils::Win32::Thread m_hDispatcherThread;
 
 	Implementation(Logger& logger)
-		: logger(logger) {
+		: m_logger(logger) {
 	}
 
 	~Implementation() {
@@ -76,7 +76,7 @@ struct XivAlexander::Misc::Logger::Implementation final {
 			return;
 
 		m_hDispatcherThread = Utils::Win32::Thread(std::format(L"XivAlexander::App::Misc::Logger({:x})::Implementation({:x}::DispatcherThreadBody",
-			reinterpret_cast<size_t>(&logger), reinterpret_cast<size_t>(this)
+			reinterpret_cast<size_t>(&m_logger), reinterpret_cast<size_t>(this)
 		), [this] {
 			while (true) {
 				std::deque<LogItem> pendingItems;
@@ -97,7 +97,7 @@ struct XivAlexander::Misc::Logger::Implementation final {
 							m_items.pop_front();
 					}
 				}
-				logger.OnNewLogItem(pendingItems);
+				m_logger.OnNewLogItem(pendingItems);
 			}
 		});
 	}
@@ -230,11 +230,12 @@ std::optional<std::filesystem::path> XivAlexander::Misc::Logger::AskAndExportLog
 		std::filesystem::path newFileName;
 		{
 			IShellItemPtr pResult;
-			PWSTR pszNewFileName;
+			PWSTR pszNewFileName = nullptr;
 			Utils::Win32::Error::ThrowIfFailed(pDialog->GetResult(&pResult));
 			Utils::Win32::Error::ThrowIfFailed(pResult->GetDisplayName(SIGDN_FILESYSPATH, &pszNewFileName));
+			const auto freeName = xivres::util::on_dtor([pszNewFileName] { CoTaskMemFree(pszNewFileName); });
 			if (!pszNewFileName)
-				throw std::runtime_error("DEBUG: The selected file does not have a filesystem path.");
+				throw std::runtime_error("The selected file does not have a filesystem path.");
 			newFileName = pszNewFileName;
 		}
 
@@ -248,7 +249,7 @@ std::optional<std::filesystem::path> XivAlexander::Misc::Logger::AskAndExportLog
 
 			of << "\nCommand Line:\n";
 			try {
-				of << std::format("{}\n", Utils::Win32::Process::Current().PathOf().wstring());
+				of << std::format("{}\n", process.PathOf().wstring());
 				for (auto& [k, v] : Game::CommandLine::FromString(Dll::GetOriginalCommandLine())) {
 					if (k == "DEV.TestSID" || k == "XivAlexander.LoginSessions") {
 						for (auto& c : v)
@@ -284,7 +285,7 @@ std::optional<std::filesystem::path> XivAlexander::Misc::Logger::AskAndExportLog
 					const auto hVersionResource = Utils::Win32::GlobalResource(LoadResource(hModule, hDllVersion),
 						nullptr,
 						"FormatModuleVersionString: Failed to load version resource.");
-					const auto lpVersionInfo = LockResource(hVersionResource);  // no need to "UnlockResource"
+					const auto lpVersionInfo = LockResource(hVersionResource);
 					std::tie(fileVersion, productVersion) = Utils::Win32::FormatModuleVersionString(lpVersionInfo);
 
 					struct LANGANDCODEPAGE {
@@ -318,7 +319,6 @@ std::optional<std::filesystem::path> XivAlexander::Misc::Logger::AskAndExportLog
 						name += currName;
 					}
 				} catch (...) {
-
 				}
 
 				of << std::format("0x{:016x}: {} ({}, {}, {})\n",
@@ -330,8 +330,10 @@ std::optional<std::filesystem::path> XivAlexander::Misc::Logger::AskAndExportLog
 
 			{
 				const auto config = Config::Acquire();
-				if (const auto path = config->Init.GetConfigPath(); exists(path)) {
-					of << "\nInit Config:\n";
+				const auto dumpConfig = [&](const char* label, const std::filesystem::path& path) {
+					if (!exists(path))
+						return;
+					of << "\n" << label << ":\n";
 					try {
 						const auto h = Utils::Win32::Handle::FromCreateFile(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING);
 						const auto buf = h.Read<char>(0, std::min<uint64_t>(h.GetFileSize(), 1048576));
@@ -339,27 +341,10 @@ std::optional<std::filesystem::path> XivAlexander::Misc::Logger::AskAndExportLog
 					} catch (const std::exception& e) {
 						of << std::format("ERROR: Failed to read config file at {}: {}\n", path.wstring(), e.what());
 					}
-				}
-				if (const auto path = config->Runtime.GetConfigPath(); exists(path)) {
-					of << "\nRuntime Config:\n";
-					try {
-						const auto h = Utils::Win32::Handle::FromCreateFile(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING);
-						const auto buf = h.Read<char>(0, std::min<uint64_t>(h.GetFileSize(), 1048576));
-						of << std::string_view(buf.begin(), buf.end()) << "\n";
-					} catch (const std::exception& e) {
-						of << std::format("ERROR: Failed to read config file at {}: {}\n", path.wstring(), e.what());
-					}
-				}
-				if (const auto path = config->Game.GetConfigPath(); exists(path)) {
-					of << "\nOpcode Config:\n";
-					try {
-						const auto h = Utils::Win32::Handle::FromCreateFile(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING);
-						const auto buf = h.Read<char>(0, std::min<uint64_t>(h.GetFileSize(), 1048576));
-						of << std::string_view(buf.begin(), buf.end()) << "\n";
-					} catch (const std::exception& e) {
-						of << std::format("ERROR: Failed to read config file at {}: {}\n", path.wstring(), e.what());
-					}
-				}
+				};
+				dumpConfig("Init Config", config->Init.GetConfigPath());
+				dumpConfig("Runtime Config", config->Runtime.GetConfigPath());
+				dumpConfig("Opcode Config", config->Game.GetConfigPath());
 				if (const auto entries = config->PatchCode.GetEntries(); !entries->empty()) {
 					of << "\nPatchCode:\n";
 					for (const auto& entry : *entries)
@@ -389,9 +374,7 @@ std::optional<std::filesystem::path> XivAlexander::Misc::Logger::AskAndExportLog
 				throw Utils::Win32::Error("ShellExecuteExW");
 		}
 
-	} catch (const Utils::Win32::CancelledError&) {  // NOLINT(bugprone-empty-catch)
-		// pass
-
+	} catch (const Utils::Win32::CancelledError&) {
 	} catch (const std::exception& e) {
 		Dll::MessageBoxF(hwndDialogParent, MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what());
 	}

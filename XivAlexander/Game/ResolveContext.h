@@ -57,6 +57,7 @@ namespace XivAlexander::Game::Signatures {
 		[[nodiscard]] ScanResult MatchAt(const RegexSignature& signature, std::span<const uint8_t> data, std::string_view what) const;
 		[[nodiscard]] std::optional<ScanResult> TryMatchAt(const RegexSignature& signature, std::span<const uint8_t> data) const;
 
+		[[nodiscard]] std::vector<const void*> TryVtable(const void* const* vtable, size_t maxSlots) const;
 		[[nodiscard]] std::vector<const void*> Vtable(const void* const* vtable, size_t maxSlots, std::string_view what) const;
 
 		template<typename T>

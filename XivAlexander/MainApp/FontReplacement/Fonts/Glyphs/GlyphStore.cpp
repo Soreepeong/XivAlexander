@@ -109,10 +109,6 @@ void FontReplacement::GlyphStore::Release(GameGlyph* glyph) {
 	}
 }
 
-int FontReplacement::GlyphStore::RefCount(GameGlyph* glyph) const {
-	return IsOwn(glyph) ? CellOf(glyph).Refs : 0;
-}
-
 void FontReplacement::GlyphStore::Hand(GameGlyph* glyph, uint64_t frame) {
 	if (IsOwn(glyph))
 		CellOf(glyph).Handed = frame;

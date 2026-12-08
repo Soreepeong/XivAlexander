@@ -10,18 +10,18 @@ namespace Utils {
 
 	public:
 		class Lock {
-			AntiReentry& p;
-			bool re = false;
+			AntiReentry& m_parent;
+			bool m_reentered = false;
 
 		public:
-			explicit Lock(AntiReentry& p)
-				: p(p) {
+			explicit Lock(AntiReentry& parent)
+				: m_parent(parent) {
 				const auto tid = GetCurrentThreadId();
 
-				std::lock_guard lock(p.m_lock);
-				re = p.m_tids.find(tid) != p.m_tids.end();
-				if (!re)
-					p.m_tids.insert(tid);
+				std::lock_guard lock(m_parent.m_lock);
+				m_reentered = m_parent.m_tids.find(tid) != m_parent.m_tids.end();
+				if (!m_reentered)
+					m_parent.m_tids.insert(tid);
 			}
 
 			Lock(const Lock&) = delete;
@@ -30,15 +30,15 @@ namespace Utils {
 			Lock& operator=(Lock&&) = delete;
 
 			~Lock() {
-				if (!re) {
-					std::lock_guard lock(p.m_lock);
-					p.m_tids.erase(GetCurrentThreadId());
+				if (!m_reentered) {
+					std::lock_guard lock(m_parent.m_lock);
+					m_parent.m_tids.erase(GetCurrentThreadId());
 				}
 			}
 
+			// True when this is the outermost entry on the current thread.
 			operator bool() const {
-				// True if new enter
-				return !re;
+				return !m_reentered;
 			}
 		};
 	};

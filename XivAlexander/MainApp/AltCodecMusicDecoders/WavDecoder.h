@@ -36,6 +36,4 @@ namespace XivAlexander::Apps::MainApp {
 		std::pair<uint32_t, uint32_t> DecodeSamples(std::span<const uint8_t> data, std::span<uint8_t> out);
 		std::pair<uint32_t, uint32_t> DecodeReordered(std::span<const uint8_t> data, std::span<uint8_t> out, const uint8_t* order);
 	};
-
-	
 }

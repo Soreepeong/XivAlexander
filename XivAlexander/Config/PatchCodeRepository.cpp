@@ -12,8 +12,13 @@ XivAlexander::PatchCodeRepository::PatchCodeRepository(std::filesystem::path dir
 
 XivAlexander::PatchCodeRepository::~PatchCodeRepository() {
 	m_stopWatching.Set();
-	if (m_watcher)
-		m_watcher.Wait();
+	Utils::Win32::Thread watcher;
+	{
+		const auto lock = std::lock_guard(m_watcherMtx);
+		watcher = std::move(m_watcher);
+	}
+	if (watcher)
+		watcher.Wait();
 }
 
 std::shared_ptr<const std::vector<XivAlexander::PatchCodeRepository::Entry>> XivAlexander::PatchCodeRepository::GetEntries() const {
@@ -49,7 +54,7 @@ void XivAlexander::PatchCodeRepository::Reload() {
 		}
 	}
 	if (ec)
-		m_logger->Format<LogLevel::Warning>(LogCategory::PatchCode, "Failed to list {}: {}", xivres::util::unicode::convert<std::string>(m_directory.wstring()), ec.message());
+		m_logger->Format<LogLevel::Warning>(LogCategory::PatchCode, "Failed to list {}: {}", Utils::ToUtf8(m_directory), ec.message());
 
 	std::ranges::sort(entries, [](const Entry& l, const Entry& r) {
 		return _wcsicmp(l.Path.filename().c_str(), r.Path.filename().c_str()) < 0;
@@ -65,20 +70,21 @@ void XivAlexander::PatchCodeRepository::Reload() {
 }
 
 void XivAlexander::PatchCodeRepository::StartWatching() {
+	const auto lock = std::lock_guard(m_watcherMtx);
 	if (m_watcher)
 		return;
 
 	m_watcher = Utils::Win32::Thread(L"XivAlexander::PatchCodeRepository::Watcher", [this] {
 		const auto hChange = FindFirstChangeNotificationW(m_directory.c_str(), FALSE, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE);
 		if (hChange == INVALID_HANDLE_VALUE) {
-			m_logger->Format<LogLevel::Warning>(LogCategory::PatchCode, "Cannot watch {} for changes: {}", xivres::util::unicode::convert<std::string>(m_directory.wstring()), GetLastError());
+			m_logger->Format<LogLevel::Warning>(LogCategory::PatchCode, "Cannot watch {} for changes: {}", Utils::ToUtf8(m_directory), GetLastError());
 			return;
 		}
 		const auto closeChange = xivres::util::on_dtor([hChange] { FindCloseChangeNotification(hChange); });
 
 		const HANDLE handles[]{m_stopWatching, hChange};
 		while (WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-			// Editors and the update check write in bursts; wait until the directory settles.
+			// Debounce burst writes from text editors and the update checker.
 			DWORD waitResult;
 			do {
 				if (!FindNextChangeNotification(hChange))

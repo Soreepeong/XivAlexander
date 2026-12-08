@@ -85,10 +85,8 @@ FontReplacement::GameFontSet* FontReplacement::TextLayoutHooks::MeasureSetUpDeto
 
 	m_context.ApplyNodeBold(set, node);
 
-	// Hinting rounds glyphs of different sizes differently, so text measured in the node's units (a speech balloon's) is laid out with the
-	// glyphs it is drawn with, of its size on screen. Nameplate bakes are left alone, being drawn at a scale of their own.
+	// Measure non-nameplate nodes at their on-screen scale so hinted advances match drawn glyphs.
 	if (m_state.IsOn() && considerScale == 0 && !m_context.HasPickScale(set)) {
-		// Whether it is a nameplate's is asked last, as that looks through the loaded addons.
 		const auto scale = m_context.NodeScaleOf(node);
 		if (std::isfinite(scale) && scale > 0 && std::abs(scale - 1) > 0.001f && !(IsNamePlateText && IsNamePlateText(node)))
 			m_context.PickScaleOf(set) = scale;
@@ -107,28 +105,22 @@ FontReplacement::GameFont* FontReplacement::TextLayoutHooks::PickFontDetour(Game
 	if (!font)
 		return font;
 
-	// The picker's cache is keyed by its own size, not the one copies are chosen by, so a copy picked before is decided again.
 	font = m_copies.OriginalOf(font);
-
-	// A font not built yet (its glyph map may be gone) is left alone.
 	if (!m_state.IsOn() || !font->IsReady())
 		return font;
 
 	try {
 		const auto size = m_context.PickSizeOf(set);
-
-		// Wrapped text keeps what it is laid out with.
 		int halfPx;
 		bool clamped;
 		const auto copy = m_copies.Pick(font, size, !m_context.Wrapping(), halfPx, clamped);
 
-		// Any renderer scale but exactly 1 resamples bilinearly (soft text), while a quarter pixel of size error doesn't show.
+		// Match copy->Size() to size unless clamped so the renderer keeps 1:1 point sampling.
 		if (halfPx < ReplacementFontTable::MaxHalfPx && halfPx > ReplacementFontTable::MinHalfPx)
 			copy->Size() = clamped ? static_cast<float>(halfPx) / 2 : size;
 		set->CurrentFont() = copy;
 		return copy;
 	} catch (const std::exception& e) {
-		// Failing forgets every set's pick, this one's too, which the game is about to lay out with.
 		const auto pickedSize = set->CurrentFontSize();
 		m_state.Fail("Replacing a font failed", e);
 		set->CurrentFont() = font;
@@ -138,7 +130,7 @@ FontReplacement::GameFont* FontReplacement::TextLayoutHooks::PickFontDetour(Game
 }
 
 uintptr_t FontReplacement::TextLayoutHooks::LayOutCharacterDetour(uintptr_t analyzer, const uint8_t** text, uintptr_t state) {
-	// An invalid lead byte bypasses GetGlyph and a truncated sequence steps past the terminator, so U+3013 is laid out instead.
+	// Substitute U+3013 for invalid or truncated UTF-8 sequences.
 	static constexpr uint8_t Geta[]{0xE3, 0x80, 0x93, 0};
 	const auto p = *text;
 	const auto invalid = m_state.IsOn() && *p >= 0x80 && (*p < 0xC0 || *p >= 0xF8 || GameUtf8::CharacterLength(p) == 0);

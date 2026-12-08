@@ -10,19 +10,14 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// OnRequestedUpdate (SetCommonNamePlate's body, inlined in 7.56h) never scales a plate below this factor.
 	constexpr float MinDistanceFactor = 0.05f;
-
-	// AtkUnitBase::Name.
 	constexpr size_t AddonNameOffset = 8;
 	constexpr size_t AddonNameCapacity = 32;
 	constexpr char AddonName[] = "NamePlate";
-
-	// Bake scales beyond these are not worth it (or are a measuring error).
 	constexpr float MinBakeScale = 0.5f;
 	constexpr float MaxBakeScale = 4.f;
 
-	// A plate shown this much larger than its bake is baked again; within this of its bake scale it is drawn at exactly 1.
+	// Relative scale tolerance for rebaking and snapping to 1:1.
 	constexpr float ScaleTolerance = 0.02f;
 }
 
@@ -163,7 +158,6 @@ std::optional<float> FontReplacement::NamePlateText::GetFullSizeScale(uintptr_t 
 	return std::isfinite(scale) ? std::optional(scale) : std::nullopt;
 }
 
-// OnRequestedUpdate calls this for plates with NeedsToBeBaked, which it clears on success.
 uint8_t FontReplacement::NamePlateText::AllocateBakeDetour(uintptr_t renderer, uintptr_t obj) {
 	SeeRenderer(renderer);
 	auto previous = 0.f;
@@ -176,7 +170,7 @@ uint8_t FontReplacement::NamePlateText::AllocateBakeDetour(uintptr_t renderer, u
 	if (!fullSize)
 		return m_allocateBakeHook->Original(renderer, obj);
 
-	// Never below the previous bake scale, since the plate was shown that large.
+	// Never shrink below the previous bake scale.
 	const auto scale = std::clamp((std::max)(*fullSize, previous), MinBakeScale, MaxBakeScale);
 
 	auto& textW = At<int16_t>(obj + m_objectTextW);
@@ -195,7 +189,6 @@ uint8_t FontReplacement::NamePlateText::AllocateBakeDetour(uintptr_t renderer, u
 void FontReplacement::NamePlateText::PrepareDetour(uintptr_t renderer, float* rect, GameFontSet* set, uintptr_t node) {
 	m_prepareHook->Original(renderer, rect, set, node);
 
-	// The original sets the node scale to 1, so a region allocated at another scale needs its own.
 	const auto bake = At<uintptr_t>(renderer + m_rendererCurrentBakeData);
 	if (const auto it = bake ? m_bakeScales.find(bake) : m_bakeScales.end(); it != m_bakeScales.end()) {
 		set->NodeScaleX() = it->second;
@@ -217,13 +210,11 @@ void FontReplacement::NamePlateText::DrawBakedDetour(uintptr_t renderer, uintptr
 		transform[i] = Transform(node, i);
 	const auto shown = std::sqrt(transform[0] * transform[0] + transform[1] * transform[1]);
 
-	// Plates shown over 100 percent up close or when targeted outgrow their bake, and are drawn live until baked again.
 	const auto obj = bake;
 	if (shown > scale * (1 + ScaleTolerance) && !NeedsToBeBaked(obj) && GetEffectiveMode() == FontReplacementNamePlateMode::BakedAtFullSize)
 		SetNeedsToBeBaked(obj);
 
-	// The original point samples only under an exact identity transform (bilinear blurs moving plates even at 1:1), so the
-	// node is given in bake pixels and a near-1 transform snaps to identity, as plates aren't rotated.
+	// Snap near-1:1 scale to identity so the game uses point sampling instead of bilinear.
 	auto& widthField = At<uint16_t>(node + m_nodeWidth);
 	auto& heightField = At<uint16_t>(node + m_nodeHeight);
 	auto& textYOffsetField = At<int16_t>(bake + m_bakeTextYOffset);
@@ -246,7 +237,6 @@ void FontReplacement::NamePlateText::DrawBakedDetour(uintptr_t renderer, uintptr
 	m_drawBakedHook->Original(renderer, node, bake);
 }
 
-// Live mode borrows the renderer's own live mode, which the game's text render mode setting normally controls.
 void FontReplacement::NamePlateText::BakePlateDrawDetour(uintptr_t renderer, uintptr_t node) {
 	SeeRenderer(renderer);
 	if (GetEffectiveMode() != FontReplacementNamePlateMode::Live) {

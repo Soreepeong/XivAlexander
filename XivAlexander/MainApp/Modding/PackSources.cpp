@@ -15,13 +15,19 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 	namespace {
 		constexpr auto ReplacementRootMarkerName = "replacement-root.marker";
 
+		bool PathsEquivalent(const std::filesystem::path& a, const std::filesystem::path& b) {
+			std::error_code ec;
+			return equivalent(a, b, ec) && !ec;
+		}
+
 		void CollectMarkedRoots(const std::filesystem::path& dir, const char* markerName, std::vector<std::filesystem::path>& roots) {
 			std::error_code ec;
 			if (!is_directory(dir, ec) || ec)
 				return;
 
 			if (exists(dir / markerName, ec) && !ec) {
-				roots.emplace_back(dir);
+				if (std::ranges::none_of(roots, [&dir](const auto& existing) { return PathsEquivalent(existing, dir); }))
+					roots.emplace_back(dir);
 				return;
 			}
 
@@ -32,15 +38,63 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 					CollectMarkedRoots(iter.path(), markerName, roots);
 			}
 		}
+
+		void LogAddResult(
+			Misc::Logger& logger,
+			const xivres::sqpack::generator& creator,
+			std::string_view label,
+			const xivres::sqpack::generator::add_result& result,
+			bool includeIgnored = true
+		) {
+			if (includeIgnored) {
+				logger.Format<LogLevel::Info>(LogCategory::VirtualSqPacks,
+					"[{}/{}] {}: added {}, replaced {}, ignored {}, error {}",
+					creator.DatExpac, creator.DatName, label,
+					result.Added.size(), result.Replaced.size(), result.SkippedExisting.size(), result.Error.size());
+			} else {
+				logger.Format<LogLevel::Info>(LogCategory::VirtualSqPacks,
+					"[{}/{}] {}: added {}, replaced {}, error {}",
+					creator.DatExpac, creator.DatName, label,
+					result.Added.size(), result.Replaced.size(), result.Error.size());
+			}
+			for (const auto& error : result.Error) {
+				logger.Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
+					"\t=> Error processing {}: {}", error.first, error.second);
+			}
+		}
 	}
 
 	PackSources::PackSources()
 		: m_config(Config::Acquire())
 		, m_logger(Misc::Logger::Acquire())
-		, m_additionalGameDirectories(CollectAdditionalGameDirectories())
+		, m_additionalGameDirectories(AdditionalGameDirectories(*m_config))
 		, m_replacementRoots(CollectReplacementRoots()) {}
 
 	PackSources::~PackSources() = default;
+
+	const PackSources::VoiceDirHashes& PackSources::VoiceDirectories() {
+		static const VoiceDirHashes s_hashes = [] {
+			const auto battle = xivres::path_spec::hash("sound/voice/vo_battle");
+			const auto cm = xivres::path_spec::hash("sound/voice/vo_cm");
+			const auto emote = xivres::path_spec::hash("sound/voice/vo_emote");
+			const auto line = xivres::path_spec::hash("sound/voice/vo_line");
+			return VoiceDirHashes{
+				.Battle = battle,
+				.Cm = cm,
+				.Emote = emote,
+				.Line = line,
+				.All = {battle, cm, emote, line},
+			};
+		}();
+		return s_hashes;
+	}
+
+	std::vector<std::filesystem::path> PackSources::AdditionalGameDirectories(const Config& config) {
+		std::vector<std::filesystem::path> dirs;
+		for (const auto& dir : ToggledPath::EnabledOf(config.Runtime.Modding.AdditionalSqpackRootDirectories.Value()))
+			dirs.emplace_back(Config::TranslatePath(dir));
+		return dirs;
+	}
 
 	std::shared_ptr<const xivres::stream> PackSources::Populate(
 		xivres::sqpack::generator& creator,
@@ -48,16 +102,8 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		const TtmpLibrary::Reservations& modpackReservations,
 		FutureReservations& futureReservations) const {
 
-		if (const auto result = creator.add_sqpack(indexFile, true, true, true); result.any()) {
-			m_logger->Format<LogLevel::Info>(LogCategory::VirtualSqPacks,
-				"[{}/{}] Source: added {}, replaced {}, ignored {}, error {}",
-				creator.DatExpac, creator.DatName,
-				result.Added.size(), result.Replaced.size(), result.SkippedExisting.size(), result.Error.size());
-			for (const auto& error : result.Error) {
-				m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
-					"\t=> Error processing {}: {}", error.first, error.second);
-			}
-		}
+		if (const auto result = creator.add_sqpack(indexFile, true, true, true); result.any())
+			LogAddResult(*m_logger, creator, "Source", result);
 
 		if (creator.DatExpac != "ffxiv" || creator.DatName != "0a0000") {
 			for (const auto& additionalGameDirectory : m_additionalGameDirectories) {
@@ -65,32 +111,17 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				if (!exists(file))
 					continue;
 
-				if (const auto result = creator.add_sqpack(file, false, false); result.any()) {
-					m_logger->Format<LogLevel::Info>(LogCategory::VirtualSqPacks,
-						"[{}/{}] {}: added {}, replaced {}, ignored {}, error {}",
-						creator.DatExpac, creator.DatName, file,
-						result.Added.size(), result.Replaced.size(), result.SkippedExisting.size(), result.Error.size());
-					for (const auto& error : result.Error) {
-						m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
-							"	=> Error processing {}: {}", error.first, error.second);
-					}
-				}
+				if (const auto result = creator.add_sqpack(file, false, false); result.any())
+					LogAddResult(*m_logger, creator, Utils::ToUtf8(file), result);
 			}
 		}
 
-		// Excel data of other clients is not merged raw; only what ExcelMerger decided on is added.
+		// Other clients' Excel data is added only via ExcelMerger.
 		if (creator.DatExpac == "ffxiv" && creator.DatName == "0a0000" && !m_excelEntries.empty()) {
 			xivres::sqpack::generator::add_result result;
 			for (const auto& entry : m_excelEntries)
 				creator.add(result, entry, true);
-			m_logger->Format<LogLevel::Info>(LogCategory::VirtualSqPacks,
-				"[{}/{}] Merged excel data: added {}, replaced {}, error {}",
-				creator.DatExpac, creator.DatName,
-				result.Added.size(), result.Replaced.size(), result.Error.size());
-			for (const auto& error : result.Error) {
-				m_logger->Format<LogLevel::Warning>(LogCategory::VirtualSqPacks,
-					"\t=> Error processing {}: {}", error.first, error.second);
-			}
+			LogAddResult(*m_logger, creator, "Merged excel data", result, false);
 		}
 
 		std::shared_ptr<const xivres::stream> emptyScd;
@@ -117,7 +148,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				stream->emplace_tag<SourceNoteTag>("muted");
 				emptyScd = std::move(stream);
 			} catch (std::out_of_range&) {
-				// ignore
 			}
 		}
 
@@ -149,14 +179,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		futureReservations.Reserve(creator);
 
 		if (emptyScd) {
-			const uint32_t voiceDirs[]{
-				xivres::path_spec::hash("sound/voice/vo_battle"),
-				xivres::path_spec::hash("sound/voice/vo_cm"),
-				xivres::path_spec::hash("sound/voice/vo_emote"),
-				xivres::path_spec::hash("sound/voice/vo_line"),
-			};
+			const auto& voiceDirs = VoiceDirectories().All;
 			for (const auto& pathSpec : creator.all_path_spec()) {
-				if (std::ranges::find(voiceDirs, pathSpec.path_hash()) != std::end(voiceDirs))
+				if (std::ranges::find(voiceDirs, pathSpec.path_hash()) != voiceDirs.end())
 					creator.reserve_space(pathSpec, static_cast<uint32_t>(emptyScd->size()));
 			}
 		}
@@ -170,8 +195,19 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			roots.emplace_back(m_config->TranslateDirectoryPath(dir));
 
 		const auto configured = roots.size();
-		for (size_t i = 0; i < configured; i++)
-			CollectMarkedRoots(roots[i], ReplacementRootMarkerName, roots);
+		for (size_t i = 0; i < configured; i++) {
+			std::error_code ec;
+			if (!is_directory(roots[i], ec) || ec)
+				continue;
+			if (exists(roots[i] / ReplacementRootMarkerName, ec) && !ec)
+				continue;
+			for (const auto& iter : std::filesystem::directory_iterator(roots[i], ec)) {
+				if (ec)
+					break;
+				if (iter.is_directory(ec) && !ec)
+					CollectMarkedRoots(iter.path(), ReplacementRootMarkerName, roots);
+			}
+		}
 
 		if (roots.size() > configured) {
 			m_logger->Format<LogLevel::Info>(LogCategory::VirtualSqPacks,
@@ -180,13 +216,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				ReplacementRootMarkerName);
 		}
 		return roots;
-	}
-
-	std::vector<std::filesystem::path> PackSources::CollectAdditionalGameDirectories() const {
-		std::vector<std::filesystem::path> dirs;
-		for (const auto& dir : ToggledPath::EnabledOf(m_config->Runtime.Modding.AdditionalSqpackRootDirectories.Value()))
-			dirs.emplace_back(Config::TranslatePath(dir));
-		return dirs;
 	}
 
 	std::shared_ptr<const PackSources::ReplacementFiles> PackSources::GetReplacementFiles(const std::string& packKey, const std::filesystem::path& indexPath) const {
@@ -233,8 +262,9 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			dirs.emplace_back(dir / datExpac / std::format("{}.win32", datName), dir / datExpac / std::format("{}.win32", datName));
 		}
 		std::filesystem::path pathPrefix;
-		if (const auto datType = indexPath.filename().wstring().substr(0, 2);
-			lstrcmpiW(datType.c_str(), L"0c") == 0)
+		auto datType = indexPath.filename().wstring().substr(0, 2);
+		CharLowerW(datType.data());
+		if (datType == L"0c")
 			pathPrefix = std::format("music/{}", datExpac);
 		else if (datType == L"02")
 			pathPrefix = std::format("bg/{}", datExpac);
@@ -283,7 +313,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 				continue;
 			}
 
-			// later ones win, as they did when added to the pack one by one
 			std::ranges::sort(files);
 			for (const auto& file : files) {
 				try {

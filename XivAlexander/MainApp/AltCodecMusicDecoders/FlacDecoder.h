@@ -16,9 +16,8 @@ namespace XivAlexander::Apps::MainApp {
 
 	class FlacDecoder final : public BufferedDecoder<FlacQueueLength>, FLAC::Decoder::Stream {
 		static_assert(MaxChannelCount <= FLAC__MAX_CHANNELS);
-		static_assert(TargetBitDepthInBytes <= FLAC__MAX_BITS_PER_SAMPLE);
+		static_assert(TargetBitDepthInBytes * 8 <= FLAC__MAX_BITS_PER_SAMPLE);
 
-		// names modeled from FLAC__STREAM_DECODER_...
 		enum class Progress : uint8_t {
 			AwaitingPayload,
 			SearchForFrameSync,
@@ -41,10 +40,8 @@ namespace XivAlexander::Apps::MainApp {
 		uint32_t m_sourceBits = 16;
 
 		Utils::RingBuffer<uint8_t, std::bit_ceil(MaxDecodedFrameLength)> m_decodeBuffer;
-		// updates during libFLAC callbacks
 		size_t m_queueOffset = 0;
 		size_t m_streamOffset = 0;
-		// values to assign to the above after finishing reading the current frame (libFLAC callbacks are complete)
 		size_t m_queueOffsetNextFrame = 0;
 		size_t m_streamOffsetNextFrame = 0;
 		size_t m_garbageLength = 0;
@@ -64,7 +61,7 @@ namespace XivAlexander::Apps::MainApp {
 
 		FLAC__StreamDecoderReadStatus read_callback(FLAC__byte buffer[], size_t* bytes) override;
 		FLAC__StreamDecoderWriteStatus write_callback(const FLAC__Frame* frame, const FLAC__int32* const buffer[]) override;
-		FLAC__StreamDecoderTellStatus tell_callback(FLAC__uint64* absolute_byte_offset) override;
+		FLAC__StreamDecoderTellStatus tell_callback(FLAC__uint64* absoluteByteOffset) override;
 		void error_callback(FLAC__StreamDecoderErrorStatus) override;
 	};
 }

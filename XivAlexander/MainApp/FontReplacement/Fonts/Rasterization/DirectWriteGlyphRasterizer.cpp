@@ -11,7 +11,7 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 namespace {
-	// A font may still render aliased (its recommended mode), leaving the ClearType texture empty; the 1x1 texture holds 8-bit coverage when antialiased.
+	// Falls back to ALIASED_1x1 when recommended aliased rendering leaves the ClearType texture empty.
 	std::pair<DWRITE_TEXTURE_TYPE, RECT> GetTexture(IDWriteGlyphRunAnalysis* analysis, bool subpixel) {
 		RECT bounds{};
 		if (subpixel) {
@@ -44,7 +44,7 @@ namespace {
 			for (auto x = 0; x < width; x++) {
 				const auto from = (static_cast<size_t>(y) * width + x) * channels;
 				const auto to = (static_cast<size_t>(x) * height + (height - 1 - y)) * channels;
-				std::copy_n(&pixels[from], channels, &res[to]);
+				std::copy_n(pixels.data() + from, channels, res.data() + to);
 			}
 		}
 		return res;
@@ -70,7 +70,7 @@ FontReplacement::RasterGlyph FontReplacement::DirectWriteGlyphRasterizer::Raster
 	float originY) const {
 	const auto subpixel = UsesSubpixel(parameters);
 	const auto turned = subpixel && IsVertical(m_subpixelOrder);
-	if (turned && m_verticalWithFreeType) {
+	if (turned && m_verticalRenderer == FontReplacementVerticalSubpixelRenderer::FreeType) {
 		if (auto drawn = RasterizeWithFreeType(face, px, glyphs, advances, offsets, count, originX, advance, parameters, transform, originY))
 			return std::move(*drawn);
 	}
@@ -117,15 +117,14 @@ std::optional<FontReplacement::RasterGlyph> FontReplacement::DirectWriteGlyphRas
 	if (!ftFace || !FreeTypeGlyphRasterizer::IsScalable(ftFace))
 		return std::nullopt;
 
-	// DirectWrite's oblique simulation slants before the transformation; its bold simulation adds 1/50 em both ways.
+	// DirectWrite slants before transform and emboldens by 1/50 em on each axis.
 	const auto simulations = face->GetSimulations();
 	auto t = transform;
 	if (simulations & DWRITE_FONT_SIMULATIONS_OBLIQUE)
 		t *= Matrix2x2{1, -FontChanger::ElementFonts::SynthesizedFace::ObliqueSlope, 0, 1};
 	const auto embolden = simulations & DWRITE_FONT_SIMULATIONS_BOLD ? 1.f / 50 : 0.f;
 
-	// GDI's modes hint both ways and the natural ones vertically only, always with the font's own hinting as DirectWrite does, since FreeType's light
-	// mode would auto-hint TrueType fonts and round heights differently.
+	// Disable FreeType's auto-hinter so TrueType bytecode hinting matches DirectWrite's vertical metrics.
 	const FreeTypeParams ftParams{
 		.LoadFlags = parameters.GridFitMode == DWRITE_GRID_FIT_MODE_DISABLED ? FT_LOAD_NO_HINTING : FT_LOAD_NO_AUTOHINT,
 		.RenderMode = parameters.RenderMode == DWRITE_RENDERING_MODE1_GDI_CLASSIC || parameters.RenderMode == DWRITE_RENDERING_MODE1_GDI_NATURAL
@@ -150,7 +149,7 @@ IDWriteGlyphRunAnalysisPtr FontReplacement::DirectWriteGlyphRasterizer::CreateAn
 	const Matrix2x2& transform,
 	bool subpixel,
 	bool turned) const {
-	// DirectWrite transforms row vectors; the origin is on screen, after the transformation.
+	// DirectWrite transforms row vectors with post-transform screen origin.
 	auto matrix = DWRITE_MATRIX{transform.M11, transform.M21, transform.M12, transform.M22, originX, originY};
 	if (turned)
 		matrix = {matrix.m12, -matrix.m11, matrix.m22, -matrix.m21, matrix.dy, -matrix.dx};

@@ -8,15 +8,8 @@
 #include "Game/AsiStream.h"
 
 namespace XivAlexander::Apps::MainApp {
-	using Game::AsiFetchCallback;
 	using Game::AsiStream;
-	using Game::AsiStreamAttributeFn;
 	using Game::AsiStreamFlag;
-	using Game::AsiStreamOpenFn;
-	using Game::AsiStreamProcessFn;
-	using Game::AsiStreamResetFn;
-	using Game::AsiStreamSetUpDecoderFn;
-	using Game::AsiStreamUserFfxiv;
 	using Game::NoFetchOffset;
 
 	constexpr auto MaxChannelCount = 8;
@@ -28,17 +21,17 @@ namespace XivAlexander::Apps::MainApp {
 	}) * MaxChannelCount * TargetBitDepthInBytes;
 
 	inline const uint8_t* VorbisChannelOrderFromPcm(uint32_t channels) {
-		static constexpr uint8_t ch2_1[] = {0, 2, 1};
-		static constexpr uint8_t ch4_1[] = {0, 2, 1, 3, 4};
-		static constexpr uint8_t ch5_1[] = {0, 2, 1, 4, 5, 3};
-		static constexpr uint8_t ch6_1[] = {0, 2, 1, 5, 6, 4, 3};
-		static constexpr uint8_t ch7_1[] = {0, 2, 1, 6, 7, 4, 5, 3};
+		static constexpr uint8_t Ch2_1[] = {0, 2, 1};
+		static constexpr uint8_t Ch4_1[] = {0, 2, 1, 3, 4};
+		static constexpr uint8_t Ch5_1[] = {0, 2, 1, 4, 5, 3};
+		static constexpr uint8_t Ch6_1[] = {0, 2, 1, 5, 6, 4, 3};
+		static constexpr uint8_t Ch7_1[] = {0, 2, 1, 6, 7, 4, 5, 3};
 		switch (channels) {
-			case 3: return ch2_1;
-			case 5: return ch4_1;
-			case 6: return ch5_1;
-			case 7: return ch6_1;
-			case 8: return ch7_1;
+			case 3: return Ch2_1;
+			case 5: return Ch4_1;
+			case 6: return Ch5_1;
+			case 7: return Ch6_1;
+			case 8: return Ch7_1;
 			default: return nullptr;
 		}
 	}
@@ -54,15 +47,15 @@ namespace XivAlexander::Apps::MainApp {
 
 		[[nodiscard]] virtual const char* Name() const = 0;
 
-		// matches AsiStreamBlahFn
 		virtual uint32_t Process(AsiStream& stream, void* buffer, uint32_t bufferSize) = 0;
 		virtual uint32_t Attribute(AsiStream& stream, int attrib) = 0;
 		virtual void Reset(AsiStream& stream) = 0;
 
-		void ParseHeader(std::span<const uint8_t> peek) {
+		bool ParseHeader(std::span<const uint8_t> peek) {
 			if (m_headerParsed)
-				return;
+				return true;
 			m_headerParsed = ParseHeaderInternal(peek);
+			return m_headerParsed;
 		}
 
 		[[nodiscard]] uint32_t ChannelCount() const { return m_channelCount; }

@@ -8,30 +8,27 @@
 #include "MainApp/FontReplacement/Fonts/Records/ShapedCluster.h"
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// In whole pixels.
 	struct LineMetrics {
 		int Ascent = 0;
 		int LineHeight = 0;
 	};
 
-	// As xivres fixed_size_font, before LoadedFontElement::Wrap places the glyphs: sizes are the element's, and glyphs are relative to the
-	// pen on the baseline.
+	// Unwrapped face source producing baseline-relative glyphs at element pixel sizes.
 	class IFaceSource {
 	public:
 		virtual ~IFaceSource() = default;
 
 		[[nodiscard]] virtual const std::set<char32_t>& Codepoints() = 0;
 
-		// Shared by the whole font, so that its elements' text lines up; ignored without DirectWrite. Set before the source is shared.
 		virtual void SetMeasureMode(DWRITE_MEASURING_MODE mode) {}
 
-		// Glyph IDs are glyph indices for outline fonts and codepoints otherwise; 0 is no glyph.
+		// Returns glyph index for outline fonts or codepoint otherwise (0 when missing).
 		[[nodiscard]] virtual uint32_t GetGlyphId(char32_t codepoint) = 0;
 
-		// Before the source's transformation and emboldening, as layout places it.
+		// Layout advance before source transform and emboldening.
 		[[nodiscard]] virtual float GetAdvance(float px, uint32_t glyphId) = 0;
 
-		// With the source's transformation and emboldening.
+		// Advance after source transform and emboldening.
 		[[nodiscard]] virtual float GetScreenAdvance(float px, const GlyphRun& run) {
 			auto sum = 0.f;
 			for (const auto a : run.Advances)
@@ -41,16 +38,13 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 		[[nodiscard]] virtual LineMetrics GetLineMetrics(float px) = 0;
 
-		// From the BASE table, in pixels above the glyphs' origin.
+		// Baseline offset from the BASE table in pixels above the glyph origin.
 		[[nodiscard]] virtual std::optional<float> TryGetBaseline(float px, Baseline baseline) = 0;
 
-		// The bool is false if the source has no italic and returns itself.
 		[[nodiscard]] virtual std::pair<IFaceSource*, bool> GetItalic() { return {this, false}; }
-
-		// Itself if it has no bolder face.
 		[[nodiscard]] virtual IFaceSource* GetBold() { return this; }
 
-		// Clusters are in logical order and stop before the first one lacking a glyph; returns the code units shaped, at a cluster boundary.
+		// Shapes logical clusters up to the first missing glyph and returns the UTF-16 code units consumed.
 		virtual int Shape(float px, std::wstring_view text, const ScriptToken& script, std::vector<ShapedCluster>& clusters) = 0;
 
 		[[nodiscard]] virtual std::optional<RasterGlyph> Rasterize(float px, const GlyphRun& run, const RasterizeOptions& options = {}) = 0;

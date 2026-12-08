@@ -4,7 +4,7 @@
 #include "MainApp/FontReplacement/Fonts/Shaders/SubpixelShaders.h"
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// The subpixel settings wanted, read from the system every RefreshMs while on, and at once when the setting changes.
+	// Polls system ClearType settings every RefreshMs while active and immediately on mode changes.
 	class SubpixelSettingsSource {
 		// The window may move to another monitor.
 		static constexpr uint64_t RefreshMs = 2000;

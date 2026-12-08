@@ -7,13 +7,14 @@ namespace XivAlexander::Apps::MainApp {
 }
 
 namespace XivAlexander::Apps::MainApp::Features {
-	/// Keeps ExcelMerger's merged text out of what the game sends: chat links are changed back; anything left holds the connection until the user decides.
+	/// Prevents merged text from being sent to the server.
+	/// Rewrites chat links back to the game language and holds any remaining merged text for confirmation.
 	class OutgoingText {
 		struct Implementation;
 		const std::unique_ptr<Implementation> m_pImpl;
 
 	public:
-		/// The chat rewrite hooks the game, so it is left out when version-sensitive features are not allowed; the network check is not.
+		/// Rewriting chat hooks the game and requires version-sensitive features. Network inspection does not.
 		OutgoingText(App& app, bool rewriteChat);
 		~OutgoingText();
 	};

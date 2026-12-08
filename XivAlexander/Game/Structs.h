@@ -1,5 +1,8 @@
 ﻿#pragma once
 
+#include <cstdint>
+#include <vector>
+
 namespace XivAlexander::Game {
 	// LoginSessions refuses its lobby login hook unless the game's copy reads these fields here.
 	struct Utf8String {

@@ -6,25 +6,23 @@
 #include "resource.h"
 #include "XivAlexander.h"
 
-constexpr auto margin = 10.;
-constexpr auto elementHeight = 30.;
-constexpr auto buttonWidth = 80.;
-
-constexpr auto WmDelayedShow = WM_APP + 1;
-
 namespace {
+	constexpr auto Margin = 10.;
+	constexpr auto ElementHeight = 30.;
+	constexpr auto ButtonWidth = 80.;
+
 	WNDCLASSEXW WindowClass() {
 		const auto hIcon = Utils::Win32::Icon(LoadIconW(Dll::Module(), MAKEINTRESOURCEW(IDI_TRAY_ICON)),
 			nullptr,
 			"LoadIconW");
 		WNDCLASSEXW wcex{};
-		wcex.cbSize = sizeof(WNDCLASSEX);
+		wcex.cbSize = sizeof(WNDCLASSEXW);
 		wcex.style = CS_HREDRAW | CS_VREDRAW;
 		wcex.cbClsExtra = 0;
 		wcex.cbWndExtra = 0;
 		wcex.hInstance = Dll::Module();
 		wcex.hIcon = hIcon;
-		wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
+		wcex.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 		wcex.hbrBackground = GetSysColorBrush(COLOR_WINDOW);
 		wcex.lpszClassName = L"XivAlexander::Window::ProgressPopupWindow";
 		wcex.hIconSm = hIcon;
@@ -46,12 +44,7 @@ XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::ProgressPopupWindow(HW
 		return DefSubclassProc(hWnd, uMsg, wParam, lParam);
 	}, 0, 0);
 
-	NONCLIENTMETRICS ncm = {.cbSize = sizeof(NONCLIENTMETRICS)};
-	SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICS), &ncm, 0);
-	ncm.lfMessageFont.lfHeight = ncm.lfMessageFont.lfHeight;
-	m_hFont = CreateFontIndirectW(&ncm.lfMessageFont);
-	SendMessageW(m_hMessage, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), TRUE);
-	SendMessageW(m_hCancelButton, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), TRUE);
+	UpdateFont();
 	m_hBgBrush = GetThemeColors(IsDarkModeEnabled()).CreateBackgroundBrush();
 
 	ProgressPopupWindow::ApplyLanguage(m_config->Runtime.GetLangId());
@@ -119,7 +112,7 @@ DWORD XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::DoModalLoop(int 
 		const auto remaining = until - static_cast<int64_t>(GetTickCount64());
 		if (remaining < 0)
 			return WAIT_TIMEOUT;
-		const auto which = MsgWaitForMultipleObjectsEx(static_cast<DWORD>(events.size()), &events[0], static_cast<DWORD>(remaining), QS_ALLEVENTS, 0);
+		const auto which = MsgWaitForMultipleObjectsEx(static_cast<DWORD>(events.size()), events.data(), static_cast<DWORD>(remaining), QS_ALLEVENTS, 0);
 
 		if (which == WAIT_IO_COMPLETION || which == WAIT_FAILED
 			|| (WAIT_OBJECT_0 <= which && which < WAIT_OBJECT_0 + events.size())
@@ -155,11 +148,11 @@ void XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::Show() {
 	else
 		parentRect = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
 
-	RECT targetRect = {0, 0, static_cast<int>(GetZoom() * 640), static_cast<int>(GetZoom() * (margin * 4 + elementHeight * 3))};
+	RECT targetRect = {0, 0, static_cast<int>(GetZoom() * 640), static_cast<int>(GetZoom() * (Margin * 4 + ElementHeight * 3))};
 	AdjustWindowRectEx(&targetRect, GetWindowLongW(m_hWnd, GWL_STYLE), FALSE, 0);
 	SetWindowPos(m_hWnd, HWND_TOPMOST,
-		parentRect.left + (parentRect.right - parentRect.left - targetRect.right - targetRect.left) / 2,
-		parentRect.top + (parentRect.bottom - parentRect.top - targetRect.bottom - targetRect.top) / 2,
+		parentRect.left + (parentRect.right - parentRect.left - (targetRect.right - targetRect.left)) / 2,
+		parentRect.top + (parentRect.bottom - parentRect.top - (targetRect.bottom - targetRect.top)) / 2,
 		targetRect.right - targetRect.left,
 		targetRect.bottom - targetRect.top,
 		SWP_NOACTIVATE | SWP_NOREPOSITION);
@@ -204,26 +197,26 @@ void XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::OnLayout(double z
 		const auto targets = std::map<HWND, RECTLF>{
 			{
 				m_hMessage, {
-					margin,
-					margin,
-					width - margin,
-					margin + elementHeight
+					Margin,
+					Margin,
+					width - Margin,
+					Margin + ElementHeight
 				}
 			},
 			{
 				m_hProgressBar, {
-					margin,
-					margin * 2 + elementHeight,
-					width - margin,
-					margin * 2 + elementHeight * 2
+					Margin,
+					Margin * 2 + ElementHeight,
+					width - Margin,
+					Margin * 2 + ElementHeight * 2
 				}
 			},
 			{
 				m_hCancelButton, {
-					width - margin - buttonWidth,
-					margin * 3 + elementHeight * 2,
-					width - margin,
-					margin * 3 + elementHeight * 3
+					width - Margin - ButtonWidth,
+					Margin * 3 + ElementHeight * 2,
+					width - Margin,
+					Margin * 3 + ElementHeight * 3
 				}
 			},
 		};
@@ -247,8 +240,10 @@ void XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::OnDestroy() {
 	if (m_taskBarList3)
 		m_taskBarList3.Release();
 	BaseWindow::OnDestroy();
-	if (m_hFont)
+	if (m_hFont) {
 		DeleteFont(m_hFont);
+		m_hFont = nullptr;
+	}
 }
 
 LRESULT XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -278,14 +273,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::WndProc(HWND h
 		}
 
 		case WM_DPICHANGED: {
-			if (m_hFont)
-				DeleteFont(m_hFont);
-			NONCLIENTMETRICS ncm = {.cbSize = sizeof(NONCLIENTMETRICS)};
-			SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICS), &ncm, 0);
-			ncm.lfMessageFont.lfHeight = ncm.lfMessageFont.lfHeight;
-			m_hFont = CreateFontIndirectW(&ncm.lfMessageFont);
-			SendMessageW(m_hMessage, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), TRUE);
-			SendMessageW(m_hCancelButton, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), TRUE);
+			UpdateFont();
 			break;
 		}
 
@@ -323,12 +311,24 @@ LRESULT XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::WndProc(HWND h
 }
 
 void XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::OnThemeChanged() {
-	m_hBgBrush = GetThemeColors(IsDarkModeEnabled()).CreateBackgroundBrush();
 	BaseWindow::OnThemeChanged();
+	m_hBgBrush = GetThemeColors(IsDarkModeEnabled()).CreateBackgroundBrush();
 	InvalidateRect(m_hWnd, nullptr, TRUE);
 }
 
 void XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::ApplyLanguage(WORD languageId) {
 	SetWindowTextW(m_hWnd, m_config->Runtime.GetStringRes(IDS_APP_NAME));
 	BaseWindow::ApplyLanguage(languageId);
+}
+
+void XivAlexander::Apps::MainApp::Window::ProgressPopupWindow::UpdateFont() {
+	if (m_hFont) {
+		DeleteFont(m_hFont);
+		m_hFont = nullptr;
+	}
+	NONCLIENTMETRICSW ncm = {.cbSize = sizeof(NONCLIENTMETRICSW)};
+	SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICSW), &ncm, 0);
+	m_hFont = CreateFontIndirectW(&ncm.lfMessageFont);
+	SendMessageW(m_hMessage, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), TRUE);
+	SendMessageW(m_hCancelButton, WM_SETFONT, reinterpret_cast<WPARAM>(m_hFont), TRUE);
 }

@@ -16,7 +16,6 @@ namespace XivAlexander::Apps::MainApp::Window {
 		std::string m_originalConfig;
 
 		xivres::util::on_dtor::multi m_cleanup;
-		xivres::util::on_dtor m_callbackHandle;
 		const UINT m_nTitleStringResourceId;
 
 	public:
@@ -38,6 +37,7 @@ namespace XivAlexander::Apps::MainApp::Window {
 		void OnThemeChanged() override;
 
 		void Initialize();
+		[[nodiscard]] std::string GetEditorText() const;
 		void ApplyScintillaTheme();
 		void ResizeMargin();
 	};

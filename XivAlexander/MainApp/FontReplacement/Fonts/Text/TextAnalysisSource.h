@@ -3,7 +3,7 @@
 #include <dwrite_3.h>
 
 namespace XivAlexander::Apps::MainApp::FontReplacement {
-	// Left to right and en-us; not reference counted, as it lives on the stack, and the text must outlive it.
+	// Stack-allocated LTR en-us IDWriteTextAnalysisSource borrowing caller-owned text.
 	class TextAnalysisSource final : public IDWriteTextAnalysisSource {
 		const wchar_t* m_text;
 		UINT32 m_length;

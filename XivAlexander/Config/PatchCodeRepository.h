@@ -35,6 +35,7 @@ namespace XivAlexander {
 		std::shared_ptr<const std::vector<Entry>> m_entries;
 
 		const Utils::Win32::Event m_stopWatching;
+		std::mutex m_watcherMtx;
 		Utils::Win32::Thread m_watcher;
 
 	public:

@@ -14,16 +14,16 @@
 // Lexilla's CreateLexer would link every lexer it has.
 extern const Lexilla::LexerModule lmJSON;
 
-constexpr int BaseFontSize = 11;
-
 namespace {
+	constexpr int BaseFontSize = 11;
+
 	WNDCLASSEXW WindowClass() {
 		const auto hIcon = Utils::Win32::Icon(
 			LoadIconW(Dll::Module(), MAKEINTRESOURCEW(IDI_TRAY_ICON)),
 			nullptr,
 			"LoadIconW");
 		WNDCLASSEXW wcex{};
-		wcex.cbSize = sizeof(WNDCLASSEX);
+		wcex.cbSize = sizeof(WNDCLASSEXW);
 		wcex.style = CS_HREDRAW | CS_VREDRAW;
 		wcex.cbClsExtra = 0;
 		wcex.cbWndExtra = 0;
@@ -59,7 +59,6 @@ std::filesystem::path XivAlexander::Apps::MainApp::Window::ConfigWindow::GetPath
 }
 
 void XivAlexander::Apps::MainApp::Window::ConfigWindow::Initialize() {
-
 	m_hScintilla = CreateWindowExW(0, L"Scintilla", L"", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
 		0, 0, 0, 0, m_hWnd, nullptr, Dll::Module(), nullptr);
 	m_direct = reinterpret_cast<SciFnDirect>(SendMessageW(m_hScintilla, SCI_GETDIRECTFUNCTION, 0, 0));
@@ -76,7 +75,9 @@ void XivAlexander::Apps::MainApp::Window::ConfigWindow::Initialize() {
 	ApplyScintillaTheme();
 
 	m_cleanup += m_config->Runtime.Ui.ConfigWindow.UseWordWrap.OnChange([this]() {
-		m_direct(m_directPtr, SCI_SETWRAPMODE, m_config->Runtime.Ui.ConfigWindow.UseWordWrap ? SC_WRAP_CHAR : SC_WRAP_NONE, 0);
+		RunOnUiThread([this]() {
+			m_direct(m_directPtr, SCI_SETWRAPMODE, m_config->Runtime.Ui.ConfigWindow.UseWordWrap ? SC_WRAP_CHAR : SC_WRAP_NONE, 0);
+		}, false);
 	});
 
 	Revert();
@@ -86,16 +87,21 @@ void XivAlexander::Apps::MainApp::Window::ConfigWindow::Initialize() {
 }
 
 XivAlexander::Apps::MainApp::Window::ConfigWindow::~ConfigWindow() {
+	m_cleanup.clear();
 	Destroy();
 }
 
 LRESULT XivAlexander::Apps::MainApp::Window::ConfigWindow::OnNotify(const LPNMHDR nmhdr) {
-	if (nmhdr->hwndFrom == m_hScintilla) {
-		const auto nm = reinterpret_cast<SCNotification*>(nmhdr);
-		if (nmhdr->code == SCN_ZOOM)
-			ResizeMargin();
-	}
+	if (nmhdr->hwndFrom == m_hScintilla && nmhdr->code == SCN_ZOOM)
+		ResizeMargin();
 	return BaseWindow::OnNotify(nmhdr);
+}
+
+std::string XivAlexander::Apps::MainApp::Window::ConfigWindow::GetEditorText() const {
+	std::string buf(m_direct(m_directPtr, SCI_GETLENGTH, 0, 0) + 1, '\0');
+	m_direct(m_directPtr, SCI_GETTEXT, buf.length(), reinterpret_cast<sptr_t>(buf.data()));
+	buf.resize(buf.length() - 1);
+	return buf;
 }
 
 void XivAlexander::Apps::MainApp::Window::ConfigWindow::Revert() {
@@ -113,9 +119,7 @@ void XivAlexander::Apps::MainApp::Window::ConfigWindow::Revert() {
 
 bool XivAlexander::Apps::MainApp::Window::ConfigWindow::TrySave() {
 	try {
-		std::string buf(m_direct(m_directPtr, SCI_GETLENGTH, 0, 0) + 1, '\0');
-		m_direct(m_directPtr, SCI_GETTEXT, buf.length(), reinterpret_cast<sptr_t>(buf.data()));
-		buf.resize(buf.length() - 1);
+		const auto buf = GetEditorText();
 		auto buf2 = nlohmann::json::parse(buf).dump(1, '\t');
 		Utils::SaveToFile(GetPath(), buf2);
 		const auto firstVisibleLine = m_direct(m_directPtr, SCI_GETFIRSTVISIBLELINE, 0, 0);
@@ -124,7 +128,7 @@ bool XivAlexander::Apps::MainApp::Window::ConfigWindow::TrySave() {
 			selections[i].first = m_direct(m_directPtr, SCI_GETSELECTIONNCARET, i, 0);
 			selections[i].second = m_direct(m_directPtr, SCI_GETSELECTIONNANCHOR, i, 0);
 		}
-		m_direct(m_directPtr, SCI_SETTEXT, 0, reinterpret_cast<sptr_t>(&buf2[0]));
+		m_direct(m_directPtr, SCI_SETTEXT, 0, reinterpret_cast<sptr_t>(buf2.data()));
 		m_direct(m_directPtr, SCI_CLEARSELECTIONS, 0, 0);
 		for (size_t i = 0; i < selections.size(); ++i)
 			m_direct(m_directPtr, SCI_ADDSELECTION, selections[i].first, selections[i].second);
@@ -132,7 +136,7 @@ bool XivAlexander::Apps::MainApp::Window::ConfigWindow::TrySave() {
 		m_originalConfig = std::move(buf2);
 		if (m_pRepository)
 			m_pRepository->Reload();
-	} catch (nlohmann::json::exception& e) {
+	} catch (const std::exception& e) {
 		Dll::MessageBoxF(m_hWnd, MB_ICONERROR, m_config->Runtime.FormatStringRes(IDS_ERROR_CONFIGURATION_SAVE, e.what()));
 		return false;
 	}
@@ -155,7 +159,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::ConfigWindow::WndProc(HWND hwnd, UI
 		}
 
 		case WM_ACTIVATE:
-			SetFocus(m_hScintilla);
+			if (LOWORD(wParam) != WA_INACTIVE)
+				SetFocus(m_hScintilla);
 			break;
 
 		case WM_COMMAND: {
@@ -186,11 +191,8 @@ LRESULT XivAlexander::Apps::MainApp::Window::ConfigWindow::WndProc(HWND hwnd, UI
 			break;
 		}
 
-		case WM_CLOSE:
-			std::string buf(m_direct(m_directPtr, SCI_GETLENGTH, 0, 0) + 1, '\0');
-			m_direct(m_directPtr, SCI_GETTEXT, buf.length(), reinterpret_cast<sptr_t>(buf.data()));
-			buf.resize(buf.length() - 1);
-			if (buf != m_originalConfig) {
+		case WM_CLOSE: {
+			if (GetEditorText() != m_originalConfig) {
 				switch (Dll::MessageBoxF(m_hWnd, MB_YESNOCANCEL | MB_ICONQUESTION, m_config->Runtime.GetStringRes(IDS_CONFIRM_CONFIG_WINDOW_CLOSE))) {
 					case IDCANCEL:
 						return 0;
@@ -200,6 +202,7 @@ LRESULT XivAlexander::Apps::MainApp::Window::ConfigWindow::WndProc(HWND hwnd, UI
 				}
 			}
 			break;
+		}
 	}
 	return BaseWindow::WndProc(hwnd, uMsg, wParam, lParam);
 }
@@ -221,7 +224,7 @@ void XivAlexander::Apps::MainApp::Window::ConfigWindow::ApplyScintillaTheme() {
 	m_direct(m_directPtr, SCI_STYLESETFORE, STYLE_DEFAULT, colors.GetForeground());
 	m_direct(m_directPtr, SCI_STYLESETBOLD, STYLE_DEFAULT, FALSE);
 	
-	m_direct(m_directPtr, SCI_STYLECLEARALL, 0, 0); // copy from default to all styles
+	m_direct(m_directPtr, SCI_STYLECLEARALL, 0, 0);
 	
 	m_direct(m_directPtr, SCI_STYLESETBACK, STYLE_LINENUMBER, colors.BackgroundWeak);
 	m_direct(m_directPtr, SCI_STYLESETFORE, STYLE_LINENUMBER, colors.ForegroundWeak);
@@ -241,7 +244,6 @@ void XivAlexander::Apps::MainApp::Window::ConfigWindow::ApplyScintillaTheme() {
 		{SCE_JSON_KEYWORD, colors.SciForegroundJsonValue},
 		{SCE_JSON_ERROR, colors.SciForegroundJsonEscape},
 	}) {
-		// m_direct(m_directPtr, SCI_STYLESETBACK, style, colors.GetBackground());
 		m_direct(m_directPtr, SCI_STYLESETFORE, style, color);
 	}
 

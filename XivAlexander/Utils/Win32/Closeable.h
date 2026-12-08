@@ -22,28 +22,28 @@ namespace Utils::Win32 {
 		}
 
 		Closeable(T object, T invalidValue) noexcept
-			: m_object(object == invalidValue ? nullptr : object)
+			: m_object(object == invalidValue ? Null : object)
 			, m_bOwnership(object != invalidValue) {
 		}
 
 		Closeable(T object, T invalidValue, const std::string& errorMessage)
-			: m_object(object == invalidValue ? nullptr : object)
+			: m_object(object == invalidValue ? Null : object)
 			, m_bOwnership(object != invalidValue) {
 			if (object == invalidValue)
 				throw Error(errorMessage);
 		}
 
-		template <typename ... Args>
-		Closeable(T object, T invalidValue, const char* errorMessageFormat, Args&& ... args)
-			: m_object(object == invalidValue ? nullptr : object)
+		template <typename ... TArgs>
+		Closeable(T object, T invalidValue, const char* errorMessageFormat, TArgs&& ... args)
+			: m_object(object == invalidValue ? Null : object)
 			, m_bOwnership(object != invalidValue) {
 			if (object == invalidValue)
-				throw Error(std::vformat(errorMessageFormat, std::make_format_args(std::forward<Args&>(args)...)));
+				throw Error(std::vformat(errorMessageFormat, std::make_format_args(std::forward<TArgs&>(args)...)));
 		}
 
-		template <typename ... Args>
-		Closeable(T object, T invalidValue, const wchar_t* errorMessageFormat, Args&& ... args)
-			: Closeable(object, invalidValue, xivres::util::unicode::convert<std::string>(std::vformat(errorMessageFormat, std::make_wformat_args(std::forward<Args&>(args)...)))) {
+		template <typename ... TArgs>
+		Closeable(T object, T invalidValue, const wchar_t* errorMessageFormat, TArgs&& ... args)
+			: Closeable(object, invalidValue, xivres::util::unicode::convert<std::string>(std::vformat(errorMessageFormat, std::make_wformat_args(std::forward<TArgs&>(args)...)))) {
 		}
 
 		Closeable(Closeable&& r) noexcept
@@ -89,8 +89,8 @@ namespace Utils::Win32 {
 
 		virtual T Detach() {
 			const auto prev = m_object;
-			m_object = nullptr;
-			m_bOwnership = true;
+			m_object = Null;
+			m_bOwnership = false;
 			return prev;
 		}
 
@@ -113,8 +113,8 @@ namespace Utils::Win32 {
 		void ClearInternal() noexcept {
 			if (m_object && m_bOwnership)
 				CloserFunction(m_object);
-			m_object = nullptr;
-			m_bOwnership = true;
+			m_object = Null;
+			m_bOwnership = false;
 		}
 	};
 

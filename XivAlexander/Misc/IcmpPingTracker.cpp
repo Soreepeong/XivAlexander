@@ -25,41 +25,41 @@ struct ConnectionPair {
 struct XivAlexander::Misc::IcmpPingTracker::Implementation {
 	struct SingleTracker;
 
-	const std::shared_ptr<Logger> Logger;
-	const std::shared_ptr<Config> Config;
+	const std::shared_ptr<Logger> m_logger;
+	const std::shared_ptr<Config> m_config;
 
-	std::mutex TrackersMtx;
-	std::map<ConnectionPair, std::shared_ptr<SingleTracker>> Trackers;
+	std::mutex m_trackersMtx;
+	std::map<ConnectionPair, std::shared_ptr<SingleTracker>> m_trackers;
 
 	struct SingleTracker {
-		IcmpPingTracker& IcmpPingTracker;
-		const std::shared_ptr<Utils::NumericStatisticsTracker> Tracker;
-		const Utils::Win32::Event ExitEvent;
-		const ConnectionPair Pair;
-		// needs to be last, as "this" needs to be done initializing
-		const Utils::Win32::Thread WorkerThread;
+		IcmpPingTracker& m_icmpPingTracker;
+		const std::shared_ptr<Utils::NumericStatisticsTracker> m_tracker;
+		const Utils::Win32::Event m_exitEvent;
+		const ConnectionPair m_pair;
+		// Keep last so initialization finishes before starting the thread.
+		const Utils::Win32::Thread m_workerThread;
 
 		SingleTracker(Misc::IcmpPingTracker& icmpPingTracker, const ConnectionPair& pair)
-			: IcmpPingTracker(icmpPingTracker)
-			, Tracker(std::make_shared<Utils::NumericStatisticsTracker>(8, INT64_MAX, 60 * 1000 * 1000))
-			, ExitEvent(Utils::Win32::Event::Create())
-			, Pair(pair)
-			, WorkerThread(std::format(L"XivAlexander::App::Network::IcmpPingTracker({:x})::SingleTracker({:x}: {} <-> {})",
+			: m_icmpPingTracker(icmpPingTracker)
+			, m_tracker(std::make_shared<Utils::NumericStatisticsTracker>(8, INT64_MAX, 60 * 1000 * 1000))
+			, m_exitEvent(Utils::Win32::Event::Create())
+			, m_pair(pair)
+			, m_workerThread(std::format(L"XivAlexander::App::Network::IcmpPingTracker({:x})::SingleTracker({:x}: {} <-> {})",
 					reinterpret_cast<size_t>(&icmpPingTracker), reinterpret_cast<size_t>(this),
 					Utils::ToString(pair.Source), Utils::ToString(pair.Destination)
 				), [this] { Run(); }) {
 		}
 
 		~SingleTracker() {
-			ExitEvent.Set();
-			WorkerThread.Wait();
+			m_exitEvent.Set();
+			m_workerThread.Wait();
 		}
 
 	private:
 		void Run() {
 
-			const auto& logger = IcmpPingTracker.m_pImpl->Logger;
-			const auto& config = IcmpPingTracker.m_pImpl->Config;
+			const auto& logger = m_icmpPingTracker.m_pImpl->m_logger;
+			const auto& config = m_icmpPingTracker.m_pImpl->m_config;
 			try {
 				const auto hIcmp = Utils::Win32::Icmp(IcmpCreateFile(), INVALID_HANDLE_VALUE);
 
@@ -69,13 +69,13 @@ struct XivAlexander::Misc::IcmpPingTracker::Implementation {
 				logger->Format(LogCategory::SocketHook,
 					config->Runtime.GetLangId(),
 					IDS_PINGTRACKER_START,
-					Utils::ToString(Pair.Source),
-					Utils::ToString(Pair.Destination));
+					Utils::ToString(m_pair.Source),
+					Utils::ToString(m_pair.Destination));
 				size_t consecutiveFailureCount = 0;
 				do {
-					const auto intervalUs = std::max<DWORD>(static_cast<DWORD>(Utils::SecondToMicrosecondMultiplier), static_cast<DWORD>(std::min<uint64_t>(INT32_MAX, Tracker->NextBlankInUs())));
+					const auto intervalUs = std::max<DWORD>(static_cast<DWORD>(Utils::SecondToMicrosecondMultiplier), static_cast<DWORD>(std::min<uint64_t>(INT32_MAX, m_tracker->NextBlankInUs())));
 					const auto startUs = Utils::QpcUs();
-					const auto ok = IcmpSendEcho2Ex(hIcmp, nullptr, nullptr, nullptr, Pair.Source.s_addr, Pair.Destination.s_addr, sendBuf, sizeof sendBuf, nullptr, replyBuf, sizeof replyBuf, 5000);  // wait up to 5s
+					const auto ok = IcmpSendEcho2Ex(hIcmp, nullptr, nullptr, nullptr, m_pair.Source.s_addr, m_pair.Destination.s_addr, sendBuf, sizeof sendBuf, nullptr, replyBuf, sizeof replyBuf, 5000);
 					const auto endUs = Utils::QpcUs();
 					const auto latencyUs = endUs - startUs;
 					auto waitTimeUs = static_cast<DWORD>(intervalUs - latencyUs);
@@ -83,21 +83,21 @@ struct XivAlexander::Misc::IcmpPingTracker::Implementation {
 					if (ok) {
 						consecutiveFailureCount = 0;
 
-						const auto latest = Tracker->Latest();
-						Tracker->AddValue(latencyUs);
+						const auto latest = m_tracker->Latest();
+						m_tracker->AddValue(latencyUs);
 
-						// if ping changes by more than 10%, then ping again to confirm
+						// Confirm >=10% latency shifts immediately with another sample.
 						if (latencyUs > 0 && 100 * std::abs(latest - latencyUs) / latencyUs >= 10)
 							waitTimeUs = 1;
 					} else
 						consecutiveFailureCount++;
 
-					if (ExitEvent.Wait(waitTimeUs / 1000) != WAIT_TIMEOUT) {
+					if (m_exitEvent.Wait(waitTimeUs / 1000) != WAIT_TIMEOUT) {
 						logger->Format(LogCategory::SocketHook,
 							config->Runtime.GetLangId(),
 							IDS_PINGTRACKER_END,
-							Utils::ToString(Pair.Source),
-							Utils::ToString(Pair.Destination));
+							Utils::ToString(m_pair.Source),
+							Utils::ToString(m_pair.Destination));
 						break;
 					}
 
@@ -105,8 +105,8 @@ struct XivAlexander::Misc::IcmpPingTracker::Implementation {
 						logger->Format<LogLevel::Warning>(LogCategory::SocketHook,
 							config->Runtime.GetLangId(),
 							IDS_PINGTRACKER_END_FAILURE_COUNT,
-							Utils::ToString(Pair.Source),
-							Utils::ToString(Pair.Destination),
+							Utils::ToString(m_pair.Source),
+							Utils::ToString(m_pair.Destination),
 							10);
 						break;
 					}
@@ -115,16 +115,16 @@ struct XivAlexander::Misc::IcmpPingTracker::Implementation {
 				logger->Format<LogLevel::Error>(LogCategory::SocketHook,
 					config->Runtime.GetLangId(),
 					IDS_PINGTRACKER_END_ERROR,
-					Utils::ToString(Pair.Source),
-					Utils::ToString(Pair.Destination),
+					Utils::ToString(m_pair.Source),
+					Utils::ToString(m_pair.Destination),
 					e.what());
 			}
 		}
 	};
 
 	Implementation()
-		: Logger(Logger::Acquire())
-		, Config(Config::Acquire()) {
+		: m_logger(Logger::Acquire())
+		, m_config(Config::Acquire()) {
 	}
 };
 
@@ -136,17 +136,19 @@ XivAlexander::Misc::IcmpPingTracker::~IcmpPingTracker() = default;
 
 xivres::util::on_dtor XivAlexander::Misc::IcmpPingTracker::Track(const in_addr& source, const in_addr& destination) {
 	const auto pair = ConnectionPair{source, destination};
-	std::lock_guard _lock(m_pImpl->TrackersMtx);
-	if (const auto it = m_pImpl->Trackers.find(pair); it == m_pImpl->Trackers.end())
-		m_pImpl->Trackers.emplace(pair, std::make_shared<Implementation::SingleTracker>(*this, pair));
+	std::lock_guard lock(m_pImpl->m_trackersMtx);
+	if (const auto it = m_pImpl->m_trackers.find(pair); it == m_pImpl->m_trackers.end())
+		m_pImpl->m_trackers.emplace(pair, std::make_shared<Implementation::SingleTracker>(*this, pair));
 	return xivres::util::on_dtor([this, pair] {
-		m_pImpl->Trackers.erase(pair);
+		std::lock_guard lock(m_pImpl->m_trackersMtx);
+		m_pImpl->m_trackers.erase(pair);
 	});
 }
 
 const Utils::NumericStatisticsTracker* XivAlexander::Misc::IcmpPingTracker::GetTrackerUs(const in_addr& source, const in_addr& destination) const {
 	const auto pair = ConnectionPair{source, destination};
-	if (const auto it = m_pImpl->Trackers.find(pair); it != m_pImpl->Trackers.end())
-		return it->second->Tracker.get();
+	std::lock_guard lock(m_pImpl->m_trackersMtx);
+	if (const auto it = m_pImpl->m_trackers.find(pair); it != m_pImpl->m_trackers.end())
+		return it->second->m_tracker.get();
 	return nullptr;
 }

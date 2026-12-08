@@ -6,8 +6,7 @@
 namespace {
 	using namespace XivAlexander::LoaderApp::LoginSessionCredentials;
 
-	// Reads the publisher from the blob: an explicit "Publisher", else "SYS.Region" in the launch arguments
-	// (DC regions 1/2/3 are all Square Enix, 101 is Actoz Soft), else Unspecified for legacy credentials.
+	// DC regions 1/2/3 map to Square Enix and 101 maps to Actoz Soft.
 	xivres::game_release_publisher PublisherFromBlob(const CREDENTIALW& cred) {
 		try {
 			const auto blob = std::string_view(reinterpret_cast<const char*>(cred.CredentialBlob), cred.CredentialBlobSize);
@@ -35,7 +34,6 @@ namespace {
 				}
 			}
 		} catch (...) {
-			// unreadable blob; treat as legacy
 		}
 		return xivres::game_release_publisher::Unspecified;
 	}

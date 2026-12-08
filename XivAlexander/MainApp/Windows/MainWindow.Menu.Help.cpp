@@ -14,7 +14,7 @@ void XivAlexander::Apps::MainApp::Window::MainWindow::OnCommand_Menu_Help(int me
 				.nShow = SW_SHOW,
 			};
 			if (!ShellExecuteExW(&shex))
-				throw Utils::Win32::Error("ShellExecuteW");
+				throw Utils::Win32::Error("ShellExecuteExW");
 			return;
 		}
 	}

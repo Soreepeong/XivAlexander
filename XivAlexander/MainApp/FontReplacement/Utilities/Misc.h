@@ -32,11 +32,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 			throw std::runtime_error(std::format("{} failed: 0x{:08X}", what, static_cast<uint32_t>(hr)));
 	}
 
-	// Away from zero at halves, as C's round (the plugin's Misc.StdRound).
-	[[nodiscard]] inline float StdRound(float value) {
-		return std::round(value);
-	}
-
 	[[nodiscard]] inline std::strong_ordering CompareFloat(float a, float b) noexcept {
 		if (std::isnan(a) || std::isnan(b))
 			return std::isnan(a) <=> std::isnan(b);
@@ -47,16 +42,12 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		return std::strong_ordering::equal;
 	}
 
-	[[nodiscard]] constexpr bool IsSurrogate(wchar_t c) {
-		return c >= 0xD800 && c <= 0xDFFF;
-	}
-
-	// As presets compare names.
 	struct LessIgnoringCase {
-		bool operator()(std::string_view a, std::string_view b) const {
-			return std::ranges::lexicographical_compare(a, b, [](char x, char y) {
-				return std::tolower(static_cast<unsigned char>(x)) < std::tolower(static_cast<unsigned char>(y));
-			});
+		using is_transparent = void;
+
+		bool operator()(std::string_view a, std::string_view b) const noexcept {
+			constexpr auto lower = [](char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; };
+			return std::ranges::lexicographical_compare(a, b, [lower](char x, char y) { return lower(x) < lower(y); });
 		}
 	};
 
@@ -70,7 +61,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		return At<T>(reinterpret_cast<uintptr_t>(p) + offset);
 	}
 
-	// Runs at the end of the scope. For the hooks, where a std::function per call would cost.
+	// Lightweight scope guard avoiding std::function overhead in hot hooks.
 	template<typename T>
 	struct ScopeExit {
 		T Run;

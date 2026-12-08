@@ -14,7 +14,7 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		const std::unique_ptr<Implementation> m_pImpl;
 
 	public:
-		ResourceOverrider(App& app);
+		explicit ResourceOverrider(App& app);
 		~ResourceOverrider();
 
 		[[nodiscard]] std::optional<VirtualSqPacks>& GetVirtualSqPacks();

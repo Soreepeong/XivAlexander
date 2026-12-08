@@ -1,7 +1,9 @@
 #include "pch.h"
 #include "MainApp/Modding/TtmpSet.h"
 
+#include <xivres/packed_stream.h>
 #include <xivres/stream.oplocking.h>
+#include <xivres/unpacked_stream.h>
 
 #include "Config.h"
 #include "Utils/StringUtils.h"
@@ -62,6 +64,23 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 		return Utils::ToUtf8(ListPath.parent_path().filename());
 	}
 
+	xivres::textools::metafile TtmpSet::ReadMetafile(const xivres::textools::mods_json& entry) const {
+		if (!DataStream)
+			throw std::runtime_error("modpack data stream is not open");
+
+		const auto packed = std::make_shared<xivres::stream_as_packed_stream>(
+			entry.FullPath,
+			std::shared_ptr<const xivres::stream>(DataStream->substream(entry.ModOffset, entry.ModSize))
+		);
+		const auto metaData = xivres::unpacked_stream(packed).read_vector<uint8_t>();
+		if (metaData.size() <= sizeof(uint32_t)) {
+			throw std::runtime_error(std::format(
+				"metadata read {} bytes at offset {} of {} from a {} byte file",
+				metaData.size(), entry.ModOffset, entry.ModSize, DataStream->size()));
+		}
+		return xivres::textools::metafile(entry.FullPath, xivres::memory_stream(std::span(metaData)));
+	}
+
 	void TtmpSet::TryCleanupUnusedFiles() {
 		// The built sqpacks may still refer to the stream until they are reapplied, which would keep the file open.
 		if (const auto stream = dynamic_cast<const xivres::oplocking_file_stream*>(DataStream.get()))
@@ -85,7 +104,6 @@ namespace XivAlexander::Apps::MainApp::Features::Modding {
 			try {
 				remove(path);
 			} catch (...) {
-				// pass
 			}
 		}
 	}

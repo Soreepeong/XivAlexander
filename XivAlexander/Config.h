@@ -1,7 +1,5 @@
 #pragma once
 
-#include "Config/BaseConfigRepository.h"
-
 #include "Config/GameConfigRepository.h"
 #include "Config/InitConfigRepository.h"
 #include "Config/PatchCodeRepository.h"
@@ -14,7 +12,7 @@ namespace XivAlexander {
 
 		static std::filesystem::path TranslatePath(const std::filesystem::path& path, const std::filesystem::path& relativeTo = {});
 
-		// Prefixes of a configured directory; neither can occur in a real path, so they can't be mistaken for one.
+		// Leading directory tokens that cannot occur in a real path.
 		static constexpr std::wstring_view ConfigDirectoryToken = L"<config>";
 		static constexpr std::wstring_view SqpackDirectoryToken = L"<sqpack>";
 
@@ -33,7 +31,7 @@ namespace XivAlexander {
 
 		void Reload();
 
-		/// TranslatePath after replacing the leading token; sqpackPath is the game's sqpack folder, or the running game's if empty.
+		/// Translates path after replacing any leading token, defaulting sqpackPath to the running game's.
 		std::filesystem::path TranslateDirectoryPath(const std::filesystem::path& path, const std::filesystem::path& sqpackPath = {});
 
 		static std::shared_ptr<Config> Acquire();

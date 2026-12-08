@@ -3,7 +3,7 @@
 #include "Config/Enums.h"
 
 namespace XivAlexander::LoaderApp {
-	/// The loader's own preferences in loader.json of the config folder; config.runtime.json is kept per game.
+	// Loader preferences stored in <config>\loader.json while config.runtime.json stays per game.
 	struct LoaderSettings {
 		std::optional<Language> UiLanguage;
 		std::optional<ThemeMode> UiThemeMode;
@@ -12,10 +12,9 @@ namespace XivAlexander::LoaderApp {
 
 		static LoaderSettings Load(const std::filesystem::path& configDir);
 
-		/// Keeps keys it does not know.
+		// Preserves unrecognized JSON keys.
 		void Save(const std::filesystem::path& configDir) const;
 
-		/// The saved choice, else the first one found in config.runtime.json, else the system's.
 		[[nodiscard]] Language EffectiveLanguage(const std::filesystem::path& configDir) const;
 		[[nodiscard]] ThemeMode EffectiveThemeMode(const std::filesystem::path& configDir) const;
 	};

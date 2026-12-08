@@ -8,9 +8,7 @@
 namespace XivAlexander::Game::CommandLine {
 	using ArgumentList = std::vector<std::pair<std::string, std::string>>;
 
-	extern const char ChecksumTable[17];
 	extern const char ObfuscationHead[13];
-	extern const char ObfuscationTail[5];
 
 	namespace WellKnown {
 		namespace Keys {
@@ -24,17 +22,14 @@ namespace XivAlexander::Game::CommandLine {
 		xivres::game_publisher GetRegion(const ArgumentList& args, xivres::game_publisher fallback = xivres::game_publisher::Unspecified);
 
 		void SetLanguage(ArgumentList& args, xivres::game_language language);
-		/// The last of "language" and "SYS.Language", as the game takes it.
+		/// Returns the last language argument, matching game precedence.
 		xivres::game_language GetLanguage(const ArgumentList& args, xivres::game_language fallback = xivres::game_language::Unspecified);
 
-		/// What a Square Enix release runs in: the argument, or else FFXIV.cfg's Language, or else Japanese.
+		/// Returns Square Enix launch language from arguments, FFXIV.cfg, or Japanese.
 		xivres::game_language GetEffectiveLanguage(const ArgumentList& args);
-	};
+	}
 
 	ArgumentList FromString(const std::wstring& source, bool* wasObfuscated = nullptr);
 	std::wstring ToString(const ArgumentList& args, bool obfuscate);
 	void ModifyParameter(ArgumentList& args, const std::string& key, std::string value);
-
-	void ReverseEvery4Bytes(std::string& s);
-	std::vector<std::string> SplitPreserveDelimiter(const std::string& source, char delimiter, size_t maxCount);
 }

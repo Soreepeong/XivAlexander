@@ -24,8 +24,6 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 
 	protected:
 		[[nodiscard]] virtual std::optional<RasterGlyph> RasterizeGlyph(float px, uint32_t glyphId) = 0;
-
-		// In pixels.
 		[[nodiscard]] virtual float GetKerning(float px, uint32_t leftGlyphId, uint32_t rightGlyphId) { return 0; }
 
 		[[nodiscard]] static std::optional<RasterGlyph> RasterizeFixedSizeFontGlyph(const FontChanger::FixedSizeFont::fixed_size_font& font, char32_t codepoint);

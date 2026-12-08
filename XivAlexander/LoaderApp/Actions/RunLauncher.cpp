@@ -16,7 +16,7 @@ XivAlexander::LoaderApp::Actions::RunLauncher::RunLauncher(const Arguments& args
 
 bool XivAlexander::LoaderApp::Actions::RunLauncher::SelectAndRunLauncher() {
 	if (!m_args.m_runProgram.empty())
-		return RunProgramRetryAfterElevatingSelfAsNecessary(m_args.m_runProgram, m_args.m_runProgramArgs);
+		return RunProgramRetryAfterElevatingSelfAsNecessary(m_args.m_runProgram, m_args.m_runProgramArgs, m_args.m_workingDir);
 
 	try {
 		IFileOpenDialogPtr pDialog;
@@ -42,7 +42,7 @@ bool XivAlexander::LoaderApp::Actions::RunLauncher::SelectAndRunLauncher() {
 			Utils::Win32::Error::ThrowIfFailed(pDialog->GetResult(&pResult));
 			Utils::Win32::Error::ThrowIfFailed(pResult->GetDisplayName(SIGDN_FILESYSPATH, &pszFileName));
 			if (!pszFileName)
-				throw std::runtime_error("DEBUG: The selected file does not have a filesystem path.");
+				throw std::runtime_error("The selected file does not have a filesystem path.");
 			fileName = pszFileName;
 			CoTaskMemFree(pszFileName);
 		}
@@ -55,7 +55,7 @@ bool XivAlexander::LoaderApp::Actions::RunLauncher::SelectAndRunLauncher() {
 	} catch (const std::exception& e) {
 		MessageBoxF(nullptr, MB_ICONERROR, IDS_ERROR_UNEXPECTED, e.what() ? e.what() : "Unknown");
 	}
-	return true;
+	return false;
 }
 
 int XivAlexander::LoaderApp::Actions::RunLauncher::Run() {
@@ -63,6 +63,13 @@ int XivAlexander::LoaderApp::Actions::RunLauncher::Run() {
 		EnableInjectOnCreateProcess(InjectOnCreateProcessAppFlags::Use | InjectOnCreateProcessAppFlags::InjectAll);
 
 		const auto launchers = Misc::GameInstallationDetector::FindInstallations();
+		const auto runPublisher = [&](xivres::game_release_publisher publisher) {
+			for (const auto& launcher : launchers) {
+				if (launcher.Region == publisher)
+					return !RunProgramRetryAfterElevatingSelfAsNecessary(launcher.BootApp);
+			}
+			throw std::out_of_range("Launcher not found");
+		};
 		switch (m_args.m_launcherType) {
 			case LauncherType::Auto: {
 				if (launchers.empty() || !m_args.m_runProgram.empty())
@@ -81,35 +88,19 @@ int XivAlexander::LoaderApp::Actions::RunLauncher::Run() {
 			}
 
 			case LauncherType::Select:
-				return SelectAndRunLauncher();
+				return !SelectAndRunLauncher();
 
-			case LauncherType::SquareEnix: {
-				for (const auto& launcher : launchers)
-					if (launcher.Region == xivres::game_release_publisher::SquareEnix)
-						return !RunProgramRetryAfterElevatingSelfAsNecessary(launcher.BootApp);
-				throw std::out_of_range(nullptr);
-			}
+			case LauncherType::SquareEnix:
+				return runPublisher(xivres::game_release_publisher::SquareEnix);
 
-			case LauncherType::ActozSoft: {
-				for (const auto& launcher : launchers)
-					if (launcher.Region == xivres::game_release_publisher::ActozSoft)
-						return !RunProgramRetryAfterElevatingSelfAsNecessary(launcher.BootApp);
-				throw std::out_of_range(nullptr);
-			}
+			case LauncherType::ActozSoft:
+				return runPublisher(xivres::game_release_publisher::ActozSoft);
 
-			case LauncherType::ShengquGames: {
-				for (const auto& launcher : launchers)
-					if (launcher.Region == xivres::game_release_publisher::ShengquGames)
-						return !RunProgramRetryAfterElevatingSelfAsNecessary(launcher.BootApp);
-				throw std::out_of_range(nullptr);
-			}
+			case LauncherType::ShengquGames:
+				return runPublisher(xivres::game_release_publisher::ShengquGames);
 
-			case LauncherType::UserjoyGames: {
-				for (const auto& launcher : launchers)
-					if (launcher.Region == xivres::game_release_publisher::UserjoyGames)
-						return !RunProgramRetryAfterElevatingSelfAsNecessary(launcher.BootApp);
-				throw std::out_of_range(nullptr);
-			}
+			case LauncherType::UserjoyGames:
+				return runPublisher(xivres::game_release_publisher::UserjoyGames);
 		}
 	} catch (const std::out_of_range&) {
 		if (m_args.m_action == LoaderAction::Interactive) {

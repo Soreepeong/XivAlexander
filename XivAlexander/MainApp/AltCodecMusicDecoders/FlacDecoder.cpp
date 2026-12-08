@@ -28,7 +28,7 @@ const char* XivAlexander::Apps::MainApp::FlacDecoder::Name() const { return "FLA
 bool XivAlexander::Apps::MainApp::FlacDecoder::Finished() const { return m_progress == Progress::Unrecoverable; }
 
 bool XivAlexander::Apps::MainApp::FlacDecoder::ParseHeaderInternal(std::span<const uint8_t> peek) {
-	if (!IsFlac(peek))
+	if (m_progress == Progress::Unrecoverable || !IsFlac(peek))
 		return false;
 
 	auto found = false;
@@ -145,7 +145,7 @@ std::pair<uint32_t, uint32_t> XivAlexander::Apps::MainApp::FlacDecoder::Decode(s
 
 	const auto drop = std::min(m_queueOffsetNextFrame, m_queueOffset);
 	m_queueOffset -= drop;
-	m_queueOffsetNextFrame -= std::min(m_queueOffsetNextFrame, drop);
+	m_queueOffsetNextFrame -= drop;
 	auto consumed = static_cast<uint32_t>(drop);
 
 	if (m_progress != Progress::Unrecoverable && wanted == out.size() && Queued().Writable() == 0) {
@@ -243,17 +243,13 @@ FLAC__StreamDecoderWriteStatus XivAlexander::Apps::MainApp::FlacDecoder::write_c
 		const auto libFlacDelta = m_streamOffset - position;
 		m_queueOffsetNextFrame = m_queueOffset - libFlacDelta;
 		m_streamOffsetNextFrame = position;
-	} else {
-		// keep the last boundary that could be mapped
 	}
 	return FLAC__STREAM_DECODER_WRITE_STATUS_CONTINUE;
 }
 
-FLAC__StreamDecoderTellStatus XivAlexander::Apps::MainApp::FlacDecoder::tell_callback(FLAC__uint64* absolute_byte_offset) {
-	*absolute_byte_offset = m_streamOffset;
+FLAC__StreamDecoderTellStatus XivAlexander::Apps::MainApp::FlacDecoder::tell_callback(FLAC__uint64* absoluteByteOffset) {
+	*absoluteByteOffset = m_streamOffset;
 	return FLAC__STREAM_DECODER_TELL_STATUS_OK;
 }
 
-void XivAlexander::Apps::MainApp::FlacDecoder::error_callback(FLAC__StreamDecoderErrorStatus) {
-	// pass
-}
+void XivAlexander::Apps::MainApp::FlacDecoder::error_callback(FLAC__StreamDecoderErrorStatus) {}

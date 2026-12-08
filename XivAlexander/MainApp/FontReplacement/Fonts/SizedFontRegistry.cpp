@@ -78,18 +78,18 @@ void FontReplacement::SizedFontRegistry::Sweep() {
 	std::vector<uint64_t> used;
 	used.reserve(count);
 	for (const auto& sized : m_sizedFonts | std::views::values)
-		sized->CollectUsed(used);
+		sized->Glyphs.CollectUsed(used);
 	const auto threshold = AgedMaps::Threshold(used, GlyphCapacity, m_state.Frame());
 	const auto release = [this](GameGlyph* glyph) { m_store.Release(glyph); };
 	for (const auto& sized : m_sizedFonts | std::views::values)
-		sized->ReleaseGlyphsUsedBefore(threshold, release);
+		sized->Glyphs.DropUsedBefore(threshold, [](GameGlyph*) { return true; }, release);
 	m_sweepAt = AgedMaps::NextSweepAt(CountGlyphs(), GlyphCapacity);
 }
 
 void FontReplacement::SizedFontRegistry::ReleaseAllGlyphs() {
 	const auto release = [this](GameGlyph* glyph) { m_store.Release(glyph); };
 	for (const auto& sized : m_sizedFonts | std::views::values)
-		sized->ReleaseGlyphs(release);
+		sized->Glyphs.Clear(release);
 }
 
 void FontReplacement::SizedFontRegistry::Clear() {
@@ -100,7 +100,7 @@ void FontReplacement::SizedFontRegistry::Clear() {
 }
 
 void FontReplacement::SizedFontRegistry::SwapFonts(std::unique_ptr<LoadedFontSet> fonts) {
-	std::swap(m_fonts, fonts);
+	m_fonts = std::move(fonts);
 }
 
 size_t FontReplacement::SizedFontRegistry::CountGlyphs() const {

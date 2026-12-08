@@ -6,7 +6,7 @@
 namespace FontReplacement = XivAlexander::Apps::MainApp::FontReplacement;
 
 FontReplacement::DirectWriteServices::DirectWriteServices() {
-	// Isolated, as a shared factory keeps remapping the font cache service's cache as new sizes are shaped, which stalls for tens of milliseconds.
+	// Use an isolated factory to avoid tens-of-ms stalls from shared font-cache remapping across sizes.
 	ThrowOnError(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory7), reinterpret_cast<IUnknown**>(&m_factory)), "DWriteCreateFactory");
 	ThrowOnError(m_factory->CreateTextAnalyzer(&m_analyzer), "CreateTextAnalyzer");
 

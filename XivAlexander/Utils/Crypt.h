@@ -40,11 +40,6 @@ namespace Utils::Crypt {
 	std::string Base64Encode(std::span<const T> data) requires std::is_trivially_copyable_v<T> {
 		return Base64Encode(std::span(reinterpret_cast<const uint8_t*>(data.data()), data.size_bytes()));
 	}
-	
-	template<typename T>
-	std::vector<uint8_t> Base64Decode(std::span<const T> data) requires std::is_trivially_copyable_v<T> {
-		return Base64Decode(std::span(reinterpret_cast<const uint8_t*>(data.data()), data.size_bytes()));
-	}
 
 	std::string Base64UrlEncode(std::span<const uint8_t> data);
 	std::vector<uint8_t> Base64UrlDecode(std::string_view str);
@@ -53,24 +48,19 @@ namespace Utils::Crypt {
 	std::string Base64UrlEncode(std::span<const T> data) requires std::is_trivially_copyable_v<T> {
 		return Base64UrlEncode(std::span(reinterpret_cast<const uint8_t*>(data.data()), data.size_bytes()));
 	}
-	
-	template<typename T>
-	std::vector<uint8_t> Base64UrlDecode(std::span<const T> data) requires std::is_trivially_copyable_v<T> {
-		return Base64UrlDecode(std::span(reinterpret_cast<const uint8_t*>(data.data()), data.size_bytes()));
-	}
 
 	void GenerateRandom(std::span<uint8_t> buf);
 
 	void BlowfishEcbEncrypt(std::span<const uint8_t> key, std::span<uint8_t> data);
 	void BlowfishEcbDecrypt(std::span<const uint8_t> key, std::span<uint8_t> data);
 	
-	template<typename T1, typename T2>
-	void BlowfishEcbEncrypt(std::span<const T1> key, std::span<T2> data) {
+	template<typename TKey, typename TData>
+	void BlowfishEcbEncrypt(std::span<const TKey> key, std::span<TData> data) {
 		BlowfishEcbEncrypt(xivres::util::span_cast<const uint8_t>(key), xivres::util::span_cast<uint8_t>(data));
 	}
 	
-	template<typename T1, typename T2>
-	void BlowfishEcbDecrypt(std::span<const T1> key, std::span<T2> data) {
+	template<typename TKey, typename TData>
+	void BlowfishEcbDecrypt(std::span<const TKey> key, std::span<TData> data) {
 		BlowfishEcbDecrypt(xivres::util::span_cast<const uint8_t>(key), xivres::util::span_cast<uint8_t>(data));
 	}
 }

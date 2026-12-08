@@ -96,23 +96,15 @@ namespace Utils::Win32 {
 		};
 
 		HIconOrRes m_mainIcon;
-		HIconOrRes m_footerIcon;
 
 		StringOrResId m_windowTitle;
 		StringOrResId m_mainInstruction;
 		StringOrResId m_content;
-		StringOrResId m_checkbox;
-		StringOrResId m_expandedInformation;
-		StringOrResId m_expandedControlText;
-		StringOrResId m_collapsedControlText;
 		StringOrResId m_footer;
 
 		std::vector<Button> m_buttons;
-		std::vector<Button> m_radios;
 		std::vector<TASKDIALOG_BUTTON> m_buttonBuffer;
-		std::vector<TASKDIALOG_BUTTON> m_radioBuffer;
 
-		int m_currentRadio{};
 		HWND m_currentHwnd{};
 
 		TaskDialog();
@@ -120,28 +112,12 @@ namespace Utils::Win32 {
 	public:
 		HWND GetHwnd() const { return m_currentHwnd; }
 
-		xivres::util::on_dtor WithHiddenDialog() {
-			ShowWindow(m_currentHwnd, SW_HIDE);
-			return {
-				[this]() {
-					ShowWindow(m_currentHwnd, SW_SHOW);
-				}
-			};
-		}
-
 		std::function<void(TaskDialog&)> OnCreated;
 		std::function<void(TaskDialog&)> OnDestroyed;
-		std::function<void(TaskDialog&)> OnDialogConstructed;
-		std::function<void(TaskDialog&, bool)> OnExpandoButtonClicked;
-		std::function<void(TaskDialog&)> OnHelp;
-		std::function<void(TaskDialog&)> OnNavigated;
 		std::function<TimerCallbackResult(TaskDialog&, DWORD)> OnTimer;
-		std::function<void(TaskDialog&, bool)> OnCheckboxClicked;
 
 		struct Result {
 			int Button;
-			int Radio;
-			bool Check;
 		};
 
 		Result Show();
@@ -240,8 +216,7 @@ namespace Utils::Win32 {
 		}
 
 		[[nodiscard]] bool IdExists(int id) const {
-			return std::ranges::any_of(m_dialog.m_buttons, [id](const auto& r) { return r.Id == id; })
-				|| std::ranges::any_of(m_dialog.m_radios, [id](const auto& r) { return r.Id == id; });
+			return std::ranges::any_of(m_dialog.m_buttons, [id](const auto& r) { return r.Id == id; });
 		}
 	};
 }

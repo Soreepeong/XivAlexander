@@ -5,9 +5,16 @@
 #include "Utils/Win32/Process.h"
 
 namespace {
-	std::string TestPublisher(const std::filesystem::path& path) {
-		// See: https://docs.microsoft.com/en-US/troubleshoot/windows/win32/get-information-authenticode-signed-executables
+	std::optional<std::filesystem::path> TryGetKnownFolderPath(REFKNOWNFOLDERID folderId) {
+		PWSTR psz{};
+		const auto hr = SHGetKnownFolderPath(folderId, 0, nullptr, &psz);
+		const auto freePath = xivres::util::on_dtor([psz] { CoTaskMemFree(psz); });
+		if (FAILED(hr) || !psz)
+			return std::nullopt;
+		return std::filesystem::path(psz);
+	}
 
+	std::string TestPublisher(const std::filesystem::path& path) {
 		constexpr auto ENCODING = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
 
 		HCERTSTORE hStore = nullptr;
@@ -35,13 +42,13 @@ namespace {
 			if (!CryptMsgGetParam(hMsg,
 				CMSG_SIGNER_INFO_PARAM,
 				0,
-				signerInfoBuf.empty() ? nullptr : &signerInfoBuf[0],
+				signerInfoBuf.empty() ? nullptr : signerInfoBuf.data(),
 				&cbData))
 				return {};
 			signerInfoBuf.resize(cbData);
 		}
 
-		const auto& signerInfo = *reinterpret_cast<CMSG_SIGNER_INFO*>(&signerInfoBuf[0]);
+		const auto& signerInfo = *reinterpret_cast<CMSG_SIGNER_INFO*>(signerInfoBuf.data());
 
 		CERT_INFO certInfo{};
 		certInfo.Issuer = signerInfo.Issuer;
@@ -54,7 +61,7 @@ namespace {
 			nullptr);
 		if (!pCertContext)
 			return {};
-		if (pCertContext) cleanupList.emplace_back([pCertContext] { CertFreeCertificateContext(pCertContext); });
+		cleanupList.emplace_back([pCertContext] { CertFreeCertificateContext(pCertContext); });
 
 		std::wstring country;
 		const auto pvTypePara = const_cast<char*>(szOID_COUNTRY_NAME);
@@ -64,17 +71,22 @@ namespace {
 		return xivres::util::unicode::convert<std::string>(country);
 	}
 
-	std::wstring ReadRegistryAsString(const wchar_t* lpSubKey, const wchar_t* lpValueName, HKEY hRoot = HKEY_LOCAL_MACHINE, int mode = 0) {
-		if (mode == 0) {
-			auto res1 = ReadRegistryAsString(lpSubKey, lpValueName, hRoot, KEY_WOW64_32KEY);
-			if (res1.empty())
-				res1 = ReadRegistryAsString(lpSubKey, lpValueName, hRoot, KEY_WOW64_64KEY);
-			return res1;
+	enum class RegistryWow64View : uint8_t {
+		Any,
+		Key32,
+		Key64,
+	};
+
+	std::wstring ReadRegistryAsString(const wchar_t* lpSubKey, const wchar_t* lpValueName, HKEY hRoot = HKEY_LOCAL_MACHINE, RegistryWow64View view = RegistryWow64View::Any) {
+		if (view == RegistryWow64View::Any) {
+			auto res = ReadRegistryAsString(lpSubKey, lpValueName, hRoot, RegistryWow64View::Key32);
+			if (res.empty())
+				res = ReadRegistryAsString(lpSubKey, lpValueName, hRoot, RegistryWow64View::Key64);
+			return res;
 		}
 		HKEY hKey;
-		if (RegOpenKeyExW(hRoot,
-			lpSubKey,
-			0, KEY_READ | mode, &hKey))
+		const REGSAM access = KEY_READ | (view == RegistryWow64View::Key32 ? KEY_WOW64_32KEY : KEY_WOW64_64KEY);
+		if (RegOpenKeyExW(hRoot, lpSubKey, 0, access, &hKey))
 			return {};
 		xivres::util::on_dtor c([hKey] { RegCloseKey(hKey); });
 
@@ -185,7 +197,7 @@ static XivAlexander::Misc::GameInstallationDetector::GameReleaseInfo ReadRootInf
 	}
 
 	if (!publisherCountries.empty()) {
-		// a signer other than Square Enix's only shows up in other publishers' releases
+		// Non-Square-Enix signers take priority because only regional publishers use them.
 		result.CountryCode = std::ranges::max_element(publisherCountries, [](const auto& l, const auto& r) {
 			return std::make_pair(l.first != "JP", l.second) < std::make_pair(r.first != "JP", r.second);
 		})->first;
@@ -210,104 +222,6 @@ static XivAlexander::Misc::GameInstallationDetector::GameReleaseInfo ReadRootInf
 	return result;
 }
 
-std::vector<XivAlexander::Misc::GameInstallationDetector::GameReleaseInfo> XivAlexander::Misc::GameInstallationDetector::FindInstallations() {
-	std::vector<GameReleaseInfo> result;
-
-	if (const auto reg = ReadRegistryAsString(
-		LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{2B41E132-07DF-4925-A3D3-F2D1765CCDFE})",
-		L"DisplayIcon"
-	); !reg.empty()) {
-		try {
-			result.emplace_back(GetGameReleaseInfo(reg));
-		} catch (...) {
-			// pass
-		}
-	}
-
-	for (const auto steamAppId : {
-			39210,  // paid
-			312060,  // free trial
-		}) {
-		if (const auto reg = ReadRegistryAsString(std::format(LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Steam App {})", steamAppId).c_str(), L"InstallLocation"); !reg.empty()) {
-			try {
-				result.emplace_back(GetGameReleaseInfo(reg));
-			} catch (...) {
-				// pass
-			}
-		}
-	}
-
-	if (const auto reg = ReadRegistryAsString(
-		LR"(SOFTWARE\Classes\ff14kr\shell\open\command)",
-		L""
-	); !reg.empty()) {
-		try {
-			result.emplace_back(GetGameReleaseInfo(Utils::Win32::CommandLineToArgs(reg)[0]));
-		} catch (...) {
-			// pass
-		}
-	}
-
-	if (const auto reg = ReadRegistryAsString(
-		LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\FFXIV)",
-		L"DisplayIcon"
-	); !reg.empty()) {
-		try {
-			result.emplace_back(GetGameReleaseInfo(reg));
-		} catch (...) {
-			// pass
-		}
-	}
-
-	{
-		std::vector<std::filesystem::path> candidates;
-		if (auto dir = ReadRegistryAsString(LR"(Software\Classes\com.userjoy.ffxiv)", L"InstallDir", HKEY_CURRENT_USER); !dir.empty())
-			candidates.emplace_back(std::move(dir));
-
-		constexpr auto UserData = LR"(SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData)";
-		for (const auto& sid : ListRegistrySubkeys(UserData)) {
-			for (auto& path : ListRegistryStringValues(std::format(LR"({}\{}\Components\F5FB90B6D9D62AE0A7D105975A987C2B)", UserData, sid).c_str()))
-				candidates.emplace_back(std::move(path));
-		}
-
-		for (const auto& candidate : candidates) {
-			try {
-				result.emplace_back(GetGameReleaseInfo(candidate));
-			} catch (...) {
-				// pass
-			}
-		}
-
-		PWSTR pszProgramFiles{};
-		const auto hr = SHGetKnownFolderPath(FOLDERID_ProgramFiles, 0, nullptr, &pszProgramFiles);
-		const auto programFiles = SUCCEEDED(hr) ? std::filesystem::path(pszProgramFiles) : std::filesystem::path();
-		CoTaskMemFree(pszProgramFiles);
-		if (const auto root = programFiles / L"USERJOY GAMES" / L"FINAL FANTASY XIV TC";
-			!programFiles.empty() && exists(root / L"game" / L"ffxivgame.ver")) {
-			try {
-				result.emplace_back(GetGameReleaseInfo(root));
-			} catch (...) {
-				// pass
-			}
-		}
-	}
-
-    std::set<std::filesystem::path> seen;
-    std::erase_if(result, [&seen](const auto& value) {
-		return !seen.insert(value.RootPath).second;
-	});
-
-	std::ranges::sort(result, [](const auto& l, const auto& r) {
-		if (l.Region != r.Region)
-			return l.Region < r.Region;
-		if (l.GameVersion != r.GameVersion)
-			return l.GameVersion< r.GameVersion;
-		return l.RootPath < r.RootPath;
-	});
-
-	return result;
-}
-
 namespace {
 	using namespace XivAlexander::Misc::GameInstallationDetector;
 
@@ -321,6 +235,7 @@ namespace {
 		return buf;
 	}
 
+	using Utils::ContainsI;
 	using Utils::EndsWithI;
 	using Utils::StartsWithI;
 
@@ -385,13 +300,11 @@ namespace {
 				{FOLDERID_ProgramFilesX86, LR"(SquareEnix\FINAL FANTASY XIV - A Realm Reborn)"},
 				{FOLDERID_ProgramFiles, LR"(USERJOY GAMES\FINAL FANTASY XIV TC)"},
 			}) {
-			PWSTR psz{};
-			if (SUCCEEDED(SHGetKnownFolderPath(folderId, 0, nullptr, &psz))) {
-				const auto path = std::filesystem::path(psz) / relative;
+			if (const auto base = TryGetKnownFolderPath(folderId)) {
+				const auto path = *base / relative;
 				if (exists(path))
 					add(path, DiscoverySource::KnownFolder, path.wstring());
 			}
-			CoTaskMemFree(psz);
 		}
 	}
 
@@ -469,16 +382,12 @@ namespace {
 				{FOLDERID_Programs, DiscoverySource::ShortcutStartMenu},
 				{FOLDERID_CommonPrograms, DiscoverySource::ShortcutStartMenu},
 			}) {
-			PWSTR psz{};
-			if (FAILED(SHGetKnownFolderPath(folderId, 0, nullptr, &psz))) {
-				CoTaskMemFree(psz);
+			const auto root = TryGetKnownFolderPath(folderId);
+			if (!root)
 				continue;
-			}
-			const auto root = std::filesystem::path(psz);
-			CoTaskMemFree(psz);
 
 			std::error_code ec;
-			for (auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
+			for (auto it = std::filesystem::recursive_directory_iterator(*root, std::filesystem::directory_options::skip_permission_denied, ec);
 				!ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
 				if (stop.stop_requested() || count >= MaxShortcuts)
 					return;
@@ -488,7 +397,7 @@ namespace {
 					continue;
 				++count;
 
-				// No IShellLink::Resolve: it may search drives and hang on network paths.
+				// Avoid IShellLink::Resolve, which may probe missing drives and hang.
 				if (FAILED(pFile->Load(it->path().c_str(), STGM_READ)))
 					continue;
 				std::wstring target(PATHCCH_MAX_CCH, L'\0');
@@ -527,20 +436,17 @@ namespace {
 			CharLowerW(name.data());
 			if (std::ranges::find(GameProgramNames(), name) == GameProgramNames().end())
 				continue;
-			for (const auto access : {PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_QUERY_INFORMATION}) {
-				const auto hProcess = OpenProcess(access, FALSE, entry.th32ProcessID);
-				if (!hProcess)
-					continue;
-				const auto closeProcess = Utils::Win32::Handle(hProcess, true);
-				std::wstring path(PATHCCH_MAX_CCH, L'\0');
-				auto length = static_cast<DWORD>(path.size());
-				if (QueryFullProcessImageNameW(hProcess, 0, path.data(), &length)) {
-					path.resize(length);
-					// sdo's Launcher.exe is too common a name to count elsewhere.
-					if (name != L"launcher.exe" || path.find(L"\\sdo\\sdologin\\") != std::wstring::npos)
-						out.emplace_back(InstallationCandidate{path, DiscoverySource::RunningProcess, std::format(L"PID {}", entry.th32ProcessID)});
-				}
-				break;
+			const auto hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+			if (!hProcess)
+				continue;
+			const auto closeProcess = Utils::Win32::Handle(hProcess, true);
+			std::wstring path(PATHCCH_MAX_CCH, L'\0');
+			auto length = static_cast<DWORD>(path.size());
+			if (QueryFullProcessImageNameW(hProcess, 0, path.data(), &length)) {
+				path.resize(length);
+				// Only recognize generic Launcher.exe under SDO's sdologin tree.
+				if (name != L"launcher.exe" || ContainsI(path, L"\\sdo\\sdologin\\"))
+					out.emplace_back(InstallationCandidate{path, DiscoverySource::RunningProcess, std::format(L"PID {}", entry.th32ProcessID)});
 			}
 		}
 	}
@@ -614,10 +520,10 @@ namespace {
 			data.resize(f.Read(0, data.data(), data.size(), Utils::Win32::Handle::PartialIoMode::AllowPartial));
 			if (data.size() < 0x40)
 				return false;
-			const auto lfanew = *reinterpret_cast<const LONG*>(&data[0x3c]);
+			const auto lfanew = *reinterpret_cast<const LONG*>(data.data() + 0x3c);
 			if (lfanew < 0 || static_cast<size_t>(lfanew) + sizeof(IMAGE_NT_HEADERS32) > data.size())
 				return false;
-			return reinterpret_cast<const IMAGE_NT_HEADERS32*>(&data[lfanew])->FileHeader.Machine == IMAGE_FILE_MACHINE_I386;
+			return reinterpret_cast<const IMAGE_NT_HEADERS32*>(data.data() + lfanew)->FileHeader.Machine == IMAGE_FILE_MACHINE_I386;
 		} catch (...) {
 			return false;
 		}
@@ -640,6 +546,34 @@ namespace {
 			return ManagedDllKind::Enb;
 		return ManagedDllKind::Unknown;
 	}
+}
+
+std::vector<GameReleaseInfo> XivAlexander::Misc::GameInstallationDetector::FindInstallations() {
+	std::vector<InstallationCandidate> candidates;
+	AddRegistryCandidates(candidates);
+
+	std::vector<GameReleaseInfo> result;
+	for (const auto& candidate : candidates) {
+		try {
+			result.emplace_back(GetGameReleaseInfo(candidate.Path));
+		} catch (...) {
+		}
+	}
+
+	std::set<std::filesystem::path> seen;
+	std::erase_if(result, [&seen](const auto& value) {
+		return !seen.insert(value.RootPath).second;
+	});
+
+	std::ranges::sort(result, [](const auto& l, const auto& r) {
+		if (l.Region != r.Region)
+			return l.Region < r.Region;
+		if (l.GameVersion != r.GameVersion)
+			return l.GameVersion < r.GameVersion;
+		return l.RootPath < r.RootPath;
+	});
+
+	return result;
 }
 
 const std::vector<std::wstring>& XivAlexander::Misc::GameInstallationDetector::GameProgramNames() {

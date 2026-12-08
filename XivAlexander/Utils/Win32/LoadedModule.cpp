@@ -123,7 +123,7 @@ namespace {
 			const auto isBranch = inst.meta.category == ZYDIS_CATEGORY_COND_BR || inst.meta.category == ZYDIS_CATEGORY_UNCOND_BR;
 			if (ZyanU64 target; isBranch
 				&& operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE
-				&& ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&inst, &operands[0], reinterpret_cast<ZyanU64>(p), &target))) {
+				&& ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&inst, operands, reinterpret_cast<ZyanU64>(p), &target))) {
 				if (const auto t = reinterpret_cast<const uint8_t*>(target); t >= begin && t < end)
 					reach = (std::max)(reach, t);
 			}
@@ -164,14 +164,17 @@ namespace {
 }
 
 std::span<const uint8_t> Utils::Win32::LoadedModule::FunctionAt(const void* ptr) const {
+	const auto p = static_cast<const uint8_t*>(ptr);
 	const auto base = reinterpret_cast<const uint8_t*>(m_object);
 	const auto image = xivres::pe_image::from_loaded(base);
-	const auto rva = static_cast<uint32_t>(static_cast<const uint8_t*>(ptr) - base);
+	if (p < base || static_cast<size_t>(p - base) >= image.data().size())
+		return {};
+	const auto rva = static_cast<uint32_t>(p - base);
 	if (const auto fn = image.function_containing(rva))
 		return {base + fn->BeginAddress, fn->EndAddress - fn->BeginAddress};
 
 	if (const auto gap = image.code_gap_around(rva))
-		return LeafAt(base + gap->first, base + gap->second, static_cast<const uint8_t*>(ptr));
+		return LeafAt(base + gap->first, base + gap->second, p);
 	return {};
 }
 

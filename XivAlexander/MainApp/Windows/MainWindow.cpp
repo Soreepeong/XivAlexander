@@ -10,10 +10,8 @@
 #include "MainApp/App.h"
 #include "MainApp/Features/LoginSessions.h"
 #include "MainApp/Features/SocketHook.h"
-#include "MainApp/Modding/ResourceOverrider.h"
 #include "MainApp/Windows/ConfigWindow.h"
 #include "MainApp/Windows/SettingsView.h"
-#include "MainApp/Windows/ProgressPopupWindow.h"
 #include "Misc/GameInstallationDetector.h"
 #include "Misc/Logger.h"
 
@@ -25,13 +23,13 @@ namespace {
 			nullptr,
 			"LoadIconW");
 		WNDCLASSEXW wcex{};
-		wcex.cbSize = sizeof(WNDCLASSEX);
+		wcex.cbSize = sizeof(WNDCLASSEXW);
 		wcex.style = CS_HREDRAW | CS_VREDRAW;
 		wcex.cbClsExtra = 0;
 		wcex.cbWndExtra = 0;
 		wcex.hInstance = Dll::Module();
 		wcex.hIcon = hIcon;
-		wcex.hCursor = LoadCursor(nullptr, IDC_ARROW);
+		wcex.hCursor = LoadCursorW(nullptr, IDC_ARROW);
 		wcex.hbrBackground = static_cast<HBRUSH>(GetStockObject(HOLLOW_BRUSH));
 		wcex.lpszClassName = L"XivAlexander::Window::MainWindow";
 		wcex.hIconSm = hIcon;
@@ -47,7 +45,7 @@ XivAlexander::Apps::MainApp::Window::MainWindow::MainWindow(App& app, std::funct
 	, m_path(Utils::Win32::Process::Current().PathOf())
 	, m_bUseElevation(Utils::Win32::IsUserAnAdmin())
 	, m_launchParameters([this]() -> decltype(m_launchParameters) {
-	// Already warned about; restarting stays off without them.
+	// Already warned about. Restarting stays off without launch parameters.
 	if (!Dll::GetCommandLineError().empty())
 		return {};
 	try {
@@ -61,17 +59,6 @@ XivAlexander::Apps::MainApp::Window::MainWindow::MainWindow(App& app, std::funct
 		m_logger->Format<LogLevel::Warning>(LogCategory::General, m_config->Runtime.GetLangId(), IDS_WARNING_GAME_PARAMETER_PARSE, e.what());
 		return {};
 	}
-		}())
-	, m_startupArgumentsForDisplay([this] {
-			auto params{ m_launchParameters };
-			for (auto& [k, v] : params) {
-				if (k == "DEV.TestSID") {
-					for (auto& c : v)
-						c = '*';
-					v += std::format("({})", v.size());
-				}
-			}
-			return Game::CommandLine::ToString(params, false);
 		}()) {
 
 	try {
@@ -102,7 +89,7 @@ XivAlexander::Apps::MainApp::Window::MainWindow::MainWindow(App& app, std::funct
 		SettingsView::RestartChoices{
 			.GetState = [this](UINT commandId) { return GetRestartChoiceState(commandId); },
 			.Choose = [this](UINT commandId) { ChooseForRestart(commandId); },
-			.Launch = [this](bool restart) { LaunchGame(restart); },
+			.Launch = [this](LaunchMode mode) { LaunchGame(mode); },
 		});
 	SetWindowPos(m_hWnd, nullptr, 0, 0, static_cast<int>(800 * GetZoom()), static_cast<int>(560 * GetZoom()), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
@@ -121,30 +108,15 @@ XivAlexander::Apps::MainApp::Window::MainWindow::MainWindow(App& app, std::funct
 			SetWindowPos(m_hWnd, m_config->Runtime.Ui.MainWindow.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 		});
 	if (m_config->Runtime.Ui.MainWindow.Show) {
-		// Hidden from view until the posted work before WmUncloak, such as filling the settings tree, has been done.
+		// Stay cloaked until posted initialization finishes.
 		BOOL cloak = TRUE;
 		DwmSetWindowAttribute(m_hWnd, DWMWA_CLOAK, &cloak, sizeof cloak);
 		PostMessageW(m_hWnd, WmUncloak, 0, 0);
 		ShowWindow(m_hWnd, SW_SHOW);
 		SetWindowPos(m_hWnd, m_config->Runtime.Ui.MainWindow.AlwaysOnTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 	}
-	if (const auto loginSessions = m_app.GetLoginSessions()) {
-		m_cleanup += loginSessions->OnChange([this] {
-			PostMessageW(m_hWnd, WmRepopulateMenu, 0, 0);
-			});
-	}
-	m_cleanup += m_config->Runtime.OnVersionSensitiveFeaturesAllowedChange([this] {
-		PostMessageW(m_hWnd, WmRepopulateMenu, 0, 0);
-		});
-	m_cleanup += m_config->Runtime.Launch.UseLoginSessionSwitching.OnChange([this] {
-		PostMessageW(m_hWnd, WmRepopulateMenu, 0, 0);
-		});
 	m_cleanup += m_config->Runtime.Modding.Ttmp.SearchDirectories.OnChange([this] {
-		PostMessageW(m_hWnd, WmRepopulateMenu, 0, 0);
 		PostMessageW(m_hWnd, WM_COMMAND, ID_MODDING_TTMP_REFRESH, 0);
-		});
-	m_cleanup += m_config->Runtime.Modding.GameResourceFileEntryRootDirectories.OnChange([this] {
-		PostMessageW(m_hWnd, WmRepopulateMenu, 0, 0);
 		});
 
 	m_cleanup += m_app.GetSocketHook().OnSocketFound([this](auto&) {
@@ -154,10 +126,6 @@ XivAlexander::Apps::MainApp::Window::MainWindow::MainWindow(App& app, std::funct
 		RunOnUiThread([this] { if (m_settingsView) m_settingsView->InvalidateStatus(); });
 		});
 	ApplyLanguage(m_config->Runtime.GetLangId());
-
-	m_cleanup += m_app.GetResourceOverrider().OnVirtualSqPacksInitialized([this] {
-		PostMessageW(m_hWnd, WmRepopulateMenu, 0, 0);
-		});
 
 	DragAcceptFiles(m_hWnd, TRUE);
 	ChangeWindowMessageFilterEx(m_hWnd, WM_DROPFILES, MSGFLT_ALLOW, nullptr);

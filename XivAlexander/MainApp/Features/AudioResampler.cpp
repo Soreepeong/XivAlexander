@@ -13,7 +13,6 @@
 #include <utility>
 #include <vector>
 
-#include "MainApp/App.h"
 #include "Config.h"
 #include "Game/SignatureDefinitions.h"
 #include "Misc/Hooks.h"
@@ -22,7 +21,6 @@
 #include <xivres/util.on_dtor.h>
 
 #include "MainApp/AudioResamplers/SoxrResampler.h"
-#include "Game/DynamicStruct.h"
 
 namespace XivAlexander::Apps::MainApp::Features {
 	namespace {
@@ -43,8 +41,13 @@ namespace XivAlexander::Apps::MainApp::Features {
 		constexpr size_t MaxRecordingBytes = 16 << 20;
 		constexpr uint32_t StatsInterval = 512;
 
-		// As of 7.56h.
+		// Buffer context value marking a sound cue.
 		constexpr uint64_t MarkContext = 1;
+
+		enum class MixRateScope {
+			Live,
+			AfterRestart,
+		};
 
 		bool Write(uint32_t* target, uint32_t value) {
 			try {
@@ -55,7 +58,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 		}
 
-		// Only tells submitted buffers apart; not collision resistant.
+		// Non-cryptographic hash used only to distinguish submitted buffers.
 		uint64_t HashBytes(const void* data, size_t size) {
 			auto p = static_cast<const uint8_t*>(data);
 			auto h = 0x9E3779B97F4A7C15ULL ^ size;
@@ -82,7 +85,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			auto operator<=>(const RecordingKey&) const = default;
 		};
 
-		/// A voice's whole output from the first buffer of a sound to its end, for later voices given the same buffers.
+		// Cached full output of a sound for replay on later voices given identical input.
 		struct Recording {
 			struct Input {
 				uint64_t Bytes{};
@@ -172,6 +175,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 		std::optional<Misc::Hooks::PointerFunctionOf<decltype(Game::SoundVoiceFunctions::Destructor)>> DestructorHook;
 		Game::SoundVoiceFunctions Functions;
 		Game::SoundBufferEndInfo BufferEnd;
+		bool HasVoiceFunctions = false;
 		bool HooksFailed = false;
 
 		std::mutex VoicesLock;
@@ -194,18 +198,18 @@ namespace XivAlexander::Apps::MainApp::Features {
 		xivres::util::on_dtor::multi Cleanup;
 		xivres::util::on_dtor::multi HookCleanup;
 
-		explicit Implementation(App&)
+		Implementation()
 			: Config(Config::Acquire())
 			, Logger(Misc::Logger::Acquire()) {
-			ResolveMixRate();
-			Cleanup += Config->Runtime.Audio.OutputSamplingRate.OnChange([this] { ApplyMixRate(false); });
-			ApplyMixRate(true);
+			ResolveFunctions();
+			Cleanup += Config->Runtime.Audio.OutputSamplingRate.OnChange([this] { ApplyMixRate(MixRateScope::AfterRestart); });
+			ApplyMixRate(MixRateScope::Live);
 
 			Cleanup += Config->Runtime.Audio.SoxrResampler.Enabled.OnChange([this] { SetEnabled(Config->Runtime.Audio.SoxrResampler.Enabled); });
 			SetEnabled(Config->Runtime.Audio.SoxrResampler.Enabled);
 
 			Cleanup += Config->Runtime.OnVersionSensitiveFeaturesAllowedChange([this] {
-				ApplyMixRate(false);
+				ApplyMixRate(MixRateScope::AfterRestart);
 				SetEnabled(Config->Runtime.Audio.SoxrResampler.Enabled);
 			});
 		}
@@ -220,10 +224,10 @@ namespace XivAlexander::Apps::MainApp::Features {
 						"unhooking with {} converted voice(s) alive; they will play their raw input until they end", Voices.size());
 				}
 			}
-			UnapplyMixRate(false);
+			UnapplyMixRate(MixRateScope::AfterRestart);
 		}
 
-		void ResolveMixRate() {
+		void ResolveFunctions() {
 			Game::Resolved::AudioResamplerFunctions functions;
 			if (Game::Resolved::AudioResampler.Resolve(functions) != Game::Signatures::ResolveError::Ok) {
 				Logger->Format<LogLevel::Warning>(LogCategory::AudioResampler, "mix rate not found; the game's own rate stays");
@@ -235,9 +239,14 @@ namespace XivAlexander::Apps::MainApp::Features {
 			Global = functions.Render.MixRate;
 			NativeRate = *Immediate;
 			NativeGlobal = *Global;
+			if (functions.Voice && functions.BufferEnd) {
+				Functions = *functions.Voice;
+				BufferEnd = *functions.BufferEnd;
+				HasVoiceFunctions = true;
+			}
 		}
 
-		void ApplyMixRate(bool live) {
+		void ApplyMixRate(MixRateScope scope) {
 			if (!Immediate)
 				return;
 
@@ -248,15 +257,16 @@ namespace XivAlexander::Apps::MainApp::Features {
 			}
 
 			if (rate == 0 || rate == NativeRate) {
-				UnapplyMixRate(live);
+				UnapplyMixRate(scope);
 				return;
 			}
 
 			if (!Config->Runtime.AreVersionSensitiveFeaturesAllowed(LogCategory::AudioResampler, std::format("{} Hz sampling rate", rate))) {
-				UnapplyMixRate(live);
+				UnapplyMixRate(scope);
 				return;
 			}
 
+			const auto live = scope == MixRateScope::Live;
 			const auto wroteImmediate = Write(Immediate, rate);
 			const auto wroteGlobal = !live || Write(Global, rate);
 			Patched = wroteImmediate || wroteGlobal;
@@ -271,10 +281,11 @@ namespace XivAlexander::Apps::MainApp::Features {
 				Logger->Format<LogLevel::Info>(LogCategory::AudioResampler, "{} Hz after game restart", rate);
 		}
 
-		void UnapplyMixRate(bool live) {
+		void UnapplyMixRate(MixRateScope scope) {
 			if (!Patched)
 				return;
 
+			const auto live = scope == MixRateScope::Live;
 			Write(Immediate, NativeRate);
 			if (live)
 				Write(Global, NativeGlobal);
@@ -379,7 +390,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			CountStream(v.Replay != nullptr);
 		}
 
-		/// \returns Whether the recording held this buffer; if not, the voice resamples live from here on.
+		// Returns false if the recording diverges, causing the voice to resume live resampling.
 		bool ReplayNext(Voice& v, uint64_t bytes, uint64_t hash, bool ending, std::vector<uint8_t>& out) {
 			const auto& rec = *v.Replay;
 			if (v.ReplayInput >= rec.Inputs.size() || rec.Inputs[v.ReplayInput] != Recording::Input{bytes, hash}) {
@@ -454,7 +465,6 @@ namespace XivAlexander::Apps::MainApp::Features {
 			if (!v)
 				return SubmitHook->bridge(voice, data, bytes, context, startFrame);
 
-			// same check with the game
 			const auto& gameVoice = *static_cast<const SoundVoice*>(voice);
 			const auto queued = gameVoice.QueuedBuffers(Functions.Layout);
 			if ((gameVoice.State(Functions.Layout) & ~SoundVoiceState::Flushed) == SoundVoiceState::None
@@ -536,18 +546,11 @@ namespace XivAlexander::Apps::MainApp::Features {
 			if (HooksFailed)
 				return false;
 
-			// The mix rate was found, or there would be no Global, so only the voice parts can be missing.
-			Game::Resolved::AudioResamplerFunctions functions;
-			if (!Global
-				|| Game::Resolved::AudioResampler.Resolve(functions) != Game::Signatures::ResolveError::Ok
-				|| !functions.Voice
-				|| !functions.BufferEnd) {
+			if (!Global || !HasVoiceFunctions) {
 				Logger->Format<LogLevel::Error>(LogCategory::AudioResampler, "voice functions not found; voices cannot be resampled");
 				HooksFailed = true;
 				return false;
 			}
-			Functions = *functions.Voice;
-			BufferEnd = *functions.BufferEnd;
 
 			try {
 				InitHook.emplace("AudioResampler::Init", Functions.Init);
@@ -637,7 +640,7 @@ namespace XivAlexander::Apps::MainApp::Features {
 			return 0;
 
 		WAVEFORMATEX* p{};
-		if (; FAILED(client->GetMixFormat(&p))) {
+		if (FAILED(client->GetMixFormat(&p))) {
 			return 0;
 		} else {
 			const auto format = std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)>(p, &CoTaskMemFree);
@@ -645,8 +648,8 @@ namespace XivAlexander::Apps::MainApp::Features {
 		}
 	}
 
-	AudioResampler::AudioResampler(App& app)
-		: m_pImpl(std::make_unique<Implementation>(app)) {}
+	AudioResampler::AudioResampler()
+		: m_pImpl(std::make_unique<Implementation>()) {}
 
 	AudioResampler::~AudioResampler() = default;
 }

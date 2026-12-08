@@ -20,7 +20,7 @@ SYSTEMTIME Utils::EpochToLocalSystemTime(int64_t epochMilliseconds) {
 }
 
 namespace {
-	std::pair<int64_t, int64_t> QpcUs_GetMulDivForUs() {
+	std::pair<int64_t, int64_t> GetQpcMulDivForUs() {
 		LARGE_INTEGER freq;
 		QueryPerformanceFrequency(&freq);
 		int64_t mul = 1000000;
@@ -36,44 +36,44 @@ namespace {
 		return std::make_pair(mul / a, div / a);
 	}
 
-	int sockaddr_cmp_helper(int x) {
+	int CompareValues(int x) {
 		return x;
+	}
+
+	template<typename T>
+	int CompareValues(T x, T y) {
+		if (x < y)
+			return -1;
+		if (x > y)
+			return 1;
+		return 0;
 	}
 }
 
 int64_t Utils::QpcUs() {
-	static const auto [mul, div] = QpcUs_GetMulDivForUs();
+	static const auto [mul, div] = GetQpcMulDivForUs();
 	LARGE_INTEGER time;
 	QueryPerformanceCounter(&time);
 	return time.QuadPart * mul / div;
-}
-
-template<typename T>
-int sockaddr_cmp_helper(T x, T y) {
-	if (x < y)
-		return -1;
-	else if (x > y)
-		return 1;
-	return 0;
 }
 
 int Utils::CompareSockaddr(const void* x, const void* y) {
 	const auto family1 = static_cast<const sockaddr*>(x)->sa_family;
 	const auto family2 = static_cast<const sockaddr*>(y)->sa_family;
 	int n;
-	if ((n = sockaddr_cmp_helper(family1, family2))) return n;
+	if ((n = CompareValues(family1, family2))) return n;
 	if (family1 == AF_INET) {
 		const auto addr1 = static_cast<const sockaddr_in*>(x);
 		const auto addr2 = static_cast<const sockaddr_in*>(y);
-		if ((n = sockaddr_cmp_helper(ntohl(addr1->sin_addr.s_addr), ntohl(addr2->sin_addr.s_addr)))) return n;
-		if ((n = sockaddr_cmp_helper(ntohs(addr1->sin_port), ntohs(addr2->sin_port)))) return n;
+		if ((n = CompareValues(ntohl(addr1->sin_addr.s_addr), ntohl(addr2->sin_addr.s_addr)))) return n;
+		if ((n = CompareValues(ntohs(addr1->sin_port), ntohs(addr2->sin_port)))) return n;
 	} else if (family1 == AF_INET6) {
 		const auto addr1 = static_cast<const sockaddr_in6*>(x);
 		const auto addr2 = static_cast<const sockaddr_in6*>(y);
-		if ((n = sockaddr_cmp_helper(std::memcmp(addr1->sin6_addr.s6_addr, addr2->sin6_addr.s6_addr, sizeof addr1->sin6_addr.s6_addr)))) return n;
-		if ((n = sockaddr_cmp_helper(ntohs(addr1->sin6_port), ntohs(addr2->sin6_port)))) return n;
-		if ((n = sockaddr_cmp_helper(addr1->sin6_flowinfo, addr2->sin6_flowinfo))) return n;
-		if ((n = sockaddr_cmp_helper(addr1->sin6_scope_id, addr2->sin6_scope_id))) return n;
+		if ((n = CompareValues(std::memcmp(addr1->sin6_addr.s6_addr, addr2->sin6_addr.s6_addr, sizeof addr1->sin6_addr.s6_addr)))) return n;
+		if ((n = CompareValues(ntohs(addr1->sin6_port), ntohs(addr2->sin6_port)))) return n;
+		if ((n = CompareValues(addr1->sin6_flowinfo, addr2->sin6_flowinfo))) return n;
+		if ((n = CompareValues(addr1->sin6_scope_id, addr2->sin6_scope_id))) return n;
 	}
 	return 0;
 }
@@ -128,11 +128,8 @@ std::vector<std::pair<uint32_t, uint32_t>> Utils::ParseIpRange(const std::string
 					throw std::format_error("Too many items in range specification.");
 				startIp = ntohl(ParseIp(ips[0]).s_addr);
 				endIp = ips.size() == 2 ? ntohl(ParseIp(ips[1]).s_addr) : startIp;
-				if (startIp > endIp) {
-					const auto t = startIp;
-					startIp = endIp;
-					endIp = t;
-				}
+				if (startIp > endIp)
+					std::swap(startIp, endIp);
 			}
 			result.emplace_back(startIp, endIp);
 		} catch (const std::exception& e) {
@@ -168,11 +165,8 @@ std::vector<std::pair<uint32_t, uint32_t>> Utils::ParsePortRange(const std::stri
 				throw std::format_error("Too many items in range specification.");
 			uint32_t start = ParsePort(ports[0]);
 			uint32_t end = ports.size() == 2 ? ParsePort(ports[1]) : start;
-			if (start > end) {
-				const auto t = start;
-				start = end;
-				end = t;
-			}
+			if (start > end)
+				std::swap(start, end);
 			result.emplace_back(start, end);
 		} catch (const std::exception& e) {
 			throw std::format_error(std::format("Invalid port range item \"{}\": {}. It must be in the form of \"0-65535\" or single item, delimited by comma(,).", range, e.what()));

@@ -18,7 +18,7 @@ FontReplacement::FontSetLoader::~FontSetLoader() {
 	m_ready.reset();
 }
 
-FontReplacement::FontSetLoader::Taken FontReplacement::FontSetLoader::Take(std::optional<FontRequest> request, bool keepOnFailure) {
+FontReplacement::FontSetLoader::Taken FontReplacement::FontSetLoader::Take(std::optional<FontRequest> request, FailurePolicy policy) {
 	Taken taken;
 	{
 		const auto lock = std::scoped_lock(m_mutex);
@@ -26,9 +26,10 @@ FontReplacement::FontSetLoader::Taken FontReplacement::FontSetLoader::Take(std::
 		if (!request)
 			return taken;
 
-		keepOnFailure &= !m_mustApply;
-		m_mustApply = !keepOnFailure;
-		m_request = Pending{std::move(*request), keepOnFailure, ++m_serial};
+		if (m_mustApply)
+			policy = FailurePolicy::ApplyAvailable;
+		m_mustApply = policy == FailurePolicy::ApplyAvailable;
+		m_request = Pending{std::move(*request), policy, ++m_serial};
 	}
 	m_wake.notify_all();
 	if (!m_thread.joinable())
@@ -49,21 +50,20 @@ void FontReplacement::FontSetLoader::ThreadBody() {
 			m_mustApply = false;
 		}
 
-		Load(pending.Request, pending.KeepOnFailure, pending.Serial);
+		Load(pending.Request, pending.Policy, pending.Serial);
 	}
 }
 
-void FontReplacement::FontSetLoader::Load(const FontRequest& value, bool keepOnFailure, uint64_t serial) {
+void FontReplacement::FontSetLoader::Load(const FontRequest& value, FailurePolicy policy, uint64_t serial) {
 	std::optional<FontSettings> settings;
 	LoadReport report;
 	try {
-		std::tie(settings, report) = PresetCompiler::Compile(value, keepOnFailure);
+		std::tie(settings, report) = PresetCompiler::Compile(value, policy);
 	} catch (const std::exception& e) {
 		Host::Error("Loading the presets failed: {}", e.what());
 		report = {std::format("Loading failed ({})", e.what()), std::nullopt};
 	}
 
-	// Before the fonts are made, which takes longer.
 	{
 		const auto lock = std::scoped_lock(m_mutex);
 		if (settings) {
@@ -77,7 +77,7 @@ void FontReplacement::FontSetLoader::Load(const FontRequest& value, bool keepOnF
 			m_report = report;
 	}
 
-	// Declared before the lock, so that stale fonts are freed after it.
+	// Destroy any superseded font set outside m_mutex.
 	std::unique_ptr<LoadedFontSet> made;
 	std::optional<std::string> error;
 	if (settings) {

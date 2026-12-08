@@ -42,7 +42,7 @@ std::vector<uint8_t> FontReplacement::GameTextureReader::Read(uintptr_t texture,
 	const auto offset = copy.Format == DXGI_FORMAT_R8G8B8A8_UNORM ? plane : GlyphAtlas::BgraOffset(plane);
 	for (auto row = 0; row < height; row++) {
 		const auto src = copy.Texels.data() + static_cast<size_t>(y + row) * pitch + static_cast<size_t>(x) * copy.BytesPerTexel;
-		const auto dst = &alpha[static_cast<size_t>(row) * stride];
+		const auto dst = alpha.data() + static_cast<size_t>(row) * stride;
 		if (copy.BytesPerTexel == 2) {
 			for (auto col = 0; col < width; col++)
 				dst[col] = GlyphAtlas::Get4444(static_cast<uint16_t>(src[col * 2] | (src[col * 2 + 1] << 8)), plane);

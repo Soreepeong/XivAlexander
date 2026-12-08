@@ -10,7 +10,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		int Height = 0;
 		std::vector<uint8_t> Alpha;
 
-		// Empty, or R, G, B coverage per pixel of Alpha (their mean); resampling drops it.
+		// Optional R, G, B subpixel coverage (Alpha holds their mean), dropped on resampling.
 		std::vector<uint8_t> Lcd;
 
 		[[nodiscard]] bool HasLcd() const { return !Lcd.empty(); }
@@ -20,7 +20,7 @@ namespace XivAlexander::Apps::MainApp::FontReplacement {
 		[[nodiscard]] RasterGlyph SqueezedX(float scale) const;
 		[[nodiscard]] RasterGlyph Reboxed(int left, int top, int width, int height) const;
 		static RasterGlyph Merge(std::vector<RasterGlyph> pieces, int advance);
-		static void BlitMax(std::span<uint8_t> buffer, int width, int height, const RasterGlyph& g, int x, int y);
+		static void BlitMax(uint8_t* buffer, size_t stride, int width, int height, const RasterGlyph& g, int x, int y);
 		static std::vector<uint8_t> CoverageTable(float exponent);
 		[[nodiscard]] RasterGlyph WithCoverage(const std::vector<uint8_t>& table) const;
 

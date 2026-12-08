@@ -7,7 +7,7 @@
 #include "BaseConfigRepository.h"
 
 namespace XivAlexander {
-	/// libsoxr's settings; zero in a number means "whatever the quality preset says".
+	/// Settings for libsoxr. Zero in a numeric field uses the quality preset's value.
 	struct SoxrResamplerConfig {
 		enum class QualityPreset : uint8_t {
 			Quick,      // cubic interpolation
@@ -39,13 +39,13 @@ namespace XivAlexander {
 		bool SteepFilter = false;
 		/// The 0 dB point as a fraction of the lower Nyquist, in (0, 1).
 		double PassbandEnd = 0;
-		/// Where attenuation begins, as a fraction of the lower Nyquist; above PassbandEnd.
+		/// Attenuation start as a fraction of the lower Nyquist, above PassbandEnd.
 		double StopbandBegin = 0;
 		Rolloff PassbandRolloff = Rolloff::Small;
 		bool DoublePrecision = false;
 		/// More accurate positioning for rate ratios that are not simple fractions.
 		bool HighPrecisionClock = false;
-		/// log2 of the smallest and the large DFT sizes; they set most of soxr's hold-back. [8, 15] and [8, 20].
+		/// Base-2 logs of the smallest and large DFT sizes ([8, 15] and [8, 20]).
 		uint32_t Log2MinDftSize = 8;
 		uint32_t Log2LargeDftSize = 8;
 
@@ -99,7 +99,6 @@ namespace XivAlexander {
 			ConfigItem<uint32_t> Log2MinDftSize{this, "Log2MinDftSize", 8U};
 			ConfigItem<uint32_t> Log2LargeDftSize{this, "Log2LargeDftSize", 8U};
 
-			/// Sanitized together.
 			[[nodiscard]] SoxrResamplerConfig Snapshot() const;
 		} Filter{this, "Filter"};
 	};
